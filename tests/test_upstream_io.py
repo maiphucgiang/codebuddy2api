@@ -223,6 +223,196 @@ class AccumulatorTests(unittest.TestCase):
         self.assertEqual(result["finish_reason"], "content_filter")
 
 
+def tool(call_id=None, name=None, arguments=None, **fields):
+    function = {key: value for key, value in (("name", name), ("arguments", arguments)) if value is not None}
+    return {**fields, **({"id": call_id} if call_id is not None else {}), "function": function}
+
+
+def snapshot(**message):
+    return {"choices": [{"message": {"role": "assistant", **message}}]}
+
+
+class CollectedMessageTests(unittest.TestCase):
+    def test_role_delta_does_not_hide_complete_message(self):
+        fields = {"content": "答", "reasoning_content": "想", "refusal": "拒",
+                  "tool_calls": [tool("c1", "lookup", "{}", type="function")]}
+        frame = snapshot(**fields)
+        frame["choices"][0].update(delta={"role": "assistant"}, finish_reason="length")
+        result = feed(ChatSSEAccumulator(), event({"content": ""}), frame, {"usage": {"total_tokens": 7}})
+        self.assertEqual({key: result[key] for key in fields}, fields)
+        self.assertEqual((result["finish_reason"], result["usage"]), ("length", {"total_tokens": 7}))
+
+    def test_snapshot_adds_only_missing_utf8_bytes_per_field(self):
+        first = event({"content": "答", "refusal": "拒", "tool_calls": [tool("call_", "查", "{", index=3)]})
+        full = snapshot(content="答案", refusal="拒", reasoning_content="想",
+                        tool_calls=[tool("call_a", "查询", "{}", index=3)])
+        size = len("答案拒想call_a查询{}".encode())
+        tracker = ChatSSEAccumulator(max_collect_bytes=size)
+        result = feed(tracker, first, full, full)
+        self.assertEqual(tracker.collected_bytes, size)
+        self.assertEqual(result["content"], "答案")
+        self.assertEqual(result["tool_calls"], [tool("call_a", "查询", "{}", type="function")])
+        with self.assertRaises(UpstreamResponseError) as caught:
+            feed(ChatSSEAccumulator(max_collect_bytes=size - 1), first, full)
+        self.assertIn(b"response_too_large", caught.exception.raw)
+
+    def test_repeated_id_and_name_are_charged_only_once(self):
+        entries = [tool("调用", "查", "{", index=0), tool("调用", "查", "}", index=0)]
+        chunks = [event({"tool_calls": [entry]}) for entry in entries]
+        size = len("调用查{}".encode())
+        acc = ChatSSEAccumulator(max_collect_bytes=size)
+        self.assertEqual(feed(acc, *chunks)["tool_calls"], [tool("调用", "查", "{}", type="function")])
+        self.assertEqual(acc.collected_bytes, size)
+        with self.assertRaises(UpstreamResponseError):
+            feed(ChatSSEAccumulator(max_collect_bytes=size - 1), *chunks)
+
+    def test_interleaved_indexless_ids_keep_order_and_arguments(self):
+        a, b = tool("a", "first", "{"), tool("b", "second", "{")
+        for frames in (([a, b],), ([a], [b])):
+            with self.subTest(frames=frames):
+                chunks = [event({"tool_calls": items}) for items in frames]
+                result = feed(ChatSSEAccumulator(), *chunks, event({"tool_calls": [
+                    tool("b", arguments='"b":2}'), tool("a", arguments='"a":1}')]}))
+                self.assertEqual(result["tool_calls"], [tool("a", "first", '{"a":1}', type="function"),
+                                                       tool("b", "second", '{"b":2}', type="function")])
+
+    def test_indexed_fragments_then_stable_references(self):
+        items = [tool("call_", "syn", index=4), tool("abc", "thetic", "{", index=4),
+                 tool("call_abc", arguments='"x"', index=4), tool("call_abc", arguments=":"),
+                 tool(arguments="1}")]
+        result = feed(ChatSSEAccumulator(), *(event({"tool_calls": [item]}) for item in items))
+        self.assertEqual(result["tool_calls"], [tool("call_abc", "synthetic", '{"x":1}', type="function")])
+
+    def test_ambiguous_ownership_and_contradictory_snapshots_fail(self):
+        a = tool("a", "lookup", "{", index=0)
+        b = tool("b", "lookup", "{", index=1)
+        first = event({"tool_calls": [a, b]})
+        for tail, code in (
+            (event({"tool_calls": [tool(arguments="}")]}), "invalid_tool_identity"),
+            (event({"tool_calls": [tool("b", index=0)]}), "invalid_tool_identity"),
+            (event({"tool_calls": [tool("a", index=2)]}), "invalid_tool_identity"),
+            (snapshot(tool_calls=[a]), "invalid_tool_identity"),
+            (snapshot(tool_calls=[a, tool("b", "other", "{}", index=1)]), "invalid_tool_identity"),
+            (snapshot(tool_calls=[a, tool("b", "lookup", "[]", index=1)]), "invalid_tool_arguments"),
+        ):
+            with self.subTest(tail=tail):
+                with self.assertRaises(upstream_io.SSEFormatError) as caught:
+                    feed(ChatSSEAccumulator(), first, tail)
+                self.assertEqual(caught.exception.code, code)
+
+    def test_snapshot_matches_original_slots_before_updating_any_id(self):
+        first = event({"tool_calls": [tool("call_", "look", "{", index=3)]})
+        complete = tool("call_a", "lookup", "{}", type="function")
+        result = feed(ChatSSEAccumulator(), first, snapshot(tool_calls=[complete]))
+        self.assertEqual(result["tool_calls"], [complete])
+        with self.assertRaises(httpx.RemoteProtocolError):
+            feed(ChatSSEAccumulator(), first, snapshot(tool_calls=[complete, {**complete, "id": "call_b"}]))
+        with self.assertRaises(httpx.RemoteProtocolError):
+            feed(ChatSSEAccumulator(), snapshot(tool_calls=[complete]),
+                 snapshot(tool_calls=[{**complete, "id": "call_ab", "index": 0}]))
+
+    def test_stable_reference_and_snapshot_reject_later_identity_changes(self):
+        first = tool("piece", "look", "{", index=0)
+        for reference in (event({"tool_calls": [tool("piece")]}), snapshot(tool_calls=[first])):
+            for changed in (tool("changed", index=0), tool(name="up", index=0)):
+                with self.subTest(reference=reference, changed=changed):
+                    with self.assertRaises(upstream_io.SSEFormatError) as caught:
+                        feed(ChatSSEAccumulator(), event({"tool_calls": [first]}),
+                             reference, event({"tool_calls": [changed]}))
+                    self.assertEqual(caught.exception.code, "invalid_tool_identity")
+
+    def test_id_collision_before_arguments_is_not_an_indexed_fragment(self):
+        first = event({"tool_calls": [tool("call_a", "first", index=0), tool("call_b", "second", index=1)]})
+        with self.assertRaises(httpx.RemoteProtocolError):
+            feed(ChatSSEAccumulator(), first, event({"tool_calls": [tool("call_b", arguments="{}", index=0)]}))
+
+    def test_snapshot_filter_text_is_checked_once(self):
+        refusal = "抱歉，系统检测到您当前输入的信息存在敏感内容，我无法响应您的请求，请检查后重新输入"
+        acc = ChatSSEAccumulator()
+        feed(acc, event({"refusal": refusal[:8]}), snapshot(refusal=refusal))
+        self.assertTrue(acc.filter_detector.retry_safe)
+
+    def test_collected_slot_limit_applies_even_without_a_byte_limit(self):
+        calls = [tool(str(i), "lookup", "{}") for i in range(upstream_io.MAX_TOOL_CALLS)]
+        self.assertEqual(len(feed(ChatSSEAccumulator(), snapshot(tool_calls=calls))["tool_calls"]), len(calls))
+        for frame in (snapshot, lambda **fields: event(fields)):
+            with self.subTest(frame=frame), self.assertRaises(httpx.RemoteProtocolError):
+                feed(ChatSSEAccumulator(), frame(tool_calls=calls + [tool("extra", "lookup", "{}")]))
+
+    def test_snapshot_must_preserve_every_populated_field(self):
+        missing = object()
+        for key in ("content", "reasoning_content", "refusal"):
+            for value in (missing, None, "", "changed"):
+                fields = {} if value is missing else {key: value}
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(upstream_io.SSEFormatError) as caught:
+                        feed(ChatSSEAccumulator(), event({key: "old"}), snapshot(**fields))
+                    self.assertEqual(caught.exception.code, "invalid_sse")
+        for key in ("tool_calls", "id", "name", "arguments"):
+            for value in (missing, None, [] if key == "tool_calls" else ""):
+                call = tool("a", "lookup", "{}", index=0)
+                first = event({"tool_calls": [call]})
+                fields = {"tool_calls": [tool("a", "lookup", "{}", index=0)]}
+                row = fields["tool_calls"][0]
+                target = fields if key == "tool_calls" else row if key == "id" else row["function"]
+                if value is missing:
+                    del target[key]
+                else:
+                    target[key] = value
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(upstream_io.SSEFormatError) as caught:
+                        feed(ChatSSEAccumulator(), first, snapshot(**fields))
+                    expected = "invalid_tool_arguments" if key == "arguments" else "invalid_tool_identity"
+                    self.assertEqual(caught.exception.code, expected)
+
+    def test_new_identity_clues_cannot_claim_an_unrelated_slot(self):
+        first = tool("a", "lookup", "{")
+        for frames in (([first, tool("a", arguments="}")],),
+                       ([first], [tool(arguments="}", index=4)]),
+                       ([tool(name="lookup", arguments="{", index=4)], [tool("a", arguments="}")])):
+            with self.subTest(frames=frames):
+                with self.assertRaises(upstream_io.SSEFormatError) as caught:
+                    feed(ChatSSEAccumulator(), *(event({"tool_calls": rows}) for rows in frames))
+                self.assertEqual(caught.exception.code, "invalid_tool_identity")
+        common = event({"tool_calls": [tool("prefix", "f", index=0), tool("prefix", "g", index=1)]})
+        tails = event({"tool_calls": [tool("A", arguments="{}", index=0), tool("B", arguments="{}", index=1)]})
+        self.assertEqual([t["id"] for t in feed(ChatSSEAccumulator(), common, tails)["tool_calls"]],
+                         ["prefixA", "prefixB"])
+
+    def test_indexed_snapshot_can_resolve_only_a_unique_unsealed_prefix(self):
+        first = event({"tool_calls": [tool("prefix", "look", "{")]})
+        complete = tool("prefixA", "lookup", "{}", index=4)
+        result = feed(ChatSSEAccumulator(), first, snapshot(tool_calls=[complete]))
+        self.assertEqual(result["tool_calls"], [tool("prefixA", "lookup", "{}", type="function")])
+        for tail in ((snapshot(tool_calls=[complete, {**complete, "id": "prefixB", "index": 5}]),),
+                     (event({"tool_calls": [tool("prefix")]}), snapshot(tool_calls=[complete]))):
+            with self.subTest(tail=tail):
+                with self.assertRaises(upstream_io.SSEFormatError) as caught:
+                    feed(ChatSSEAccumulator(), first, *tail)
+                self.assertEqual(caught.exception.code, "invalid_tool_identity")
+        overlapping = event({"tool_calls": [tool("pre", "look", "{"), tool("prefix", "look", "{")]})
+        with self.assertRaises(upstream_io.SSEFormatError) as caught:
+            feed(ChatSSEAccumulator(), overlapping, snapshot(tool_calls=[complete]))
+        self.assertEqual(caught.exception.code, "invalid_tool_identity")
+
+    def test_name_references_only_charge_new_utf8_bytes(self):
+        for name, declared in (("查", "查"), ("看", "看看")):
+            with self.subTest(declared=declared):
+                size = len(("a" + declared + "{}").encode())
+                acc = ChatSSEAccumulator(max_collect_bytes=size, declared_names=[declared])
+                first = event({"tool_calls": [tool("a", name, "{", index=0)]})
+                tail = event({"tool_calls": [tool(name=name, arguments="}", index=0)]})
+                self.assertEqual(feed(acc, first, tail)["tool_calls"], [tool("a", declared, "{}", type="function")])
+                self.assertEqual(acc.collected_bytes, size)
+
+    def test_text_and_nested_history_never_become_tool_calls(self):
+        fields = {"content": json.dumps(tool("sample", "lookup", "{}")),
+                  "messages": [{"role": "assistant", "tool_calls": [tool("nested", "lookup", "{}")]}]}
+        result = feed(ChatSSEAccumulator(), snapshot(**fields))
+        self.assertEqual(result["content"], fields["content"])
+        self.assertIsNone(result["tool_calls"])
+
+
 class OutputBudgetTests(unittest.TestCase):
     """Test collection budgets and bounded error-body reads."""
 

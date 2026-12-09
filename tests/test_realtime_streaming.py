@@ -303,14 +303,14 @@ class RealtimeTransportTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(b"error", wire)
 
     async def test_compatible_budget_snapshot_applies_to_repair_attempts(self):
-        policy = converter._StreamRequestPolicy("compatible", True, 3)
+        policy = converter._StreamRequestPolicy("compatible", True, 4)
         first = [
-            _line({"tool_calls": [{"index": 0, "id": "call_bad", "type": "function",
-                                   "function": {"name": "wrong", "arguments": "{}"}}]},
+            _line({"tool_calls": [{"index": 0, "id": "i", "type": "function",
+                                   "function": {"name": "w", "arguments": "{}"}}]},
                   "tool_calls"),
             "data: [DONE]\n\n",
         ]
-        second = [_line({"content": "long output"}), _line({}, "stop"), "data: [DONE]\n\n"]
+        second = iter([_line({"content": "1234"}), _line({"content": "5"}), _line({}, "stop"), "data: [DONE]\n\n"])
         responses = iter((_FixedResponse(first), _FixedResponse(second)))
         state = {"attempts": 0, "closed": 0}
 
@@ -328,10 +328,14 @@ class RealtimeTransportTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(converter.CONFIG, {"max_collect_bytes": 999, "tool_call_max_retry": 1}), \
              patch.object(converter, "_backend_stream", backend), \
              patch.object(converter, "_log"), patch.object(converter, "_note_cred_model_ok"):
-            with self.assertRaises(UpstreamResponseError):
+            with self.assertRaises(UpstreamResponseError) as caught:
                 _ = [chunk async for chunk in converter._chat_sse_lines(
                     "https://synthetic.invalid", {}, body, "auto", 0, "diag", policy=policy)]
         self.assertEqual(state, {"attempts": 2, "closed": 2})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertEqual(json.loads(caught.exception.raw)["error"]["code"], "response_too_large")
+        # The repair accepted four bytes of its own before the fifth exceeded the frozen limit.
+        self.assertEqual(next(second, None), _line({}, "stop"))
 
     async def test_realtime_native_http_error_keeps_real_preflight_status_at_asgi(self):
         @asynccontextmanager

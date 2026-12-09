@@ -76,6 +76,10 @@ Responses 投影不再修改工具定义或 schema。启用脱敏时，默认剥
 
 `stream_mode` 默认 `compatible`，可通过 `--stream-mode compatible|realtime`、`CODEBUDDY2API_STREAM_MODE` 或 WebUI 枚举配置；显式 CLI/环境来源会锁定该项。所有生成请求（含非流式）均在选路前冻结模式及 `max_collect_bytes`，并记录所选模式。热更新只影响后续请求，不改变在途请求及换号；非流式仍返回聚合 JSON，客户端不能按请求覆盖模式。
 
+聚合时，网关同时接受增量和完整的助手 `choice.message` 快照。快照必须保留已有的非空正文、思考、拒绝文本和原生工具字段，只有新增的 UTF-8 字节计入预算。如果索引、名称和参数都相容，且旧调用和快照行能唯一对应，快照可以补全尚未确认的 ID 前缀。每轮最多聚合 256 个调用。
+
+有明确 `index` 时，工具 ID、名称和参数可以同时分片。重复引用同一 ID 或收到完整快照后，网关即确认调用身份。只有既无索引又无 ID 的续片才可直接归入唯一的调用。网关按声明区分重复名称和同形分片；归属或名称仍有歧义、快照发生冲突时，直接返回 502，不重新生成，也不执行该轮工具。请求审计的 `attempts[].code` 用 `before_headers` 和 `read_interrupted` 区分响应头前的传输失败和读断，用 `invalid_sse` 标记帧格式错误，用 `invalid_tool_identity` 标记调用归属不明、身份冲突或缺失，用 `invalid_tool_arguments` 标记参数损坏或不完整。工具修复仍按 `tool_args_retry` / `tool_args_exhausted` 记录阶段和 token 数。
+
 非流式 Chat 请求路由到 `hy4flash-free` 时，网关会清除开头独占一行的已知工具闭标签，以及普通正文末尾孤立的 `</think>` 或 `</mm:think>`，并保留字面示例。开头配对的思考块可以补全缺失的 `reasoning_content`，答案可以从同一行开始。只有残片而没有有效输出时，网关返回 `502 empty_response`，审计日志仍保留上游报告的用量。
 
 上游以 `stop` 结束时，另起一行或紧接句末标点的完整 Hy4 工具块可以还原成标准调用。请求必须允许每个函数，参数也必须符合声明的类型和各层 `properties`、`required`、`items`、`additionalProperties` 约束。无法验证的工具块保留原文。网关一旦派发从正文恢复的 `WebSearch` 或 `WebFetch`，后续 Chat 轮失败时就返回该错误，不换账号或模型重跑工具循环。原生工具调用仍按原规则重试。

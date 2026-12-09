@@ -35,6 +35,39 @@ def sse_body(text="ok"):
     return "".join("data: " + json.dumps(c) + "\n\n" for c in chunks).encode() + b"data: [DONE]\n\n"
 
 
+def decoded_calls(route, stream, response):
+    if stream:
+        events = [json.loads(line[5:]) for line in response.iter_lines()
+                  if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+    if route == "/v1/responses":
+        body = next(e["response"] for e in events if e["type"] == "response.completed") if stream else response.json()
+        return [(item["call_id"], item["name"], json.loads(item["arguments"]))
+                for item in body["output"] if item["type"] == "function_call"]
+    if route == "/v1/messages":
+        if not stream:
+            return [(b["id"], b["name"], b["input"]) for b in response.json()["content"] if b["type"] == "tool_use"]
+        blocks = {}
+        for e in events:
+            if e["type"] == "content_block_start" and e["content_block"]["type"] == "tool_use":
+                block = e["content_block"]
+                blocks[e["index"]] = [block["id"], block["name"], ""]
+            elif e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta":
+                blocks[e["index"]][2] += e["delta"]["partial_json"]
+        return [(call_id, name, json.loads(args)) for _, (call_id, name, args) in sorted(blocks.items())]
+    if not stream:
+        return [(t["id"], t["function"]["name"], json.loads(t["function"]["arguments"]))
+                for t in response.json()["choices"][0]["message"]["tool_calls"]]
+    slots = {}
+    for e in events:
+        for choice in e["choices"]:
+            for t in choice["delta"].get("tool_calls", []):
+                slot = slots.setdefault(t["index"], ["", "", ""])
+                slot[0] += t.get("id") or ""
+                slot[1] += t["function"].get("name") or ""
+                slot[2] += t["function"].get("arguments") or ""
+    return [(call_id, name, json.loads(args)) for _, (call_id, name, args) in sorted(slots.items())]
+
+
 class StreamStatusTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(converter.CONFIG, {
@@ -76,6 +109,154 @@ class StreamStatusTests(unittest.TestCase):
                 payload["tools"] = TOOLS
         return self.client.post(route, json=payload)
 
+    def test_complete_message_calls_reach_all_aggregate_routes(self):
+        expected = [("call_1", "lookup", {"query": "one"}), ("call_2", "count", {"limit": 2})]
+        calls = [{"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                 for call_id, name, args in expected]
+        choice = {"message": {"role": "assistant", "tool_calls": calls}, "finish_reason": "tool_calls"}
+        wire = "data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n"
+        self.respond = lambda request: httpx.Response(200, text=wire)
+        for route in ROUTES:
+            for stream in (False, True):
+                with self.subTest(route=route, stream=stream):
+                    self.requests.clear()
+                    schema = {"type": "object"}
+                    body = {"model": "auto", "stream": stream, "messages": [{"role": "user", "content": "hi"}]}
+                    if route == "/v1/responses":
+                        body["input"] = body.pop("messages")
+                        body["tools"] = [{"type": "function", "name": n, "parameters": schema} for _, n, _ in expected]
+                    elif route == "/v1/messages":
+                        body.update(max_tokens=32, tools=[{"name": n, "input_schema": schema} for _, n, _ in expected])
+                    else:
+                        body["tools"] = [{"type": "function", "function": {"name": n, "parameters": schema}}
+                                         for _, n, _ in expected]
+                    response = self.client.post(route, json=body)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(len(self.requests), 1)
+                    self.assertEqual(decoded_calls(route, stream, response), expected)
+
+    def test_indexed_identity_and_arguments_can_arrive_in_the_same_fragments(self):
+        parts = [("call_", "look", "{"), ("A", "up", '"x":"A"}')]
+        choices = [{"delta": {"tool_calls": [{"index": 0, "id": call_id, "function": {
+            "name": name, "arguments": args}}]}} for call_id, name, args in parts]
+        choices.append({"delta": {}, "finish_reason": "tool_calls"})
+        wire = "".join("data: " + json.dumps({"choices": [c]}) + "\n\n" for c in choices) + "data: [DONE]\n\n"
+        self.respond = lambda request: httpx.Response(200, text=wire)
+        body = {"model": "auto", "messages": [{"role": "user", "content": "hi"}], "tools": [
+            {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]}
+        response = self.client.post(ROUTES[0], json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        choice, = response.json()["choices"]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["tool_calls"], [{"id": "call_A", "type": "function",
+                         "function": {"name": "lookup", "arguments": '{"x":"A"}'}}])
+        self.assertEqual(len(self.requests), 1)
+
+    def test_aggregate_resolves_repeated_name_from_request_declarations(self):
+        for name, names, expected in (("lookup", ["lookup"], "lookup"), ("ha", ["haha"], "haha"),
+                                      ("ha", ["ha", "haha"], None)):
+            with self.subTest(names=names):
+                self.requests.clear()
+                first = {"index": 0, "id": "a", "function": {"name": name, "arguments": "{"}}
+                last = {"index": 0, "function": {"name": name, "arguments": "}"}}
+                choices = [{"delta": {"tool_calls": [first]}},
+                           {"delta": {"tool_calls": [last]}, "finish_reason": "tool_calls"}]
+                wire = "".join("data: " + json.dumps({"choices": [c]}) + "\n\n" for c in choices) + "data: [DONE]\n\n"
+                self.respond = lambda request: httpx.Response(200, text=wire)
+                body = {"model": "auto", "messages": [{"role": "user", "content": "hi"}], "tools": [
+                    {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in names]}
+                response = self.client.post(ROUTES[0], json=body)
+                self.assertEqual(len(self.requests), 1)
+                self.assertEqual(response.status_code, 200 if expected else 502, response.text)
+                if expected:
+                    self.assertEqual(decoded_calls(ROUTES[0], False, response), [("a", expected, {})])
+
+    def test_collected_failure_attempts_in_sqlite(self):
+        from tempfile import TemporaryDirectory
+        from app.audit_store import AuditStore
+        from app.observability import AuditMiddleware
+
+        class Broken(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"private-text"}}]}\n\n'
+                raise httpx.RemoteProtocolError("private-read-error")
+
+        def before_headers(request):
+            raise httpx.ReadTimeout("private-open-error")
+
+        def frame(*calls):
+            return ("data: " + json.dumps({"choices": [{"delta": {"tool_calls": calls}}]}) + "\n\n").encode()
+
+        def message(**fields):
+            return ("data: " + json.dumps({"choices": [{"message": {"role": "assistant", **fields}}]}) + "\n\n").encode()
+
+        def response(data):
+            return lambda request: httpx.Response(200, content=data)
+
+        call = {"index": 0, "id": "private-id", "function": {"name": "WebSearch", "arguments": "{"}}
+        second = {**call, "index": 1, "id": "other-id"}
+        valid = {**call, "function": {"name": "WebSearch", "arguments": '{"query":"private-query"}'}}
+        sibling = {**valid, "index": 1, "id": "other-id"}
+        done = b"data: [DONE]\n\n"
+        cases = [
+            (before_headers, "transport", "before_headers", 1),
+            (lambda req: httpx.Response(200, stream=Broken()), "transport", "read_interrupted", 1),
+            (response(frame(call)), "transport", "read_interrupted", 1),
+            (response(b"data: not-json\n\n"), "upstream_sse", "invalid_sse", 1),
+            (response(frame(call, second) + frame({"function": {"arguments": "}"}}) + done),
+             "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame(call) + frame({**second, "index": 0}) + done), "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame(valid, sibling) + frame({"index": 0, "id": "other-id"}) + done),
+             "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame(valid, {**valid, "index": 1}) + done), "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame(valid) + frame({"id": "private-id"}) + frame({"index": 0, "id": "changed"}) + done),
+             "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame({"index": 0, "function": valid["function"]}) + done),
+             "tool_args_exhausted", "invalid_tool_identity", 2),
+            (response(frame({**valid, "function": {"arguments": "{}"}}) + done),
+             "tool_args_exhausted", "invalid_tool_identity", 2),
+            (response(frame({"index": 0, "type": "function"}) + done), "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame(valid) + message(content="final") + done), "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame(valid) + message(tool_calls=[{**valid, "function": {"name": "WebSearch"}}]) + done),
+             "upstream_sse", "invalid_tool_arguments", 1),
+            (response(frame({"id": "private-id", "function": call["function"]},
+                            {"id": "private-id", "function": {"arguments": '"query":"private-query"}'}}) + done),
+             "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame({"id": "private-id", "function": call["function"]}) +
+                      frame({"index": 4, "function": {"arguments": '"query":"private-query"}'}}) + done),
+             "upstream_sse", "invalid_tool_identity", 1),
+            (response(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' + done),
+             "upstream_sse", "invalid_sse", 1),
+            (response(frame({**valid, "function": {"name": "WebSearch", "arguments": []}}) + done),
+             "upstream_sse", "invalid_tool_arguments", 1),
+            (response(frame(call) + done), "tool_args_exhausted", "invalid_tool_arguments", 2),
+        ]
+        payload = {"model": "auto", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "web_search"}]}
+        directory = self.enterContext(TemporaryDirectory())
+        store = AuditStore(Path(directory) / "logs.sqlite3")
+        self.addCleanup(store.close)
+        client = self.enterContext(TestClient(AuditMiddleware(converter.app, {"audit_store": store})))
+        search = self.enterContext(patch.object(converter, "_web_search"))
+        converter.CONFIG["tool_call_max_retry"] = 1
+        for responder, stage, code, expected in cases:
+            with self.subTest(stage=stage, code=code, responder=responder):
+                store.clear("all")
+                self.respond = responder
+                self.requests.clear()
+                result = client.post(ROUTES[0], json=payload)
+                self.assertEqual(result.status_code, 502, result.text)
+                self.assertEqual(len(self.requests), expected)
+                search.assert_not_called()
+                record, = store.list_records()["items"]
+                entries = record["attempts"]
+                self.assertEqual([(e["stage"], e.get("code")) for e in entries if e["stage"] in
+                                  ("transport", "upstream_sse", "tool_args_exhausted")], [(stage, code)])
+                self.assertEqual(any(e["stage"] == "upstream_http" for e in entries), code != "before_headers")
+                if expected == 2:
+                    self.assertIn(("tool_args_retry", code), [(e["stage"], e.get("code")) for e in entries])
+                for private in ("private-", "other-id", "WebSearch", '"arguments":'):
+                    self.assertNotIn(private, json.dumps(entries))
+
     # Preserve upstream rejection status before streaming starts.
     def test_upstream_http_status_is_not_swallowed_by_streaming(self):
         for route in ROUTES:
@@ -91,6 +272,16 @@ class StreamStatusTests(unittest.TestCase):
                         self.assertEqual(streamed.status_code, status, streamed.text)
                         self.assertEqual(plain.status_code, status, plain.text)
                         self.assertEqual(len(self.requests), 1, "失败不得重放上游")
+
+    def test_aggregated_429_preserves_retry_after_without_replay(self):
+        self.respond = lambda request: httpx.Response(429, headers={"Retry-After": "17"}, json={"error": "limited"})
+        for route in ROUTES:
+            for stream in (True, False):
+                with self.subTest(route=route, stream=stream):
+                    self.requests.clear()
+                    response = self.post(route, stream=stream, tools=True)
+                    self.assertEqual((response.status_code, response.headers.get("Retry-After")), (429, "17"))
+                    self.assertEqual(len(self.requests), 1)
 
     # Surface transport failures consistently across response modes.
     def test_transport_failure_is_502_on_both_stream_modes(self):
