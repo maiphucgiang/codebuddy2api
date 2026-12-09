@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 from app import server_tools
+from app.cache_usage import cache_details
 from app.reasoning import extract_reasoning_text, map_reasoning_controls
 from app.upstream_io import (StreamOutputBudget, merge_tool_call_delta, new_tool_state,
                              seal_tool_identities, tool_identity_complete)
@@ -1073,17 +1074,14 @@ class ResponsesStreamConverter:
         if self._usage:
             u = self._usage
             reasoning_tokens = (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
-            # Omit unknown cache details instead of reporting a fabricated zero.
-            cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens",
-                                                                   u.get("cache_read_input_tokens"))
             usage = {
                 "input_tokens": u.get("prompt_tokens", u.get("input_tokens", 0)),
                 "output_tokens": u.get("completion_tokens", u.get("output_tokens", 0)),
                 "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
                 "total_tokens": u.get("total_tokens", 0),
             }
-            if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
-                usage["input_tokens_details"] = {"cached_tokens": cached}
+            if details := cache_details(u):
+                usage["input_tokens_details"] = details
 
         obj = {
             "id": self.resp_id,

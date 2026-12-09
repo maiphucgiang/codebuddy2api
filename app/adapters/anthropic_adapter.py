@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from app import server_tools
+from app.cache_usage import cache_details
 from app.reasoning import extract_reasoning_text, map_reasoning_controls
 from app.upstream_io import (StreamOutputBudget, merge_tool_call_delta, new_tool_state,
                              seal_tool_identities, tool_identity_complete)
@@ -22,15 +23,15 @@ def _rand_id(prefix: str = "") -> str:
 
 
 def map_usage_to_anthropic(u: dict) -> dict:
-    """Map Chat usage to Anthropic counters, subtracting cache reads from input tokens."""
-    cached = (u.get("cache_read_input_tokens")
-              or (u.get("prompt_tokens_details") or {}).get("cached_tokens")
-              or 0)
+    """Split inclusive Chat input into ordinary input, cache reads and cache writes."""
+    details = cache_details(u)
+    read = details.get("cached_tokens")
+    write = details.get("cache_write_tokens")
     return {
-        "input_tokens": max(u.get("prompt_tokens", 0) - cached, 0),
-        "cache_creation_input_tokens": u.get("cache_creation_input_tokens") or 0,
-        "cache_read_input_tokens": cached,
-        "output_tokens": u.get("completion_tokens", 0),
+        "input_tokens": max(u.get("prompt_tokens", u.get("input_tokens", 0)) - (read or 0) - (write or 0), 0),
+        "cache_creation_input_tokens": write,
+        "cache_read_input_tokens": read,
+        "output_tokens": u.get("completion_tokens", u.get("output_tokens", 0)),
     }
 
 

@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # Allow direct exe
 
 import asyncio
 import base64
+from contextlib import nullcontext
 import copy
 import json
 import unittest
@@ -44,14 +45,14 @@ def tool_call_result(name, arguments):
         "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}
 
 
-def tool_call_round(name, arguments):
+def tool_call_round(name, arguments, usage=None):
     return sse([
         {"id": "round", "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
             {"index": 0, "id": "call_1", "type": "function",
              "function": {"name": name, "arguments": json.dumps(arguments)}}]},
             "finish_reason": None}]},
         {"id": "round", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-         "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}},
+         "usage": usage if usage is not None else {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}},
     ])
 
 
@@ -91,12 +92,12 @@ def sse_events(text):
     return events
 
 
-def final_round(text="ok"):
+def final_round(text="ok", usage=None):
     return sse([
         {"id": "round", "choices": [{"index": 0,
          "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
         {"id": "round", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-         "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}},
+         "usage": usage if usage is not None else {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}},
     ])
 
 
@@ -240,6 +241,21 @@ class LoopTests(unittest.TestCase):
             "prompt_tokens_details": {"cached_tokens": 10},
             "completion_tokens_details": {"reasoning_tokens": 1}, "credit": 1.5})
         self.assertEqual(first["prompt_tokens"], 10)
+
+    def test_duplicate_token_aliases_count_once_per_round(self):
+        first = {"cached_tokens": 3, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 0,
+                 "input_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 4}}
+        last = {"cached_tokens": 7, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 2,
+                "input_tokens_details": {"cached_tokens": 7, "cache_write_tokens": 2}}
+        first.update(prompt_tokens=30, input_tokens=30, completion_tokens=2, output_tokens=2)
+        last.update(input_tokens=70, output_tokens=5)
+        _, result, _ = self.run_loop([tool_call_result("WebSearch", {"query": QUERY}) | {"usage": first},
+                                      self.ANSWER | {"usage": last}])
+        self.assertEqual(result["usage"], {"prompt_tokens": 100, "input_tokens": 100,
+                                           "completion_tokens": 7, "output_tokens": 7,
+                                           "cached_tokens": 10, "cache_read_input_tokens": 10,
+                                           "cache_creation_input_tokens": 6,
+                                           "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 6}})
 
     def test_usage_is_summed_when_client_tools_end_the_loop(self):
         _, result, _ = self.run_loop([
@@ -1403,6 +1419,112 @@ class ServerToolEndpointTests(fixtures.RegionRoutingTests):
         record = self.only_record(store)
         self.assertEqual((record["protocol"], record["public_model"]), ("search", "web-search"))
         self.assertFalse(any(a["stage"] == "server_tool" for a in record["attempts"]))
+
+    def final_usage(self, response, endpoint, stream):
+        self.assertEqual(response.status_code, 200, response.text)
+        if not stream:
+            return response.json()["usage"]
+        events = sse_events(response.text)
+        if endpoint == "messages":
+            self.assertEqual(events[0]["message"]["usage"], {"input_tokens": 0, "output_tokens": 0})
+            return next(e["usage"] for e in events if e["type"] == "message_delta")
+        if endpoint == "responses":
+            return next(e["response"]["usage"] for e in events if e["type"] == "response.completed")
+        return next(e["usage"] for e in events if e.get("usage"))
+
+    def test_cache_usage_across_protocols_and_audit_sources(self):
+        store, client = self.audited()
+        raw = {"prompt_tokens": 100, "completion_tokens": 7, "total_tokens": 107, "credit": 0.125,
+               "cached_tokens": 0, "cache_creation_input_tokens": 0,
+               "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 20},
+               "completion_tokens_details": {"reasoning_tokens": 3}}
+        for endpoint in fixtures.GENERATIONS:
+            for stream in (False, True):
+                for hook in (True, False):
+                    with self.subTest(endpoint=endpoint, stream=stream, hook=hook):
+                        store.clear("all")
+                        self.chat_rounds = [final_round(usage=raw)]
+                        with nullcontext() if hook else patch.object(converter, "observe_usage"):
+                            response = client.post("/v1/" + endpoint, json=self.payload(endpoint, stream=stream))
+                        usage = self.final_usage(response, endpoint, stream)
+                        if endpoint == "messages":
+                            self.assertEqual(usage, {"input_tokens": 20, "cache_read_input_tokens": 60,
+                                                     "cache_creation_input_tokens": 20, "output_tokens": 7})
+                        elif endpoint == "responses":
+                            self.assertEqual(usage, {"input_tokens": 100, "output_tokens": 7, "total_tokens": 107,
+                                                     "input_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 20},
+                                                     "output_tokens_details": {"reasoning_tokens": 3}})
+                        else:
+                            self.assertEqual(usage, raw)
+                        row = self.only_record(store)
+                        self.assertEqual((row["input_tokens"], row["output_tokens"], row["cache_read_tokens"],
+                                          row["cache_creation_tokens"]), (100, 7, 60, 20))
+                        source = "upstream_hook" if hook else ("wire_sse" if stream else "wire_json")
+                        self.assertEqual(row["usage_sources"]["input_tokens"], source)
+                        self.assertEqual(row["credit"], 0.125 if hook or endpoint == "chat/completions" else None)
+                        self.assertEqual(row["total_tokens"], 107 if hook or endpoint != "messages" else None)
+                        self.assertEqual(row["reasoning_tokens"], 3 if hook or endpoint != "messages" else None)
+
+    def test_messages_maps_inclusive_input_and_output_aliases(self):
+        self.chat_rounds = [final_round(usage={"input_tokens": 100, "output_tokens": 7,
+                            "input_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 20}})]
+        usage = self.client.post("/v1/messages", json=self.payload("messages")).json()["usage"]
+        self.assertEqual(usage, {"input_tokens": 20, "output_tokens": 7,
+                                 "cache_read_input_tokens": 60, "cache_creation_input_tokens": 20})
+
+    def test_sparse_cache_usage_is_not_inferred(self):
+        store, client = self.audited()
+        cases = (({"prompt_cache_hit_tokens": 60}, 60, None),
+                 ({"input_tokens_details": {"cache_write_tokens": 20}}, None, 20),
+                 ({"cache_write_tokens": 20}, None, 20),
+                 ({"cache_write_tokens": 0}, None, 0),
+                 ({"cached_tokens": 0, "cache_write_tokens": 0,
+                   "prompt_tokens_details": {"cache_read_input_tokens": 60, "cache_creation_input_tokens": 20}}, 60, 20),
+                 ({"input_tokens_details": {"prompt_cache_hit_tokens": 60, "prompt_cache_write_tokens": 20}}, 60, 20),
+                 ({"input_tokens_details": {"extra": {"cached_tokens": 60}, "prompt_cache_miss_tokens": 20}}, None, None),
+                 ({"cache_read_input_tokens": 0, "prompt_cache_write_tokens": 0}, 0, 0),
+                 ({"prompt_cache_miss_tokens": 100}, None, None),
+                 ({"cache": True, "prompt_cache_write_tokens": 2.5,
+                   "input_tokens_details": {"cached_tokens": -1, "cache_write_tokens": "3"}}, None, None))
+        for extra, read, write in cases:
+            raw = {"prompt_tokens": 100, "completion_tokens": 7, "total_tokens": 107, **extra}
+            for endpoint in fixtures.GENERATIONS:
+                with self.subTest(extra=extra, endpoint=endpoint):
+                    store.clear("all")
+                    self.chat_rounds = [final_round(usage=raw)]
+                    usage = self.final_usage(client.post("/v1/" + endpoint, json=self.payload(endpoint)), endpoint, False)
+                    if endpoint == "responses":
+                        details = {k: v for k, v in (("cached_tokens", read), ("cache_write_tokens", write)) if v is not None}
+                        self.assertEqual(usage.get("input_tokens_details"), details or None)
+                    elif endpoint == "messages":
+                        self.assertEqual(usage["input_tokens"], 100 - (read or 0) - (write or 0))
+                        for key, expected in (("cache_read_input_tokens", read), ("cache_creation_input_tokens", write)):
+                            value = usage[key]
+                            if expected is None:
+                                self.assertIsNone(value)
+                            else:
+                                self.assertIs(type(value), int)
+                                self.assertEqual(value, expected)
+                    else:
+                        self.assertEqual(usage, raw)
+                    row = self.only_record(store)
+                    self.assertEqual((row["input_tokens"], row["cache_read_tokens"], row["cache_creation_tokens"]),
+                                     (100, read, write))
+
+    def test_hosted_tool_sums_cache_categories_across_aliases(self):
+        store, client = self.audited()
+        first = {"prompt_tokens": 30, "completion_tokens": 2, "total_tokens": 32, "credit": 0.05,
+                 "cached_tokens": 0, "prompt_tokens_details": {"cache_read_input_tokens": 20, "cache_creation_input_tokens": 5}}
+        last = {"input_tokens": 70, "output_tokens": 5, "total_tokens": 75, "credit": 0.075,
+                "cache_read_input_tokens": 40, "cache_write_tokens": 15}
+        self.chat_rounds = [tool_call_round("WebSearch", {"query": QUERY}, usage=first), final_round(usage=last)]
+        payload = {**self.payload("responses", stream=True), "tools": [{"type": "web_search"}]}
+        usage = self.final_usage(client.post("/v1/responses", json=payload), "responses", True)
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]), (100, 7, 107))
+        self.assertEqual(usage["input_tokens_details"], {"cached_tokens": 60, "cache_write_tokens": 20})
+        row = self.only_record(store)
+        self.assertEqual((row["input_tokens"], row["output_tokens"], row["total_tokens"], row["credit"],
+                          row["cache_read_tokens"], row["cache_creation_tokens"]), (100, 7, 107, 0.125, 60, 20))
 
     def test_usage_is_summed_across_rounds_in_response_and_audit_record(self):
         store, client = self.audited()

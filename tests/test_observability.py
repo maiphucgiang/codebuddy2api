@@ -269,7 +269,7 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             ("/v1/responses", [b'data: {"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":2,"total_tokens":2,"credit":0}}}\n\n'], 0),
             ("/v1/messages", [b'data: {"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":8}}}\n\n',
                                b'data: {"type":"message_delta","usage":{"output_tokens":2}}\n\n',
-                               b'data: {"type":"message_stop"}\n\n'], 3),
+                               b'data: {"type":"message_stop"}\n\n'], 11),
         ):
             with self.subTest(path=path):
                 self.store.clear("all")
@@ -282,6 +282,37 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
                 if path.endswith("messages"):
                     self.assertEqual(record["cache_read_tokens"], 8)
                     self.assertIsNone(record["total_tokens"])
+
+    async def test_sparse_messages_deltas_replace_only_reported_input_parts(self):
+        net_read = {"input_tokens": 20, "cache_read_input_tokens": 60}
+        write = {"cache_creation_input_tokens": 20}
+        full = net_read | write
+        cases = (
+            (net_read, write, (100, 60, 20)),
+            (full, {"input_tokens": 20}, (100, 60, 20)),
+            (full, full, (100, 60, 20)),
+            (full, {"cache_read_input_tokens": 0}, (40, 0, 20)),
+            ({"cache_read_input_tokens": 60}, write, (None, 60, 20)),
+            ({"input_tokens": 0, "cache_read_input_tokens": 0}, write, (20, 0, 20)),
+        )
+        for start, delta, expected in cases:
+            with self.subTest(start=start, delta=delta):
+                self.store.clear("all")
+                events = [{"type": "message_start", "message": {"usage": start | {"output_tokens": 0}}},
+                          {"type": "message_delta", "usage": delta | {"output_tokens": 7}},
+                          {"type": "message_stop"}]
+                await self.stream([f"data: {json.dumps(event)}\n\n".encode() for event in events], "/v1/messages")
+                row = self.only_record()
+                self.assertEqual((row["input_tokens"], row["cache_read_tokens"], row["cache_creation_tokens"]), expected)
+                self.assertEqual(row["output_tokens"], 7)
+                self.assertIsNone(row["total_tokens"])
+
+    async def test_messages_start_placeholder_is_not_measured_usage(self):
+        await self.stream([b'data: {"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":0}}}\n\n',
+                           b'data: {"type":"message_stop"}\n\n'], "/v1/messages")
+        record = self.only_record()
+        self.assertIsNone(record["input_tokens"])
+        self.assertIsNone(record["output_tokens"])
 
     async def test_failed_responses_event_even_with_200(self):
         await self.stream([b'data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limited"}}}\n\n',
@@ -333,6 +364,17 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r["input_tokens"] == 9 and r["credit"] == 0 for r in records))
         observe_failure("outside_context")
         self.assertTrue(all(r["outcome"] == "success" for r in records))
+
+    async def test_messages_raw_input_overrides_inconsistent_wire_breakdown(self):
+        async def app(scope, receive, send):
+            observe_usage({"input_tokens": 4, "cache_read_input_tokens": 6, "credit": 0.25})
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b'{"type":"message","usage":'
+                        b'{"input_tokens":0,"cache_read_input_tokens":6,"cache_creation_input_tokens":2}}'})
+        await self.invoke(app, path="/v1/messages")
+        row = self.only_record()
+        self.assertEqual((row["input_tokens"], row["cache_read_tokens"], row["cache_creation_tokens"], row["credit"]),
+                         (4, 6, 2, 0.25))
 
     async def test_clear_during_inflight_respects_generation_and_epoch(self):
         for scope in ("details", "all"):

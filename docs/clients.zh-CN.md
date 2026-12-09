@@ -161,6 +161,8 @@ curl http://127.0.0.1:8787/v1/fetch -H "Authorization: Bearer YOUR_API_KEY" \
 - Responses 分别保留当前与历史工具身份。Schema 清理仅移除 schema 位置的布尔 `encrypted` 标记，保留属性名、定义及字面数据。
 - 命名空间工具（含嵌套和长名称）使用不超过 64 字符的合法 Chat 别名；Responses 输出与历史保留原命名空间和名称，普通工具名称保持不变。
 - 错误按客户端协议各自的形态返回（OpenAI 的 `error` 对象与 Anthropic 的 `{"type":"error"}`），状态码保留。实时模式可能先送出有效增量，随后才遇到非法终端状态、断连或大小错误；合法截断/过滤仍保留协议原生区别。客户端不能仅凭 SSE 已开启就认定最终成功。
+- Chat 的 `prompt_tokens`、Responses 的 `input_tokens` 和审计输入总数都包含缓存读写。Responses 只在上游报告时才在 `input_tokens_details` 中返回 `cached_tokens` 或 `cache_write_tokens`。Messages 的 `input_tokens` 不含缓存读写，未报告的缓存计数为 `null`。
+- 托管工具请求按上游轮次合计输入、输出和缓存读写。对于同一条 Messages 流，每次用量更新只替换本帧报告的计数。
 - `POST /v1/messages/count_tokens` 返回按字符估算的启发式结果，用于预算参考，不是精确计数。
 
 完整的请求处理规则见[进阶参考](advanced.zh-CN.md#请求边界)。

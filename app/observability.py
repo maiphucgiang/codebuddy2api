@@ -15,6 +15,7 @@ import json
 import time
 
 from app.audit_store import AuditStore, METRICS, number, safe_agent, safe_attempt, safe_label
+from app.cache_usage import cache_details
 from app.request_context import PATHS, current_context, ensure_context
 
 _PARSE_LIMIT = 16384
@@ -109,29 +110,17 @@ def normalize_usage(usage):
             if value is not None:
                 result[key] = value
                 break
-    # Providers report cache/reasoning counters through several fields at once,
-    # and some ship a permanent zero alias next to the real counter (CodeBuddy's
-    # top-level cached_tokens: 0 beside prompt_tokens_details.cached_tokens).
-    # The largest candidate wins so a broken zero cannot shadow a real value.
-    best_of = {
-        "cache_read_tokens": (
-            ("cache_read_tokens", "cache_read_input_tokens", "cached_tokens", "cache",
-             "prompt_cache_hit_tokens"),
-            ((("input_tokens_details", "prompt_tokens_details"), "cached_tokens"),)),
-        "cache_creation_tokens": (
-            ("cache_creation_tokens", "cache_creation_input_tokens", "prompt_cache_write_tokens"),
-            ()),
-        "reasoning_tokens": (
-            ("reasoning_tokens", "reasoning", "completion_thinking_tokens"),
-            ((("output_tokens_details", "completion_tokens_details"), "reasoning_tokens"),)),
-    }
-    for key, (names, nested) in best_of.items():
-        candidates = [number(usage.get(name)) for name in names]
-        for parents, child in nested:
-            candidates += [number(_mapping(usage.get(parent)).get(child)) for parent in parents]
-        present = [value for value in candidates if value is not None]
-        if present:
-            result[key] = max(present)
+    details = cache_details(usage)
+    if "cached_tokens" in details:
+        result["cache_read_tokens"] = details["cached_tokens"]
+    if "cache_write_tokens" in details:
+        result["cache_creation_tokens"] = details["cache_write_tokens"]
+    reasoning = [usage.get(key) for key in ("reasoning_tokens", "reasoning", "completion_thinking_tokens")]
+    reasoning.extend(_mapping(usage.get(key)).get("reasoning_tokens")
+                     for key in ("output_tokens_details", "completion_tokens_details"))
+    known = [n for value in reasoning if (n := number(value)) is not None]
+    if known:
+        result["reasoning_tokens"] = max(known)
     return result
 
 
@@ -150,6 +139,7 @@ class _Observation:
     first_token_ms: float | None = None
     usage_priority: dict = field(default_factory=dict)
     usage_sources: dict = field(default_factory=dict)
+    messages_wire_input: dict = field(default_factory=dict)
     parser_dropped: int = 0
 
     def fail(self, code):
@@ -157,8 +147,18 @@ class _Observation:
         self.failure_seq += 1
         self.record["error_code"] = safe_label(code, 80) or "upstream_error"
 
-    def usage(self, value, source, priority):
+    def usage(self, value, source, priority, *, messages_wire=False):
         fields = normalize_usage(value)
+        if messages_wire:
+            # Messages deltas are cumulative snapshots that can omit unchanged input parts.
+            parts = self.messages_wire_input
+            if (net := number(_mapping(value).get("input_tokens"))) is not None:
+                parts["input_tokens"] = net
+            for key in ("cache_read_tokens", "cache_creation_tokens"):
+                if key in fields:
+                    parts[key] = fields[key]
+            if "input_tokens" in parts:
+                fields["input_tokens"] = sum(parts.values())
         for key, counter in fields.items():
             if priority >= self.usage_priority.get(key, -1):
                 self.record[key] = counter
@@ -186,8 +186,11 @@ class _Observation:
         if response.get("error"):
             self.fail(_mapping(response["error"]).get("code") or "upstream_error")
         for item in (value, response, _mapping(value.get("message"))):
-            if "usage" in item:
-                self.usage(item["usage"], source, 1)
+            usage = item.get("usage")
+            # The gateway starts Messages streams before it receives any measured counts.
+            placeholder = kind == "message_start" and usage == {"input_tokens": 0, "output_tokens": 0}
+            if usage is not None and not placeholder:
+                self.usage(usage, source, 1, messages_wire=self.record.get("protocol") == "messages")
             model = safe_label(item.get("model"))
             if model and not self.record.get("public_model"):
                 self.record["public_model"] = model
