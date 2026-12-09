@@ -129,6 +129,12 @@ class ReasoningEndpointTests(unittest.TestCase):
         low, high = ({**default, "supportedEfforts": [value]} for value in ("low", "high"))
         cases = [(None, None), ({}, None), (model(reasoning={"effort": "low"}), None),
                  (shared(low, high), None), (shared(default, high), None), (shared(default, low), "low"),
+                 (shared({"defaultEffort": " low "}, {"defaultEffort": " low ", "supportedEfforts": ["low"]}), "low"),
+                 (model("\thigh\n"), "high"), (model(reasoning={"defaultEffort": " high "}), "high"),
+                 (model(reasoning={"defaultEffort": " ultra ", "supportedEfforts": ["ultra"]}), "ultra"),
+                 (model(reasoning={"defaultEffort": " high ", "supportedEfforts": ["low"]}), None),
+                 (model(reasoning={"defaultEffort": " none "}), "none"),
+                 (model(onlyReasoning=True, reasoning={"defaultEffort": " none "}), None),
                  (model(reasoning=None), None),
                  (model("  "), None), (model(2), None), (model(supportsReasoning=False), None),
                  (model(reasoning={"defaultEffort": "low", "supportedEfforts": ["high"]}), None),
@@ -152,7 +158,7 @@ class ReasoningEndpointTests(unittest.TestCase):
 
     def test_catalog_default_preserves_explicit_validation_and_outbound_size_limit(self):
         with patch.dict(gateway.CONFIG, chat_use_catalog_default_effort=True, max_request_bytes=1024):
-            for invalid in (False, "unsupported"):
+            for invalid in (False, "unsupported", " high "):
                 response, sent = self.post("chat/completions", payload("chat/completions", reasoning_effort=invalid))
                 self.assertEqual(response.status_code, 400, response.text)
                 self.assertEqual(sent, [])
@@ -402,7 +408,10 @@ class ReasoningRoutingTests(fixtures.GatewayFixture, unittest.TestCase):
                 store.update_model("shared-model", rule, store.revision, {"shared-model"})
                 _, sent = self.fx.post_ok("chat/completions", body, {account})
                 self.assertEqual(sent["model"], "shared-model")
-                self.assertEqual(sent.get("reasoning_effort"), expected)
+                if expected is None:
+                    self.assertNotIn("reasoning_effort", sent)
+                else:
+                    self.assertEqual(sent["reasoning_effort"], expected)
             store.update_model("shared-model", {**rule, "enabled": False}, store.revision, {"shared-model"})
             self.fx.post_rejected("chat/completions", body, (404,))
 

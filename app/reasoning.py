@@ -112,7 +112,10 @@ def catalog_default_effort(model):
     if not isinstance(reasoning, dict):
         return None
     effort = reasoning.get("defaultEffort")
-    if not isinstance(effort, str) or not effort.strip():
+    if not isinstance(effort, str):
+        return None
+    effort = effort.strip()
+    if not effort:
         return None
     if "supportedEfforts" in reasoning:
         options = reasoning["supportedEfforts"]
