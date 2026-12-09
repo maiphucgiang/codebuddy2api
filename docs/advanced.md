@@ -305,7 +305,9 @@ python3 scripts/probe_max_tokens.py --key "$CODEBUDDY2API_KEY" --dry-run
 
 ## Reasoning compatibility
 
-Messages `enabled` / `adaptive` activate Chat reasoning; `output_config.effort` and Responses `reasoning.effort` map to `reasoning_effort`. An explicit top-level `reasoning_effort` takes precedence, except Messages `disabled` always selects `none`; model capability checks still apply. Omitted controls leave upstream defaults unchanged.
+For `/v1/chat/completions`, enable `chat_use_catalog_default_effort` in WebUI settings or set `CODEBUDDY2API_CHAT_USE_CATALOG_DEFAULT_EFFORT=true` (default: `false`). If `reasoning_effort` is omitted, each attempt uses the selected account and model's `reasoning.defaultEffort`. Missing or conflicting declarations leave the field unset. Each request keeps the switch value it started with.
+
+Messages `enabled` / `adaptive` activate Chat reasoning; `output_config.effort` and Responses `reasoning.effort` map to `reasoning_effort`. An explicit top-level `reasoning_effort` takes precedence, except Messages `disabled` always selects `none`; model capability checks still apply. For Messages and Responses, omitted controls leave upstream defaults unchanged.
 
 Without an explicit effort, Messages activation uses the selected account's `reasoning.defaultEffort` or legacy `reasoning.effort`, restricted to its declared options. Otherwise it prefers `high`, then an available option; unknown declarations fall back to `high`. Failover resolves the replacement account's default again.
 

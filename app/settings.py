@@ -133,6 +133,8 @@ SCHEMA = {
     "housekeep_concurrency": _item(4, "integer", "后台维护并发数", env="CODEBUDDY2API_HOUSEKEEP_CONCURRENCY",
                                    minimum=1, maximum=16),
     "model_capability_guard": _item(True, "boolean", "模型能力预检", env="CODEBUDDY2API_MODEL_CAPABILITY_GUARD"),
+    "chat_use_catalog_default_effort": _item(False, "boolean", "Chat 省略思考强度时使用模型目录默认档",
+                                            env="CODEBUDDY2API_CHAT_USE_CATALOG_DEFAULT_EFFORT"),
     "max_images": _item(16, "integer", "单请求图片上限", env="CODEBUDDY2API_MAX_IMAGES", minimum=0, maximum=10000),
     "image_policy": _item("truncate", "string", "超额图片策略", env="CODEBUDDY2API_IMAGE_POLICY", choices=["truncate", "error"]),
     "max_request_bytes": _item(32 * 1024 * 1024, "integer", "请求字节上限", env="CODEBUDDY2API_MAX_REQUEST_BYTES", minimum=1, maximum=1024**3),

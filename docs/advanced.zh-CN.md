@@ -306,7 +306,9 @@ python3 scripts/probe_max_tokens.py --key "$CODEBUDDY2API_KEY" --dry-run
 
 ## 思考兼容
 
-Messages 的 `enabled` / `adaptive` 启用 Chat 推理，`output_config.effort` 和 Responses 的 `reasoning.effort` 映射为 `reasoning_effort`。显式顶层 `reasoning_effort` 优先，但 Messages 的 `disabled` 始终使用 `none`；模型能力检查仍生效。未提供控制参数时保留上游默认行为。
+`/v1/chat/completions` 默认不补思考档位。可在 WebUI 设置中开启 `chat_use_catalog_default_effort`，或设置 `CODEBUDDY2API_CHAT_USE_CATALOG_DEFAULT_EFFORT=true`（默认 `false`）。仅当请求省略 `reasoning_effort` 时，网关才会在每次选路后使用所选账号和模型的 `reasoning.defaultEffort`。声明缺失或冲突时仍省略该字段。每个请求沿用入站时的开关值。
+
+Messages 的 `enabled` / `adaptive` 启用 Chat 推理，`output_config.effort` 和 Responses 的 `reasoning.effort` 映射为 `reasoning_effort`。显式顶层 `reasoning_effort` 优先，但 Messages 的 `disabled` 始终使用 `none`；模型能力检查仍生效。这两个协议未提供控制参数时保留上游默认行为。
 
 未指定强度时，Messages 从实际选中账号的 `reasoning.defaultEffort` 或旧 `reasoning.effort` 选择声明支持的默认值；否则优先 `high`，再选可用选项，声明未知时回落为 `high`。换号后重新解析新账号的默认值。
 

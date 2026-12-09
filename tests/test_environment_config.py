@@ -132,6 +132,21 @@ class EnvironmentConfigTests(unittest.TestCase):
         self.assertEqual(explicit['catalog_probe_mode'], 'representative')
 
 
+    def test_chat_catalog_effort_schema_and_environment_lock(self):
+        key = 'chat_use_catalog_default_effort'
+        env = 'CODEBUDDY2API_CHAT_USE_CATALOG_DEFAULT_EFFORT'
+        _, items, config = self.start()
+        self.assertIs(config[key], False)
+        self.assertEqual((items[key]['type'], items[key]['mode'], items[key]['locked']), ('boolean', 'hot', False))
+        _, items, config = self.start(saved={key: True})
+        self.assertIs(config[key], True)
+        self.assertEqual(items[key]['source'], 'management')
+        _, items, config = self.start({env: 'false'})
+        self.assertIs(config[key], False)
+        self.assertEqual((items[key]['source'], items[key]['locked']), ('environment', True))
+        with self.assertRaises(ValueError):
+            self.start({env: 'invalid'})
+
     def test_capability_guard_defaults_precedence_and_validation(self):
         _, items, config = self.start()
         self.assertTrue(config['model_capability_guard'])
