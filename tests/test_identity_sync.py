@@ -92,10 +92,10 @@ class IdentitySyncTests(unittest.TestCase):
 
     def test_official_versions_and_private_data_are_profile_scoped(self):
         expected = {
-            "cn-cli": ("CLI/2.179.3 CodeBuddy/2.179.3", "2.179.3", "false", "2.179.3"),
-            "intl-cli": ("CLI/2.179.3 CodeBuddy/2.179.3", "2.179.3", "false", "2.179.3"),
-            "cn-work": ("WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "5.9.3", "false", "5.9.3:2.165.0"),
-            "intl-work": ("WorkBuddy/5.9.4 WorkBuddy AI/5.9.4 CLI/2.165.0", "5.9.4", "true", "5.9.4:2.165.0"),
+            "cn-cli": ("CLI/2.190.0 CodeBuddy/2.190.0", "2.190.0", "false", "2.190.0"),
+            "intl-cli": ("CLI/2.190.0 CodeBuddy/2.190.0", "2.190.0", "false", "2.190.0"),
+            "cn-work": ("WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", "5.12.3", "false", "5.12.3:2.181.0"),
+            "intl-work": ("WorkBuddy/5.12.4 WorkBuddy AI/5.12.4 CLI/2.181.0", "5.12.4", "true", "5.12.4:2.181.0"),
         }
         for profile, (user_agent, ide_version, private_data, revision) in expected.items():
             with self.subTest(profile=profile):
