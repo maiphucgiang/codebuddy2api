@@ -160,6 +160,8 @@ Image and video endpoints backed by the upstream `/v2/images/*` and `/v2/videos/
 - Responses keeps current and historical tool identities distinct. Schema cleanup removes only boolean `encrypted` markers in schema positions, preserving property names, definitions and literal data.
 - Namespaced tools use Chat-safe aliases of at most 64 characters, including nested and long identities; Responses output and history retain the original namespace and name. Plain tool names stay unchanged.
 - Errors follow the client protocol's own shape (OpenAI `error` object vs Anthropic `{"type":"error"}`), and status codes are preserved. Realtime mode can deliver useful deltas before a later invalid terminal, disconnect or size error; valid truncation/filter distinctions remain native. Clients must not treat an opened SSE connection as proof of successful completion.
+- Chat `prompt_tokens`, Responses `input_tokens`, and audit input counts include cache reads and writes. Responses includes `cached_tokens` and `cache_write_tokens` in `input_tokens_details` only when reported. Messages `input_tokens` excludes both cache categories; unreported cache counts are `null`.
+- Hosted tool requests sum input, output, and cache counts across upstream rounds. Within a Messages stream, each usage update replaces only the counts it reports.
 - `POST /v1/messages/count_tokens` returns a character-based heuristic estimate for budgeting, not an exact count.
 
 See the [advanced reference](advanced.md#request-boundaries) for the full request-processing rules.
