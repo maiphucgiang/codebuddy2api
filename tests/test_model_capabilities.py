@@ -80,7 +80,9 @@ class MetadataTests(unittest.TestCase):
                                     maxOutputTokens=1024, reasoning={"supportedEfforts": ["low"]}))
         self.assertEqual({e[0] for e in errors}, {"unsupported_image_input", "unsupported_tools", "unsupported_reasoning",
                                                "unsupported_reasoning_effort", "model_output_limit"})
-        self.assertEqual(caps.Requirements.from_request({"max_completion_tokens": 999999}).max_output, None)
+        req = caps.Requirements.from_request({"max_tokens": 128}, {"max_completion_tokens": 128})
+        self.assertEqual(req.violations(model(maxOutputTokens=127))[0][:2],
+                         ("model_output_limit", "max_completion_tokens"))
         self.assertTrue(caps.Requirements(effort="none").violations(model(onlyReasoning=True)))
 
     def test_context_snapshots_guard_for_the_whole_request(self):
@@ -201,6 +203,104 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
         self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(response.json()["error"]["code"], "reasoning_required")
         self.assertEqual(self.fx.requests, [])
+
+
+class ChatOutputLimitTests(fixtures.GatewayFixture, unittest.TestCase):
+    def chat(self, *, stream=False, **limits):
+        payload = self.fx.payload(stream=stream)
+        del payload["max_tokens"]
+        return {**payload, **limits}
+
+    def assert_wire_limit(self, body, expected):
+        self.assertNotIn("max_completion_tokens", body)
+        if expected is None:
+            self.assertNotIn("max_tokens", body)
+        else:
+            self.assertEqual(body["max_tokens"], expected)
+
+    def assert_chat_error(self, payload, param):
+        before = len(self.fx.requests)
+        response = self.fx.client.post("/v1/chat/completions", json=payload)
+        self.assertEqual(response.status_code, 400, response.text)
+        error = response.json()["error"]
+        self.assertEqual((error["type"], error["param"]), ("invalid_request_error", param))
+        self.assertEqual(len(self.fx.requests), before)
+        return error
+
+    def test_both_regions_forward_only_the_canonical_limit(self):
+        for profile in ("cn-cli", "intl-work"):
+            self.fx.configure(profiles=(profile,))
+            for stream in (False, True):
+                for limits, expected in (({}, None), ({"max_tokens": None, "max_completion_tokens": None}, None),
+                                         ({"max_completion_tokens": 2**53 - 1}, 2**53 - 1),
+                                         ({"max_tokens": 1, "max_completion_tokens": None}, 1),
+                                         ({"max_tokens": None, "max_completion_tokens": 7}, 7),
+                                         ({"max_tokens": 8, "max_completion_tokens": 8}, 8)):
+                    with self.subTest(profile=profile, stream=stream, limits=limits):
+                        payload = self.chat(stream=stream, **limits)
+                        _, body = self.fx.post_ok("chat/completions", payload, {profile})
+                        self.assert_wire_limit(body, expected)
+                        self.assertEqual(body["model"], payload["model"])
+                        self.assertEqual(body["messages"][-1], payload["messages"][-1])
+
+    def test_type_range_and_conflict_checks_precede_routing_even_without_guard(self):
+        for guard in (True, False):
+            with patch.dict(gateway.CONFIG, model_capability_guard=guard):
+                for field, other in (("max_tokens", "max_completion_tokens"), ("max_completion_tokens", "max_tokens")):
+                    for value in (True, 1.0, "1", 0, -1, 2**53, [], {}):
+                        with self.subTest(guard=guard, field=field, value=value):
+                            self.assert_chat_error(self.chat(**{field: value, other: 1}), field)
+                with self.subTest(guard=guard, conflict=True):
+                    payload = self.chat(model="missing-model", max_tokens=1, max_completion_tokens=2)
+                    error = self.assert_chat_error(payload, "max_completion_tokens")
+                    for name in ("max_tokens", "max_completion_tokens"):
+                        self.assertIn(name, error["message"])
+
+    def test_catalog_limit_uses_the_client_field_and_guard(self):
+        self.fx.configure(profiles=("intl-cli",))
+        self.fx.account_catalogs({"intl-cli": [model(maxOutputTokens=8)]})
+        for stream in (False, True):
+            for param in ("max_tokens", "max_completion_tokens"):
+                with self.subTest(stream=stream, param=param):
+                    payload = self.chat(stream=stream, **{param: 9})
+                    error = self.assert_chat_error(payload, param)
+                    self.assertEqual(error["code"], "model_output_limit")
+                    with patch.dict(gateway.CONFIG, model_capability_guard=False):
+                        _, body = self.fx.post_ok("chat/completions", payload, {"intl-cli"})
+                        self.assert_wire_limit(body, 9)
+
+    def test_other_protocols_ignore_the_chat_alias(self):
+        self.fx.configure(profiles=("cn-work",))
+        self.fx.account_catalogs({"cn-work": [model(maxOutputTokens=37)]})
+        for protocol, field in (("responses", "max_output_tokens"), ("messages", "max_tokens")):
+            for native in (True, False):
+                with self.subTest(protocol=protocol, native=native):
+                    payload = self.fx.payload(protocol)
+                    payload["max_completion_tokens"] = 38
+                    if not native:
+                        del payload[field]
+                    _, body = self.fx.post_ok(protocol, payload, {"cn-work"})
+                    self.assert_wire_limit(body, 37 if native else None)
+
+    def test_account_retry_reuses_the_normalized_budget(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.fx.configure(profiles=("cn-cli", "intl-cli"))
+                attempts = []
+
+                def respond(request):
+                    attempts.append(request)
+                    self.fx.response_status = 429 if len(attempts) == 1 else 200
+                    return self.fx.handle_upstream(request)
+
+                with self.responder(respond), patch.dict(gateway.CONFIG, failover_max=1):
+                    payload = self.chat(stream=stream, max_completion_tokens=17)
+                    response = self.fx.client.post("/v1/chat/completions", json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual({r.headers["x-user-id"] for r in attempts}, {"cn-cli", "intl-cli"})
+                for request in attempts:
+                    self.assert_wire_limit(fixtures.request_json(request), 17)
 
 
 if __name__ == "__main__":

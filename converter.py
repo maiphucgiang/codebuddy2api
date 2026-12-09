@@ -2963,7 +2963,7 @@ BUILTIN_MODEL_ROUTE_GROUPS = {
 # Supported optional upstream request fields.
 PASSTHROUGH_BODY_KEYS = {
     "model", "messages", "tools", "tool_choice", "temperature",
-    "max_tokens", "max_completion_tokens", "top_p", "stream",
+    "top_p", "stream",
     "stream_options", "stop", "presence_penalty", "frequency_penalty",
     "n", "response_format", "seed", "user", "reasoning_effort", "prompt_cache_key",
     "verbosity", "reasoning_summary", "parallel_tool_calls",
@@ -4556,6 +4556,9 @@ async def chat_completions(request: Request,
     # Forward only supported request fields.
     client_wants_stream = _client_wants_stream(payload)
     body = {k: payload[k] for k in PASSTHROUGH_BODY_KEYS if k in payload}
+    max_tokens = model_capabilities.chat_output_limit(payload)
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
     # Gateway-executed web tools: hosted web_search tool types plus web_search_options.
     server_spec: dict = {}
     if isinstance(body.get("tools"), list) and body["tools"]:
