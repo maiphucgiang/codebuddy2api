@@ -5,6 +5,7 @@ import gzip
 from contextlib import asynccontextmanager, contextmanager
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from io import StringIO
 import math
 import time
 
@@ -25,10 +26,16 @@ class UpstreamResponseError(Exception):
         super().__init__(f"upstream HTTP {status}")
 
 
-def empty_response_error() -> UpstreamResponseError:
+class EmptyResponseError(UpstreamResponseError):
+    """Preserve the empty-response payload while identifying a local validation failure."""
+
+    code = "invalid_sse"
+
+
+def empty_response_error() -> EmptyResponseError:
     raw = {"error": {"type": "upstream_error", "code": "empty_response",
                      "message": "Upstream SSE ended without output"}}
-    return UpstreamResponseError(502, json.dumps(raw).encode("utf-8"))
+    return EmptyResponseError(502, json.dumps(raw).encode("utf-8"))
 
 
 class UpstreamHTTPError(UpstreamResponseError):
@@ -176,6 +183,152 @@ def parse_retry_after(value, *, now=None) -> int | None:
         return None
 
 
+class SSEFormatError(httpx.RemoteProtocolError):
+    """Identify invalid SSE separately from transport-level protocol failures."""
+
+    code = "invalid_sse"
+
+
+class _InvalidToolIdentity(SSEFormatError):
+    code = "invalid_tool_identity"
+
+
+class _InvalidToolArguments(SSEFormatError):
+    code = "invalid_tool_arguments"
+
+
+def _append_field(buffer, value, charge, *, snapshot, conflict=SSEFormatError):
+    """Append a delta or the missing suffix of a cumulative field."""
+    if value is None:
+        return ""
+    if snapshot:
+        length = buffer.tell()
+        if length > len(value) or not value.startswith(buffer.getvalue()):
+            raise conflict("conflicting snapshot")
+        value = value[length:]
+    if value:
+        charge(value)
+        buffer.write(value)
+    return value
+
+
+class _CollectedCall:
+    def __init__(self):
+        self.index = None
+        self.id = StringIO()
+        self.name = StringIO()
+        self.arguments = StringIO()
+        self.id_confirmed = False
+        self.name_confirmed = False
+
+    def result(self):
+        return {"type": "function", "id": self.id.getvalue() or None,
+                "function": {"name": self.name.getvalue() or None, "arguments": self.arguments.getvalue()}}
+
+
+class _CollectedTools:
+    """Resolve explicit indexes and stable IDs without assigning an index to anonymous deltas."""
+
+    def __init__(self, charge):
+        self.charge = charge
+        self.calls = []
+        self.by_index = {}
+        self.by_id = {}
+        self.pending = set()
+
+    def _known(self, index, call_id):
+        indexed = self.by_index.get(index)
+        named = self.by_id.get(call_id)
+        if call_id and (index is None or indexed is not None):
+            for slot in self.pending:
+                if slot.id.tell() == len(call_id) and slot.id.getvalue() == call_id:
+                    if named is not None:
+                        raise _InvalidToolIdentity("Ambiguous upstream tool id")
+                    named = slot
+        if named is not None and index is not None:
+            if named.index not in (None, index) or (indexed is not None and named is not indexed):
+                raise _InvalidToolIdentity("conflicting tool index and id")
+        return indexed or named
+
+    def _infer(self, index, call_id, candidates, *, snapshot):
+        if index is not None:
+            candidates = [] if call_id else [s for s in candidates if s.index is None]
+        elif call_id:
+            candidates = [s for s in candidates if not s.id_confirmed and (not s.id.tell() or
+                          (snapshot and s.id.tell() <= len(call_id) and call_id.startswith(s.id.getvalue())))]
+        if len(candidates) > 1:
+            raise _InvalidToolIdentity("ambiguous tool call")
+        return next(iter(candidates), None)
+
+    def snapshot_slots(self, rows):
+        # Match exact references first, then resolve prefixes against the same pre-snapshot state.
+        slots = [self._known(index, call_id) for index, call_id, *_ in rows]
+        unmatched = set(self.calls).difference(slots)
+        for i, (index, call_id, *_) in enumerate(rows):
+            if slots[i] is None:
+                slots[i] = self._infer(index, call_id, unmatched, snapshot=True)
+        matched = [s for s in slots if s is not None]
+        if len(set(matched)) != len(matched) or len(matched) != len(self.calls):
+            raise _InvalidToolIdentity("conflicting tool snapshot")
+        return slots
+
+    def merge(self, index, call_id, name, arguments, *, snapshot, slot=None):
+        if not snapshot:
+            slot = self._known(index, call_id)
+            if slot is None:
+                candidates = self.pending if index is None and call_id else self.calls
+                slot = self._infer(index, call_id, candidates, snapshot=False)
+        if slot is None:
+            if len(self.calls) >= MAX_TOOL_CALLS:
+                raise ValueError("too many tool calls")
+            slot = _CollectedCall()
+            self.calls.append(slot)
+            self.pending.add(slot)
+        if index is not None:
+            if self.by_index.get(index, slot) is not slot:
+                raise _InvalidToolIdentity("duplicate tool index")
+            self.by_index[index] = slot
+            slot.index = index
+        if snapshot and ((call_id == "" and slot.id.tell()) or (name == "" and slot.name.tell())):
+            raise _InvalidToolIdentity("empty snapshot identity")
+        reference = snapshot or (index is None and bool(call_id))
+        repeated_id = call_id and len(call_id) == slot.id.tell() and call_id == slot.id.getvalue()
+        repeated_name = name and len(name) == slot.name.tell() and name == slot.name.getvalue()
+        if call_id and not repeated_id:
+            # A new ID paired with the previous name may be a conflicting reference, not a suffix.
+            if slot.id_confirmed or (not snapshot and slot.id.tell() and repeated_name):
+                raise _InvalidToolIdentity("Conflicting upstream tool id")
+            _append_field(slot.id, call_id, self.charge, snapshot=reference, conflict=_InvalidToolIdentity)
+        if call_id and reference and not slot.id_confirmed:
+            if self.by_id.get(call_id, slot) is not slot:
+                raise _InvalidToolIdentity("Duplicate upstream tool id")
+            self.by_id[call_id] = slot
+            self.pending.discard(slot)
+            slot.id_confirmed = True
+        if name and not (repeated_name and (slot.name_confirmed or repeated_id or reference)):
+            if slot.name_confirmed:
+                raise _InvalidToolIdentity("Conflicting upstream tool name")
+            _append_field(slot.name, name, self.charge, snapshot=reference, conflict=_InvalidToolIdentity)
+        if reference and slot.name.tell():
+            slot.name_confirmed = True
+        _append_field(slot.arguments, arguments, self.charge, snapshot=snapshot, conflict=_InvalidToolArguments)
+
+    def result(self):
+        # Fill gaps in explicit upstream order with unindexed calls in arrival order.
+        ordered = self.by_index.copy()
+        index = 0
+        for slot in self.calls:
+            if slot.index is None:
+                while index in ordered:
+                    index += 1
+                ordered[index] = slot
+        calls = [slot.result() for _, slot in sorted(ordered.items())]
+        ids = [call["id"] for call in calls if call["id"]]
+        if len(set(ids)) != len(ids):
+            raise _InvalidToolIdentity("Duplicate upstream tool id")
+        return calls
+
+
 class ChatSSEAccumulator:
     """Collect Chat SSE and reject error events, empty output and incomplete streams."""
 
@@ -188,9 +341,10 @@ class ChatSSEAccumulator:
         self.declared_names = frozenset(
             value for value in (declared_names or ()) if isinstance(value, str) and value)
         self.collected_bytes = 0
-        self.content = []
-        self.reasoning = []
-        self.refusal = []
+        self.content = StringIO() if collect else []
+        self.reasoning = StringIO() if collect else []
+        self.refusal = StringIO() if collect else []
+        self.collected_tools = _CollectedTools(self._charge_text) if collect else None
         self.tools = {}
         self.model = self.finish_reason = self.usage = None
         self.done = self.saw_choice = self.saw_output = False
@@ -209,26 +363,26 @@ class ChatSSEAccumulator:
             # while rejecting a valid non-empty output frame after [DONE].
             try:
                 trailing = json.loads(data)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return
             if (isinstance(trailing, dict) and "choices" not in trailing
                     and trailing.get("error") is None
                     and not any(trailing.get(key) for key in ("content", "reasoning_content", "refusal",
                                                               "tool_calls", "function_call"))):
                 return
-            raise httpx.RemoteProtocolError("output after [DONE]")
+            raise SSEFormatError("output after [DONE]")
         try:
             chunk = json.loads(data)
-        except ValueError:
-            raise httpx.RemoteProtocolError("Invalid JSON in upstream SSE") from None
+        except (ValueError, RecursionError):
+            raise SSEFormatError("Invalid JSON in upstream SSE") from None
         if not isinstance(chunk, dict):
-            raise httpx.RemoteProtocolError("Invalid upstream SSE object")
+            raise SSEFormatError("Invalid upstream SSE object")
         if chunk.get("error") is not None:
             raise UpstreamResponseError(502, json.dumps(chunk).encode("utf-8"))
         try:
             self._consume_chunk(chunk)
         except (AttributeError, TypeError, ValueError):
-            raise httpx.RemoteProtocolError("Invalid upstream SSE fields") from None
+            raise SSEFormatError("Invalid upstream SSE fields") from None
 
     def _consume_chunk(self, chunk):
         usage = chunk.get("usage")
@@ -259,72 +413,100 @@ class ChatSSEAccumulator:
             if choice.get("finish_reason") is not None and not isinstance(choice["finish_reason"], str):
                 raise ValueError("finish_reason")
             self.saw_choice = True
-            finish_reason = choice.get("finish_reason") or None
+            finish = choice.get("finish_reason") or None
+            message = choice.get("message") if self.collect else None
             delta = choice.get("delta", {})
-            if not isinstance(delta, dict):
-                raise ValueError("delta")
-            for key in ("content", "reasoning_content", "refusal"):
-                if delta.get(key) is not None and not isinstance(delta[key], str):
-                    raise ValueError(key)
-                if delta.get(key):
-                    self.saw_output = True
-            if "tool_calls" in delta and not isinstance(delta["tool_calls"], list):
-                raise ValueError("tool_calls")
-            if self.finish_reason is not None:
-                has_output = (any(delta.get(key) for key in ("content", "reasoning_content", "refusal"))
-                              or bool(delta.get("tool_calls")) or bool(delta.get("function_call")))
-                if has_output:
-                    raise ValueError("output after finish_reason")
-                if finish_reason is not None and finish_reason != self.finish_reason:
+            if self.collect and (len(chunk["choices"]) > 1 or type(choice.get("index", 0)) is not int
+                                 or choice.get("index", 0) != 0):
+                raise ValueError("unexpected choice index")
+            if delta is not None or message is None:
+                self._consume_output(delta, snapshot=False)
+            if message is not None:
+                self._consume_output(message, snapshot=True)
+            if finish is not None:
+                if self.finish_reason is not None and self.finish_reason != finish:
                     raise ValueError("changed finish_reason")
-            if finish_reason is not None:
-                self.finish_reason = finish_reason
+                self.finish_reason = finish
+                self.filter_detector.feed({}, finish)
+                if not self.collect:
+                    seal_tool_identities(self.tools, self.declared_names)
+
+    def _consume_output(self, output, *, snapshot):
+        if not isinstance(output, dict):
+            raise ValueError("invalid output")
+        fields = ("content", "reasoning_content", "refusal", "tool_calls", "function_call")
+        if self.finish_reason is not None and any(output.get(key) for key in fields):
+            raise ValueError("output after finish_reason")
+        if self.collect and output.get("role") not in (None, "assistant"):
+            raise ValueError("invalid assistant role")
+        additions = {}
+        for key, buffer in (("content", self.content), ("reasoning_content", self.reasoning), ("refusal", self.refusal)):
+            value = output.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError(key)
             if self.collect:
-                for key in ("content", "reasoning_content", "refusal"):
-                    if delta.get(key):
-                        self._charge(len(delta[key].encode("utf-8")))
-                        getattr(self, key if key != "reasoning_content" else "reasoning").append(delta[key])
-            for tool in delta.get("tool_calls") or []:
-                if not isinstance(tool, dict):
-                    raise ValueError("tool")
-                idx = tool.get("index", 0)
-                if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
-                    raise ValueError("tool index")
-                if (self.retain_tools and not self.collect
-                        and tool.get("type") is not None and tool.get("type") != "function"):
-                    raise ValueError("tool type")
-                if tool.get("id") is not None and not isinstance(tool["id"], str):
-                    raise ValueError("tool id")
-                if idx not in self.tools:
-                    if self.retain_tools and not self.collect and len(self.tools) >= MAX_TOOL_CALLS:
-                        raise ValueError("too many tool calls")
-                    self.tools[idx] = new_tool_state()
-                slot = self.tools[idx]
-                function = tool.get("function", {})
-                if not isinstance(function, dict):
-                    raise ValueError("function")
-                for key in ("name", "arguments"):
-                    if function.get(key) is not None and not isinstance(function[key], str):
-                        raise ValueError(key)
-                if tool.get("id") or function.get("name") or function.get("arguments"):
-                    self.saw_output = True
-                if self.retain_tools and not self.collect:
-                    merge_tool_call_delta(
-                        slot, tool, declared_names=self.declared_names, charge=self._charge_text)
+                value = _append_field(buffer, value, self._charge_text, snapshot=snapshot)
+            if value:
+                self.saw_output = True
+                additions[key] = value
+        calls = output.get("tool_calls", [])
+        if snapshot and calls is None:
+            calls = []
+        if not isinstance(calls, list):
+            raise ValueError("tool_calls")
+        snapshot_rows = []
+        if snapshot and len(calls) > MAX_TOOL_CALLS:
+            raise ValueError("too many tool calls")
+        for tool in calls:
+            if not isinstance(tool, dict):
+                raise ValueError("tool")
+            index = tool.get("index")
+            if "index" in tool and (type(index) is not int or index < 0):
+                raise _InvalidToolIdentity("tool index")
+            if (self.collect or self.retain_tools) and tool.get("type") not in (None, "function"):
+                raise _InvalidToolIdentity("tool type")
+            function = tool.get("function", {})
+            if not isinstance(function, dict):
+                raise ValueError("function")
+            call_id, name, args = tool.get("id"), function.get("name"), function.get("arguments")
+            if any(v is not None and not isinstance(v, str) for v in (call_id, name)):
+                raise _InvalidToolIdentity("tool identity")
+            if args is not None and not isinstance(args, str):
+                raise _InvalidToolArguments("Invalid upstream tool arguments")
+            if call_id or name or args:
+                self.saw_output = True
+            if self.collect:
+                if not call_id and index is None and len(calls) > 1:
+                    raise _InvalidToolIdentity("ambiguous parallel tool call")
+                if snapshot:
+                    snapshot_rows.append((index, call_id, name, args))
                 else:
-                    if tool.get("id"):
-                        slot["id"] = tool["id"]
-                    if function.get("name"):
-                        slot["name"] = function["name"]
-                    piece = function.get("arguments") or ""
-                    if piece and self.collect:
-                        self._charge(len(piece.encode("utf-8")))
-                        slot["arguments"] += piece
-                slot["identity_complete"] = tool_identity_complete(
-                    slot, self.declared_names, terminal=bool(slot.get("_terminal")))
-            self.filter_detector.feed(delta, choice.get("finish_reason"))
-            if finish_reason is not None:
-                seal_tool_identities(self.tools, self.declared_names)
+                    self.collected_tools.merge(index, call_id, name, args, snapshot=False)
+            else:
+                self._track_stream_tool(index or 0, tool, call_id, name)
+        if snapshot and "tool_calls" in output:
+            slots = self.collected_tools.snapshot_slots(snapshot_rows)
+            for row, slot in zip(snapshot_rows, slots):
+                self.collected_tools.merge(*row, slot=slot, snapshot=True)
+        additions["tool_calls"] = calls
+        self.filter_detector.feed(additions, None)
+
+    def _track_stream_tool(self, index, tool, call_id, name):
+        if index not in self.tools:
+            if self.retain_tools and len(self.tools) >= MAX_TOOL_CALLS:
+                raise ValueError("too many tool calls")
+            self.tools[index] = new_tool_state()
+        slot = self.tools[index]
+        if self.retain_tools:
+            merge_tool_call_delta(slot, tool, declared_names=self.declared_names, charge=self._charge_text)
+        else:
+            if call_id:
+                slot["id"] = call_id
+            if name:
+                slot["name"] = name
+            tool_identity_complete(slot, self.declared_names, terminal=bool(slot.get("_terminal")))
 
     def _charge_text(self, value: str) -> None:
         self._charge(len(value.encode("utf-8")))
@@ -337,24 +519,33 @@ class ChatSSEAccumulator:
         self.collected_bytes = self.budget.used_bytes
 
     def validated_tool_calls(self):
+        if self.collect:
+            return self.collected_tools.result()
         return [{"id": value["id"], "type": "function",
                  "function": {"name": value["name"], "arguments": value["arguments"]}}
                 for _, value in sorted(self.tools.items())]
 
     def result(self, *, allow_empty_filter=False):
-        if not self.saw_choice or not (self.done or self.finish_reason is not None):
+        if not (self.done or self.finish_reason is not None):
             raise httpx.RemoteProtocolError("Upstream SSE ended without a completion marker")
-        seal_tool_identities(self.tools, self.declared_names)
+        if not self.saw_choice:
+            raise SSEFormatError("Missing upstream SSE choice")
+        if not self.collect:
+            seal_tool_identities(self.tools, self.declared_names)
         filter_terminal = self.finish_reason in ("content_filter", "content-filter", "refusal")
         if not self.saw_output and not (allow_empty_filter and filter_terminal):
             if filter_terminal:
                 raw = {"error": {"type": "upstream_error", "code": self.finish_reason,
                                  "message": "Upstream rejected the response without output"}}
                 raise UpstreamResponseError(502, json.dumps(raw).encode("utf-8"))
-            raise empty_response_error()
+            error = empty_response_error()
+            if self.collect and (self.collected_tools.calls or self.finish_reason == "tool_calls"):
+                error.code = _InvalidToolIdentity.code
+            raise error
         tools = self.validated_tool_calls() or None
-        return {"content": "".join(self.content), "reasoning_content": "".join(self.reasoning) or None,
-                "refusal": "".join(self.refusal) or None,
+        return {"content": self.content.getvalue() if self.collect else "",
+                "reasoning_content": (self.reasoning.getvalue() or None) if self.collect else None,
+                "refusal": (self.refusal.getvalue() or None) if self.collect else None,
                 "tool_calls": tools, "finish_reason": self.finish_reason,
                 "usage": self.usage, "model": self.model}
 

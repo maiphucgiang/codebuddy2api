@@ -80,9 +80,9 @@ from app.observability import (observe_recovery, observe_route, observe_stream_m
                                observe_nested)
 from app.credential_io import (CredentialFileError, read_import_file, atomic_write_credential,
                                credential_file_lock)
-from app.upstream_io import (ChatSSEAccumulator, StreamOutputBudget, UpstreamHTTPError,
-                             UpstreamResponseError, open_backend_stream, parse_retry_after,
-                             read_bounded_error)
+from app.upstream_io import (ChatSSEAccumulator, EmptyResponseError, SSEFormatError, StreamOutputBudget,
+                             UpstreamHTTPError, UpstreamResponseError, open_backend_stream,
+                             parse_retry_after, read_bounded_error)
 from app.inference_resources import (AccountCapacity, InferenceResourcesMiddleware, inference_lifespan,
                                      request_resources, release_credential)
 from app.request_context import SessionIdentifierError, build_attempt_headers, current_context, session_conversation_id
@@ -4716,41 +4716,42 @@ def _declared_tool_names(body: dict) -> frozenset[str]:
     return frozenset(name for name in names if name)
 
 
-def _tool_calls_healthy(tool_calls, body: dict | None = None, *, require_declarations=False) -> bool:
-    """Validate unique calls, declared names and JSON-object arguments."""
+def _tool_validation_error(tool_calls, body: dict | None, *, require_declarations=False):
+    """Return the audit reason without retaining invalid names, IDs or argument text."""
     calls = tool_calls or []
-    names = set(_declared_tool_names(body)) if body is not None else None
+    names = _declared_tool_names(body) if body is not None else None
     seen_ids = set()
-    for tc in calls:
-        if not isinstance(tc, dict):
-            return False
-        call_id = tc.get("id")
-        if (not isinstance(call_id, str) or not call_id.strip()
-                or (require_declarations and call_id in seen_ids)
-                or (require_declarations and tc.get("type") != "function")):
-            return False
-        if not require_declarations:
-            seen_ids.add(call_id)
+    for call in calls:
+        if not isinstance(call, dict):
+            return "invalid_tool_identity"
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            return "invalid_tool_identity"
+        if require_declarations and (call_id in seen_ids or call.get("type") != "function"):
+            return "invalid_tool_identity"
         seen_ids.add(call_id)
-        fn = tc.get("function") or {}
-        if not isinstance(fn, dict):
-            return False
-        name = fn.get("name") or ""
-        arguments = fn.get("arguments") or ""
-        if not isinstance(name, str) or not name.strip() or not isinstance(arguments, str) or not arguments.strip():
-            return False
-        if names is not None and ((require_declarations or names) and name not in names):
-            return False
+        function = call.get("function")
+        name = function.get("name") if isinstance(function, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return "invalid_tool_identity"
+        if names is not None and (require_declarations or names) and name not in names:
+            return "invalid_tool_identity"
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            return "invalid_tool_arguments"
         try:
             decoded = json.loads(arguments)
-        except (TypeError, ValueError, UnicodeError, RecursionError):
-            return False
+        except (ValueError, RecursionError):
+            return "invalid_tool_arguments"
         if not isinstance(decoded, dict):
-            return False
-    if (require_declarations and body is not None
-            and body.get("parallel_tool_calls") is False and len(calls) > 1):
-        return False
-    return True
+            return "invalid_tool_arguments"
+    if require_declarations and body is not None and body.get("parallel_tool_calls") is False and len(calls) > 1:
+        return "invalid_sse"
+    return None
+
+
+def _tool_calls_healthy(tool_calls, body: dict | None = None, *, require_declarations=False) -> bool:
+    return _tool_validation_error(tool_calls, body, require_declarations=require_declarations) is None
 
 
 def _validate_realtime_tools(tool_calls, body: dict, finish_reason=None, *, filtered=False):
@@ -4985,7 +4986,7 @@ async def _backend_stream(url, headers, body, *, timeout=300, rid="", model_name
         """Record connection retries and flag possible billing after write timeouts."""
         timeout_on_write = isinstance(error, WRITE_TIMEOUT_TRANSPORT)
         observe_attempt("write_timeout_retry" if timeout_on_write else "connect_retry",
-                        error_code=type(error).__name__,
+                        code="before_headers", error_code=type(error).__name__,
                         duration_ms=(time.monotonic() - started) * 1000)
         _log(f"[{rid}] {'写超时重放' if timeout_on_write else '建连失败'}，重试 1/1 | {model_name}"
              f" | {_network_error_text(error)}{_replay_cost_note(error)}")
@@ -4999,10 +5000,14 @@ async def _backend_stream(url, headers, body, *, timeout=300, rid="", model_name
             observe_attempt("upstream_http", status_code=response.status_code,
                             duration_ms=(time.monotonic() - started) * 1000)
             yield response
-    except (httpx.HTTPError, UpstreamResponseError) as error:
-        if not opened:
-            observe_attempt("transport", error_code=type(error).__name__,
-                            duration_ms=(time.monotonic() - started) * 1000)
+    except (SSEFormatError, EmptyResponseError, httpx.DecodingError) as error:
+        code = "invalid_sse" if isinstance(error, httpx.DecodingError) else error.code
+        observe_attempt("upstream_sse", code=code)
+        raise
+    except httpx.TransportError as error:
+        if not opened or isinstance(error, (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError)):
+            observe_attempt("transport", code="read_interrupted" if opened else "before_headers",
+                            error_code=type(error).__name__, duration_ms=(time.monotonic() - started) * 1000)
         raise
 
 
@@ -5102,7 +5107,7 @@ def _upstream_failure(error, model_name, t0, rid):
         category = f"HTTP {status}"
     else:
         status, raw = 502, _network_error_text(error).encode("utf-8")
-        category = "网络错误"
+        category = "上游响应格式错误" if isinstance(error, (SSEFormatError, httpx.DecodingError)) else "网络错误"
     if isinstance(error, UpstreamResponseError) and is_filter_error(raw):
         _note_content_filter(rid, model_name, final=True)
         return status, raw
@@ -5197,7 +5202,10 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
             elif seen:
                 observe_attempt("dsml_rejected", blocks=seen, known=len(allowed))
                 _log(f"[{rid}] ⚠ 识别到 {seen} 个原生标记块但未还原 (known={len(allowed)})")
-        if _tool_calls_healthy(calls, body) and (detector.detected or _tool_choice_satisfied(calls, body)):
+        validation_error = _tool_validation_error(calls, body)
+        if not validation_error and not detector.detected and not _tool_choice_satisfied(calls, body):
+            validation_error = "invalid_sse"
+        if not validation_error:
             observe_usage(result.get("usage") or {})
             return result
         # Content filtering must not trigger tool-repair regeneration.
@@ -5207,13 +5215,15 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
                 # Account for the final failed generation before returning an error.
                 exhausted = result.get("usage") or {}
                 observe_attempt("tool_args_exhausted", attempt=tool_attempt, max_attempts=budget,
-                                total_tokens=exhausted.get("total_tokens"))
+                                code=validation_error, total_tokens=exhausted.get("total_tokens"))
+            else:
+                observe_attempt("upstream_sse", code=validation_error)
             raise UpstreamResponseError(502, b"Invalid upstream tool_calls after retries")
         tool_attempt += 1
         # Discarded generations still consume credits and belong in the audit trail.
         discarded = result.get("usage") or {}
         observe_attempt("tool_args_retry", attempt=tool_attempt, max_attempts=budget,
-                        total_tokens=discarded.get("total_tokens"))
+                        code=validation_error, total_tokens=discarded.get("total_tokens"))
         _log(f"[{rid}] tool_calls 损坏，重试 {tool_attempt}/{budget} | {model_name}")
 
 async def _chat_sse_lines(url, headers, body, model_name, t0, rid, cred=None, *,
