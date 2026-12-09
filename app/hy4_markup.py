@@ -14,16 +14,20 @@ _LEADING_CLOSERS = re.compile(rf"(?:\r?\n)*(?:{_TOOL_CLOSER}[ \t]*(?:\r?\n|\Z))+
                               r"(?:\r?\n(?![ \t]))?")
 _SENTENCE_END = ".!?。！？…"
 _THINK_TAG = re.compile(rf"<(/?)(mm:think|think(?::{_SUFFIX})?)>")
-_ORPHAN_THINK = re.compile(rf"(?:\A|\r?\n|(?<=[\w{_SENTENCE_END}]))(</(?:mm:)?think>)[ \t\r\n]*\Z")
+_ORPHAN_THINK = re.compile(r"(?:\r?\n)?(</(?:mm:)?think>)[ \t\r\n]*\Z")
 _LINE_END = re.compile(r"[ \t]*(?:\r?\n|\Z)")
 _EDGE_NEWLINE = re.compile(r"\A\r?\n|\r?\n\Z")
 _TOOL_OPEN = re.compile(rf"<tool_calls:({_SUFFIX})>[ \t\r\n]*")
-_INLINE_EXAMPLE = re.compile(r"""[:："“‘「『<{\[]|(?<!\w)'""")
+_INLINE_LITERAL = re.compile(r"""["“‘「『<{\[]|(?<!\w)'""")
+_ORPHAN_EXAMPLE = re.compile(
+    r"(?im)^ {0,3}(?:examples?|samples?|closing tag|示例|样例|例如|结束标签|闭合标签)[ \t]*[:：]"
+    r"[ \t\r\n]*+[^\r\n]*+[ \t\r\n]*\Z"
+    r"|^ {0,3}(?:[-+*]|\d+[.)]|#{1,6}|\|)[ \t]+\Z|\\\Z")
 _LITERAL = re.compile(
     r"(?m)^ {0,3}(`{3,}|~{3,})([^\n]*)|(`+)|(</?(?:tool_calls?|arg_key|arg_value):)|"
     r'''^ {0,3}(?:>|["'{\[“‘]|<)|</?(?:mm:think|think)\b''')
 _JSON_TYPES = {"object": (dict,), "array": (list,), "integer": (int,), "number": (int, float),
-               "boolean": (bool,), "null": (type(None),)}
+               "string": (str,), "boolean": (bool,), "null": (type(None),)}
 
 
 def _literal_context(text: str, start: int, end: int, *, marker: str) -> bool:
@@ -32,10 +36,13 @@ def _literal_context(text: str, start: int, end: int, *, marker: str) -> bool:
     if text.startswith(("    ", "\t"), line_start, end):
         return True
     if marker != "think":
-        if text[start:end].rstrip().endswith((":", "：")):
+        if _INLINE_LITERAL.search(text, line_start, end):
             return True
-        if end > line_start and (_INLINE_EXAMPLE.search(text, line_start, end)
-                                 or text[start:line_start].rstrip().endswith((":", "："))):
+        if marker == "tool":
+            prefix = text[line_start:end]
+            if ":" in prefix or "：" in prefix or text[start:line_start].rstrip().endswith((":", "：")):
+                return True
+        elif _ORPHAN_EXAMPLE.search(text, start, end):
             return True
         line_start = start
     fence = ""
@@ -94,17 +101,31 @@ def _reject_constant(_value: str):
     raise ValueError("工具参数包含非标准 JSON 常量")
 
 
-def _encoded_argument(raw: str, schema: dict) -> str:
+def _matches_schema(value, schema) -> bool:
+    """Accept only the type and container constraints understood by markup recovery."""
+    if isinstance(schema, bool):
+        return schema
     kind = schema.get("type") if isinstance(schema, dict) else None
-    if kind == "string":
-        return json.dumps(raw, ensure_ascii=False)
-    if not isinstance(kind, str) or kind not in _JSON_TYPES:
-        raise ValueError("参数类型不明确")
-    value = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
-    if type(value) not in _JSON_TYPES[kind]:
-        raise ValueError("参数与声明的类型不符")
-    # Keep the validated JSON literal so decimals and Unicode escapes survive unchanged.
-    return raw
+    if not isinstance(kind, str) or type(value) not in _JSON_TYPES.get(kind, ()):
+        return False
+    constraints = schema.keys() - {"type", "title", "description", "default", "examples"}
+    if kind == "object":
+        if constraints - {"properties", "required", "additionalProperties"}:
+            return False
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        extra = schema.get("additionalProperties", True)
+        if not isinstance(properties, dict) or not isinstance(extra, (dict, bool)):
+            return False
+        if not isinstance(required, list) or not all(isinstance(k, str) and k in value for k in required):
+            return False
+        return all(_matches_schema(v, properties.get(k, extra)) for k, v in value.items())
+    if kind == "array":
+        items = schema.get("items", True)
+        if constraints - {"items"} or not isinstance(items, (dict, bool)):
+            return False
+        return all(_matches_schema(item, items) for item in value)
+    return not constraints
 
 
 def _tool_tail(text: str, body: dict) -> tuple[int, list] | None:
@@ -134,27 +155,34 @@ def _tool_tail(text: str, body: dict) -> tuple[int, list] | None:
         if not isinstance(schema, dict) or schema.get("type") != "object" or len(functions) >= MAX_TOOL_CALLS:
             return None
         properties = schema.get("properties", {})
-        required = schema.get("required", [])
-        if not isinstance(properties, dict) or not isinstance(required, list):
+        if not isinstance(properties, dict):
             return None
         args = {}
+        encoded = []
         pos = header.end()
         try:
             while param := field.match(text, pos):
                 key = param[1]
-                if key in args or key not in properties:
+                declaration = properties.get(key, schema.get("additionalProperties"))
+                if key in args or not isinstance(declaration, dict):
                     return None
-                args[key] = _encoded_argument(param[2], properties[key])
+                literal = param[2]
+                if declaration.get("type") == "string":
+                    args[key] = literal
+                    literal = json.dumps(literal, ensure_ascii=False)
+                else:
+                    args[key] = json.loads(literal, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+                # Keep each original JSON literal so decimals and Unicode escapes survive unchanged.
+                encoded.append(f"{json.dumps(key)}:{literal}")
                 pos = param.end()
-            if not all(isinstance(key, str) and key in args for key in required):
+            if not _matches_schema(args, schema):
                 return None
-            encoded = "{" + ",".join(f"{json.dumps(key)}:{value}" for key, value in args.items()) + "}"
         except (ValueError, RecursionError):
             return None
         close = call_close.match(text, pos)
         if not close:
             return None
-        functions.append({"name": header[1], "arguments": encoded})
+        functions.append({"name": header[1], "arguments": "{" + ",".join(encoded) + "}"})
         pos = close.end()
     if not functions or not block_close.match(text, pos):
         return None
@@ -164,12 +192,12 @@ def _tool_tail(text: str, body: dict) -> tuple[int, list] | None:
     return start, calls
 
 
-def repair_choice(choice: dict, body: dict, *, finish: str | None, filtered: bool) -> None:
-    """Repair confirmed artifacts without treating a synthesized stop as an upstream tool decision."""
+def repair_choice(choice: dict, body: dict, *, finish: str | None, filtered: bool) -> bool:
+    """Repair confirmed artifacts and report whether this round's tool calls came from Hy4 text."""
     message = choice["message"]
     original = message.get("content")
     if not original or "<" not in original:
-        return
+        return False
     leading = _LEADING_CLOSERS.match(original)
     text = original[leading.end():] if leading else original
     reasoning, text = _split_think(text)
@@ -179,6 +207,7 @@ def repair_choice(choice: dict, body: dict, *, finish: str | None, filtered: boo
     orphan = _ORPHAN_THINK.search(text)
     if orphan and not _literal_context(text, 0, orphan.start(1), marker="orphan"):
         text = text[:orphan.start()]
+    recovered = None
     if finish == "stop" and not filtered and not message.get("refusal") and not message.get("tool_calls"):
         recovered = _tool_tail(text, body)
         if recovered:
@@ -186,9 +215,10 @@ def repair_choice(choice: dict, body: dict, *, finish: str | None, filtered: boo
             text = text[:start]
             choice["finish_reason"] = "tool_calls"
     if text == original:
-        return
+        return False
     message["content"] = None if not text or text.isspace() else text
     if message["content"] or message.get("tool_calls") or filtered or finish in ("refusal", "length"):
-        return
+        return recovered is not None
     if not any(message.get(key) and not message[key].isspace() for key in ("reasoning_content", "refusal")):
         raise empty_response_error()
+    return False

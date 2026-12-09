@@ -8,6 +8,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 import converter
@@ -106,6 +107,15 @@ class Hy4RouteTests(unittest.TestCase):
                     choice = self.choice(answer + tag, finish=finish, delta=delta, tools=[TOOL])
                     self.assertEqual(choice["message"], {"role": "assistant", "content": answer, **delta})
                     self.assertEqual(choice["finish_reason"], finish)
+
+    def test_terminal_orphan_accepts_prose_punctuation_spaces_and_colons(self):
+        for answer in ("记录完成）", "任务完成 ✅", "保留空白 \t", "见 https://example.org/status",
+                       "完成时间 10:30", "状态：就绪", "Status:", "上一行：\n下一行",
+                       "```text\nExample: done\n```\n记录完成）"):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.choice(answer + "</mm:think> \r\n")["message"]["content"], answer)
+        answer = "首段\r\n\r\n  记录完成）  \r\n"
+        self.assertEqual(self.choice(answer + "\r\n</think>")["message"]["content"], answer)
 
     def test_same_line_reasoning_preserves_answer_bytes(self):
         for tag, answer in (("think", "中文答案"), ("mm:think", "  带缩进的答案  "),
@@ -230,6 +240,42 @@ class Hy4RouteTests(unittest.TestCase):
         self.assertIn(raw, args)
         self.assertEqual(json.loads(args)["label"], "true")
 
+    def test_recovered_arguments_must_match_the_nested_declaration(self):
+        options = {"type": "object", "required": ["enabled"], "additionalProperties": False, "properties": {
+            "enabled": {"type": "boolean"}, "amount": {"type": "number"}, "text": {"type": "string"},
+            "rows": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+            "counts": {"type": "object", "additionalProperties": {"type": "integer"}},
+        }}
+        tool = {"type": "function", "function": {"name": "inspect_value", "parameters": {
+            "type": "object", "properties": {"options": options}, "required": ["options"],
+            "additionalProperties": {"type": "string"}}}}
+        for raw in ('{"enabled":"false"}', '{"enabled":0}', '{"rows":[]}', '{"enabled":true,"extra":0}',
+                    '{"enabled":false,"rows":[[1,true]]}', '{"enabled":true,"rows":[1]}',
+                    '{"enabled":true,"amount":false}', '{"enabled":true,"counts":{"x":true}}'):
+            with self.subTest(raw=raw):
+                markup = block(call("inspect_value", [("options", raw)]))
+                self.assertEqual(self.choice(markup, tools=[tool])["message"], {"role": "assistant", "content": markup})
+
+        valid = (r'{"enabled":false,"rows":[[1],[]],"counts":{"x":2},'
+                 r'"amount":0.1234567890123456789,"text":"\ud800"}')
+        markup = block(call("inspect_value", [("options", valid), ("note", "true")]))
+        choice = self.choice(markup, tools=[tool])
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["tool_calls"][0]["function"]["arguments"],
+                         '{"options":' + valid + ',"note":"true"}')
+
+    def test_unchecked_root_and_property_constraints_keep_the_block_literal(self):
+        field = {"type": "integer"}
+        for root_rules, declaration in (({"minProperties": 2}, field), ({"oneOf": [{"required": ["other"]}]}, field),
+                                        ({}, {**field, "minimum": 2}), ({}, {**field, "enum": [2]}),
+                                        ({}, {**field, "const": True}), ({}, {**field, "$ref": "#/$defs/value"}),
+                                        ({}, {"type": "string", "minLength": 3})):
+            with self.subTest(root=root_rules, field=declaration):
+                tool = {"type": "function", "function": {"name": "inspect_value", "parameters": {
+                    "type": "object", "properties": {"value": declaration}, **root_rules}}}
+                markup = block(call("inspect_value", [("value", "1")]))
+                self.assertEqual(self.choice(markup, tools=[tool])["message"], {"role": "assistant", "content": markup})
+
     def test_dsml_still_recovers_after_leading_fragment(self):
         dsml = ('<|DSML| calls><|DSML| invoke name="inspect_value"><|DSML| parameter name="label" string="true">'
                 '42</|DSML| parameter></|DSML| invoke></|DSML| calls>')
@@ -250,6 +296,91 @@ class Hy4RouteTests(unittest.TestCase):
         self.assertEqual(second[-1]["tool_call_id"], second[-2]["tool_calls"][0]["id"])
         self.assertEqual(response.json()["choices"][0]["message"], {"role": "assistant", "content": "fixture result"})
         self.assertEqual(response.json()["usage"]["total_tokens"], 2 * USAGE["total_tokens"])
+
+    def configure_failover(self):
+        self.fx.add_account("second", "cn-cli")
+        self.fx.allowed_profiles.add("second")
+        self.fx.configure(profiles=("cn-cli", "second"), tables={"cn-cli": [routing.model(HY4), routing.model(OTHER)]})
+        self.enterContext(patch.dict(converter.CONFIG, failover_max=1, max_inflight_per_account=1))
+
+    def test_dispatched_recovered_search_does_not_replay_on_another_account(self):
+        self.configure_failover()
+        store = AuditStore(self.fx.root / "hy4-audit.sqlite3")
+        self.addCleanup(store.close)
+        client = self.enterContext(TestClient(AuditMiddleware(converter.app, store)))
+        query = "fixture query"
+        search = completion(block(call("WebSearch", [("query", query)])))
+        error = {"error": {"code": "busy", "message": "fixture continuation failure"}}
+        self.fx.chat_rounds = [search, httpx.Response(503, json=error, headers={"Retry-After": "17"}),
+                               search, completion("replayed")]
+        payload = self.fx.payload(selected_model=PUBLIC)
+        response = client.post("/v1/chat/completions", json={**payload, "web_search_options": {}})
+        self.assertEqual((len(self.fx.chat_requests), [routing.request_json(r)["query"] for r in self.fx.tool_requests]),
+                         (2, [query]))
+        self.assertEqual((response.status_code, response.json(), response.headers.get("Retry-After")), (503, error, "17"))
+        record = self.fx.only_record(store)
+        self.assertEqual((record["status_code"], record["total_tokens"], record["error_code"]),
+                         (503, USAGE["total_tokens"], "busy"))
+        attempts = [a for a in record["attempts"] if a["stage"] == "server_tool"]
+        self.assertEqual([(a["model"], a["outcome"]) for a in attempts], [("web-search", "success")])
+        self.assertEqual(self.fx.held(), {})
+
+    def test_dispatched_recovered_fetch_blocks_model_failover_across_native_rounds(self):
+        groups = {HY4: [{"upstream_id": HY4}, {"upstream_id": OTHER}]}
+        tools = [{"type": "web_search"}, {"type": "web_fetch_20250910"}]
+        self.fx.chat_rounds = [completion(block(call("WebFetch", [("url", web_tools.URL)]))),
+                               web_tools.tool_call_round("WebSearch", {"query": "native query"}), 503]
+        payload = {**self.fx.payload(selected_model=PUBLIC), "tools": tools}
+        with patch.dict(converter.CONFIG, model_route_groups=groups, failover_max=0):
+            response = self.fx.client.post("/v1/chat/completions", json=payload)
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual([routing.request_json(r)["model"] for r in self.fx.chat_requests], [HY4] * 3)
+        self.assertEqual([r.url.path for r in self.fx.tool_requests], ["/agenttool/v1/webfetch", "/agenttool/v1/search"])
+        self.assertEqual(self.fx.held(), {})
+
+    def test_first_round_model_failover_uses_the_replacement_models_markup_rules(self):
+        search = block(call("WebSearch", [("query", "fixture query")]))
+        for first, next_model in ((OTHER, HY4), (HY4, OTHER)):
+            groups = {HY4: [{"upstream_id": first}, {"upstream_id": next_model}]}
+            with self.subTest(first=first), patch.dict(converter.CONFIG, model_route_groups=groups, failover_max=0):
+                self.fx.chat_requests.clear()
+                self.fx.tool_requests.clear()
+                self.fx.chat_rounds = [503, completion(search), completion("found")]
+                payload = {**self.fx.payload(selected_model=PUBLIC), "web_search_options": {}}
+                response = self.fx.client.post("/v1/chat/completions", json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                recovered = next_model == HY4
+                self.assertEqual([routing.request_json(r)["model"] for r in self.fx.chat_requests],
+                                 [OTHER, HY4, HY4] if recovered else [HY4, OTHER])
+                self.assertEqual([routing.request_json(r)["query"] for r in self.fx.tool_requests],
+                                 ["fixture query"] if recovered else [])
+                self.assertEqual(response.json()["choices"][0]["message"]["content"], "found" if recovered else search)
+
+    def test_first_round_failure_still_switches_accounts_with_client_tools(self):
+        self.configure_failover()
+        self.fx.chat_rounds = [503, completion(BLOCK)]
+        payload = self.fx.payload(selected_model=PUBLIC)
+        response = self.fx.client.post("/v1/chat/completions", json={**payload, "tools": [TOOL]})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["choices"][0]["finish_reason"], "tool_calls")
+        self.assertCountEqual([r.headers["x-user-id"] for r in self.fx.chat_requests], ["cn-cli", "second"])
+        self.assertEqual(self.fx.tool_requests, [])
+        self.assertEqual(self.fx.held(), {})
+
+    def test_undispatched_recovery_does_not_disable_replay_after_a_native_search(self):
+        self.configure_failover()
+        self.fx.chat_rounds = [completion(block(call("WebSearch", [("query", " ")]))),
+                               web_tools.tool_call_round("WebSearch", {"query": "native query"}), 503, completion("ok")]
+        payload = self.fx.payload(selected_model=PUBLIC)
+        response = self.fx.client.post("/v1/chat/completions", json={**payload, "web_search_options": {}})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([routing.request_json(r)["query"] for r in self.fx.tool_requests], ["native query"])
+        first, rejected, continuation, replay = self.fx.chat_requests
+        self.assertIn("query is required", routing.request_json(rejected)["messages"][-1]["content"])
+        self.assertEqual(routing.request_json(continuation)["messages"][-1]["role"], "tool")
+        self.assertNotEqual(replay.headers["x-user-id"], first.headers["x-user-id"])
+        self.assertEqual(routing.request_json(replay)["messages"], routing.request_json(first)["messages"])
+        self.assertEqual(self.fx.held(), {})
 
     def test_partial_blocks_literals_and_ambiguous_schemas_are_not_calls(self):
         second = call("unknown_tool", [("label", "x")])
@@ -287,6 +418,7 @@ class Hy4RouteTests(unittest.TestCase):
     def test_literals_mismatches_and_ordinary_whitespace_stay_byte_exact(self):
         samples = ("   \n\t", "</invoke> example", CLOSERS + " inline\nmore",
                    "  code\n    </think>", "> </think>", "`</think>`", '"</think>"', '{"tag":"</mm:think>"}',
+                   r"\</think>", "- </mm:think>", "1. </think>", '{"example":"literal </think>',
                    "```xml\n</think>\n```", "example\n```xml\n</think>", "Closing tag:\n</think>",
                    "```\n" + CLOSERS + "\n```", "<think>\n    </think>\nindented example",
                    "<think>unfinished", "<think:one>reason\n</think:two>\nanswer", "<think>reason\n</mm:think>",

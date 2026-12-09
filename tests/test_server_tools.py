@@ -897,6 +897,8 @@ class ServerToolEndpointTests(fixtures.RegionRoutingTests):
             if self.response_status != 200:
                 return base_response
             body = self.chat_rounds.pop(0) if self.chat_rounds else fixtures.success_sse()
+            if isinstance(body, httpx.Response):
+                return body
             if isinstance(body, int):
                 # A scripted round may be an upstream error status instead of a body.
                 return httpx.Response(body, json={"error": {"message": "synthetic failure"}})
