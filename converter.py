@@ -112,7 +112,8 @@ from app.site_routing import (INTERNATIONAL, PROFILE_ENDPOINTS, site_for_headers
                               profile_site, chat_url_for_headers, search_url_for_headers, fetch_url_for_headers,
                               refresh_url_for_auth, media_url_for_headers, embedding_url_for_headers,
                               paid_embedding_url_for_headers, rerank_url_for_headers)
-from app import dsml, mcp_server, server_tools, web_fetch, web_search, media_generation, media_store, embeddings, rerank
+from app import dsml, hy4_markup, mcp_server, server_tools, web_fetch, web_search
+from app import media_generation, media_store, embeddings, rerank
 from app.inbound_limits import anthropic_path
 from app.client_profiles import (CLI_VERSION, CLI_USER_AGENT, credential_headers, credential_refresh_headers,
                                  catalog_cache_key, account_key, canonical_uid, enterprise_id_of,
@@ -4595,7 +4596,8 @@ async def chat_completions(request: Request,
     # Aggregate upstream SSE for non-streaming clients.
     async def fetch(routed, cred, headers, url):
         result, _records = await _run_server_tool_chat(
-            url, headers, routed, model_name, rid, cred, policy=stream_policy)
+            url, headers, routed, model_name, rid, cred, policy=stream_policy,
+            repair_hy4=routed.get("model") == "hy4flash-free")
         return result
     # Watch for disconnects across the entire failover sequence.
     try:
@@ -5124,7 +5126,7 @@ def _note_dsml_observation(rid, repairer):
 
 
 async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *, filter_retry=False,
-                             max_collect_bytes=None):
+                             max_collect_bytes=None, repair_hy4=False):
     """Collect with bounded repair and one eligible filter retry using a frozen request budget."""
     tool_attempt = 0
     filter_retried = False
@@ -5168,6 +5170,14 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
                 raise rejection
             _note_content_filter(rid, model_name, final=True)
 
+        if repair_hy4:
+            try:
+                hy4_markup.repair_choice(result["choices"][0], body, finish=accumulator.finish_reason,
+                                         filtered=detector.detected)
+            except UpstreamResponseError:
+                if accumulator.usage:
+                    observe_usage(accumulator.usage)
+                raise
         calls = result["choices"][0]["message"].get("tool_calls")
         if not detector.detected:
             allowed = dsml.tool_name_allowlist(body)
@@ -6411,7 +6421,7 @@ async def create_response(request: Request,
     return response
 
 
-async def _run_server_tool_chat(url, headers, routed, model_name, rid, cred, *, policy):
+async def _run_server_tool_chat(url, headers, routed, model_name, rid, cred, *, policy, repair_hy4=False):
     """Fetch one Chat completion, running declared gateway web tools to completion."""
     spec = routed.get("_server_tools") or {}
     continuing = False
@@ -6424,7 +6434,7 @@ async def _run_server_tool_chat(url, headers, routed, model_name, rid, cred, *, 
             await run_in_threadpool(_guard_request_size, tool_body)
         continuing = True
         return await _fetch_checked_chat(url, headers, tool_body, model_name, rid, cred,
-                                         filter_retry=True,
+                                         filter_retry=True, repair_hy4=repair_hy4,
                                          max_collect_bytes=policy.max_collect_bytes)
     if not spec:
         return await fetch_chat(routed), []

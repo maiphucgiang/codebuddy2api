@@ -25,6 +25,12 @@ class UpstreamResponseError(Exception):
         super().__init__(f"upstream HTTP {status}")
 
 
+def empty_response_error() -> UpstreamResponseError:
+    raw = {"error": {"type": "upstream_error", "code": "empty_response",
+                     "message": "Upstream SSE ended without output"}}
+    return UpstreamResponseError(502, json.dumps(raw).encode("utf-8"))
+
+
 class UpstreamHTTPError(UpstreamResponseError):
     """Distinguish actual upstream HTTP errors from failures synthesized while collecting a response."""
 
@@ -345,9 +351,7 @@ class ChatSSEAccumulator:
                 raw = {"error": {"type": "upstream_error", "code": self.finish_reason,
                                  "message": "Upstream rejected the response without output"}}
                 raise UpstreamResponseError(502, json.dumps(raw).encode("utf-8"))
-            raw = {"error": {"type": "upstream_error", "code": "empty_response",
-                             "message": "Upstream SSE ended without output"}}
-            raise UpstreamResponseError(502, json.dumps(raw).encode("utf-8"))
+            raise empty_response_error()
         tools = self.validated_tool_calls() or None
         return {"content": "".join(self.content), "reasoning_content": "".join(self.reasoning) or None,
                 "refusal": "".join(self.refusal) or None,
