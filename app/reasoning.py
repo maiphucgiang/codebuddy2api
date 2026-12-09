@@ -1,5 +1,7 @@
 """Normalize readable reasoning and request controls for Chat upstreams."""
 
+from app.model_catalog_view import SharedModel
+
 
 class ReasoningInputError(ValueError):
     """Identify an unsupported reasoning field without exposing its contents."""
@@ -100,6 +102,33 @@ def map_reasoning_controls(body, chat, *, protocol):
         raise ValueError("unsupported reasoning protocol")
     if explicit:
         chat["reasoning_effort"] = effort
+
+
+def catalog_default_effort(model):
+    """Return the declared Chat default only when the model's own declarations agree."""
+    if not model or model.get("supportsReasoning") is False:
+        return None
+    reasoning = model.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return None
+    effort = reasoning.get("defaultEffort")
+    if not isinstance(effort, str):
+        return None
+    effort = effort.strip()
+    if not effort:
+        return None
+    if "supportedEfforts" in reasoning:
+        options = reasoning["supportedEfforts"]
+        if not isinstance(options, list) or effort not in options or not all(isinstance(v, str) for v in options):
+            return None
+    if effort == "none" and (model.get("onlyReasoning") is True or model.get("canDisableThinking") is False
+                             or reasoning.get("canDisableThinking") is False):
+        return None
+    # Shared metadata can omit an option list when another source has no such declaration.
+    if isinstance(model, SharedModel) and any(
+            catalog_default_effort(source) != effort for _, source in model.catalog_sources):
+        return None
+    return effort
 
 
 def resolve_reasoning_effort(effort, mode, model):

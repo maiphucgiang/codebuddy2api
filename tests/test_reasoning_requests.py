@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx
 import converter as gateway
 from app.control_store import ControlStore
+from app.model_catalog_view import share_models
 import test_api_flow as fixtures
 import test_runtime_endpoints as runtime
 
@@ -92,6 +93,9 @@ class ReasoningEndpointTests(unittest.TestCase):
     def test_controls_and_output_in_all_modes(self):
         cases = [
             ("chat/completions", {"reasoning_effort": "high"}, "high"),
+            ("chat/completions", {"reasoning_effort": "low"}, "low"),
+            ("chat/completions", {"reasoning_effort": "none"}, "none"),
+            ("chat/completions", {"reasoning_effort": None}, None),
             ("responses", {"reasoning": {"effort": "high"}}, "high"),
             ("responses", {"reasoning": {"effort": "high"}, "reasoning_effort": "low"}, "low"),
             ("responses", {"reasoning": {"effort": "none"}}, "none"),
@@ -102,15 +106,66 @@ class ReasoningEndpointTests(unittest.TestCase):
             ("messages", {"reasoning_effort": "xhigh", "output_config": {"effort": "low"}}, "xhigh"),
             ("messages", {"output_config": {"effort": "high"}}, "high"),
         ] + [(protocol, {}, None) for protocol in PROTOCOLS]
-        for (protocol, fields, expected), (stream, mode) in product(cases, MODES):
-            with self.subTest(protocol=protocol, fields=fields, stream=stream, mode=mode):
+        for (protocol, fields, expected), (stream, mode), enabled in product(cases, MODES, (False, True)):
+            with self.subTest(protocol=protocol, fields=fields, stream=stream, mode=mode, enabled=enabled), patch.dict(
+                    gateway.CONFIG, chat_use_catalog_default_effort=enabled):
+                if enabled and protocol == "chat/completions" and "reasoning_effort" not in fields:
+                    expected = "medium"
                 response, sent = self.post(protocol, payload(protocol, **fields), stream=stream, mode=mode)
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(len(sent), 1)
+                self.assertEqual("reasoning_effort" in sent[0], expected is not None or "reasoning_effort" in fields)
                 self.assertEqual(sent[0].get("reasoning_effort"), expected)
                 self.assertEqual(sent[0]["max_tokens"], 2048)
                 self.assertTrue({"thinking", "output_config", "reasoning", "budget_tokens"}.isdisjoint(sent[0]))
                 self.assertEqual("new reasoning" in response.text, expected not in (None, "none"))
+
+    def test_catalog_default_requires_a_consistent_model_declaration(self):
+        def shared(*declarations):
+            variants = [model(reasoning=item) for item in declarations]
+            return share_models([], "intl-cli", [("intl-work", variants)])[0]
+
+        default = {"defaultEffort": "low"}
+        low, high = ({**default, "supportedEfforts": [value]} for value in ("low", "high"))
+        cases = [(None, None), ({}, None), (model(reasoning={"effort": "low"}), None),
+                 (shared(low, high), None), (shared(default, high), None), (shared(default, low), "low"),
+                 (shared({"defaultEffort": " low "}, {"defaultEffort": " low ", "supportedEfforts": ["low"]}), "low"),
+                 (model("\thigh\n"), "high"), (model(reasoning={"defaultEffort": " high "}), "high"),
+                 (model(reasoning={"defaultEffort": " ultra ", "supportedEfforts": ["ultra"]}), "ultra"),
+                 (model(reasoning={"defaultEffort": " high ", "supportedEfforts": ["low"]}), None),
+                 (model(reasoning={"defaultEffort": " none "}), "none"),
+                 (model(onlyReasoning=True, reasoning={"defaultEffort": " none "}), None),
+                 (model(reasoning=None), None),
+                 (model("  "), None), (model(2), None), (model(supportsReasoning=False), None),
+                 (model(reasoning={"defaultEffort": "low", "supportedEfforts": ["high"]}), None),
+                 (model(reasoning={"defaultEffort": "low", "supportedEfforts": "low"}), None),
+                 (model(reasoning={"defaultEffort": "low", "supportedEfforts": []}), None),
+                 (model(reasoning={"defaultEffort": "ultra", "supportedEfforts": ["ultra"]}), "ultra"),
+                 (model(reasoning={"defaultEffort": "low"}), "low"),
+                 (model(reasoning={"defaultEffort": "none"}), "none"),
+                 (model(onlyReasoning=True, reasoning={"defaultEffort": "none"}), None),
+                 (model(reasoning={"defaultEffort": "none", "canDisableThinking": False}), None)]
+        for (metadata, expected), guard in product(cases, (True, False)):
+            with self.subTest(metadata=metadata, guard=guard), patch.dict(
+                    gateway.CONFIG, chat_use_catalog_default_effort=True, model_capability_guard=guard):
+                self.metadata.return_value = metadata
+                response, sent = self.post("chat/completions", payload("chat/completions"))
+                self.assertEqual(response.status_code, 200, response.text)
+                if expected is None:
+                    self.assertNotIn("reasoning_effort", sent[0])
+                else:
+                    self.assertEqual(sent[0].get("reasoning_effort"), expected)
+
+    def test_catalog_default_preserves_explicit_validation_and_outbound_size_limit(self):
+        with patch.dict(gateway.CONFIG, chat_use_catalog_default_effort=True, max_request_bytes=1024):
+            for invalid in (False, "unsupported", " high "):
+                response, sent = self.post("chat/completions", payload("chat/completions", reasoning_effort=invalid))
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(sent, [])
+            self.metadata.return_value = model(reasoning={"defaultEffort": "x" * 1024})
+            response, sent = self.post("chat/completions", payload("chat/completions"))
+            self.assertEqual(response.status_code, 413, response.text)
+            self.assertEqual(sent, [])
 
     def test_readable_history_is_separate_from_visible_text(self):
         thoughts = [{"type": "thinking", "thinking": "first", "signature": "signature-canary"},
@@ -309,6 +364,57 @@ class ReasoningEndpointTests(unittest.TestCase):
 
 
 class ReasoningRoutingTests(fixtures.GatewayFixture, unittest.TestCase):
+    def test_chat_failover_uses_each_account_default_and_freezes_the_switch(self):
+        self.fx.add_account("second", "intl-cli")
+        defaults = {"intl-cli": "low", "second": "high"}
+        for enabled, (stream, mode) in product((True, False), MODES):
+            with self.subTest(enabled=enabled, stream=stream, mode=mode), patch.dict(
+                    gateway.CONFIG, chat_use_catalog_default_effort=enabled, failover_max=1, stream_mode=mode):
+                self.fx.configure(profiles=defaults)
+                self.fx.account_catalogs({uid: [model(effort)] for uid, effort in defaults.items()})
+                seen = []
+
+                def respond(request):
+                    seen.append(request)
+                    if len(seen) == 1:
+                        gateway.CONFIG["chat_use_catalog_default_effort"] = not enabled
+                        return httpx.Response(429, json={"error": {"message": "synthetic quota"}})
+                    return httpx.Response(200, content=fixtures.fixtures.success_sse())
+
+                with self.responder(respond):
+                    for _ in range(2):
+                        response = self.fx.client.post("/v1/chat/completions", json=self.fx.payload(stream=stream))
+                        self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(len(seen), 3)
+                self.assertNotEqual(seen[0].headers["x-user-id"], seen[1].headers["x-user-id"])
+                for request, use_default in zip(seen, (enabled, enabled, not enabled)):
+                    body = fixtures.request_json(request)
+                    if use_default:
+                        self.assertEqual(body.get("reasoning_effort"), defaults[request.headers["x-user-id"]])
+                    else:
+                        self.assertNotIn("reasoning_effort", body)
+
+    def test_chat_alias_does_not_bypass_free_tier_binding_or_disable(self):
+        self.fx.configure(profiles=("cn-cli", "intl-work"))
+        self.fx.account_catalogs({"cn-cli": [model("high", credits="x1.00")],
+                                  "intl-work": [model(reasoning={})]})
+        store = ControlStore(self.fx.root / "alias.sqlite3")
+        self.addCleanup(store.close)
+        rule = {"public_id": "public-chat"}
+        with patch.dict(gateway.CONFIG, chat_use_catalog_default_effort=True, control_store=store):
+            body = self.fx.payload(selected_model="public-chat")
+            for binding, account, expected in (({}, "intl-work", None), ({"profile": "cn-cli"}, "cn-cli", "high")):
+                rule.update(binding)
+                store.update_model("shared-model", rule, store.revision, {"shared-model"})
+                _, sent = self.fx.post_ok("chat/completions", body, {account})
+                self.assertEqual(sent["model"], "shared-model")
+                if expected is None:
+                    self.assertNotIn("reasoning_effort", sent)
+                else:
+                    self.assertEqual(sent["reasoning_effort"], expected)
+            store.update_model("shared-model", {**rule, "enabled": False}, store.revision, {"shared-model"})
+            self.fx.post_rejected("chat/completions", body, (404,))
+
     def test_each_account_uses_its_own_default_even_within_one_profile(self):
         self.fx.add_account("second", "intl-cli")
         self.fx.configure(profiles=("intl-cli", "second"))

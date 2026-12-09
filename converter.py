@@ -86,7 +86,7 @@ from app.upstream_io import (ChatSSEAccumulator, EmptyResponseError, SSEFormatEr
 from app.inference_resources import (AccountCapacity, InferenceResourcesMiddleware, inference_lifespan,
                                      request_resources, release_credential)
 from app.request_context import SessionIdentifierError, build_attempt_headers, current_context, session_conversation_id
-from app.reasoning import resolve_reasoning_effort, thinking_mode
+from app.reasoning import catalog_default_effort, resolve_reasoning_effort, thinking_mode
 from app import model_capabilities
 from app.message_normalization import merge_intl_user_images
 from app.adapters.chat_input import normalize_chat_messages
@@ -3179,6 +3179,8 @@ def _route_chat(payload, body, rid, *, tried=()):
     context = current_context()
     protocol = context.protocol if context is not None else "chat"
     mode = thinking_mode(payload) if protocol == "messages" else None
+    use_catalog_default = (context is not None and protocol == "chat" and context.chat_use_catalog_default_effort
+                           and "reasoning_effort" not in payload)
     enabled = context.capability_guard if context is not None else CONFIG.get("model_capability_guard", True)
     cred = None
     try:
@@ -3187,16 +3189,18 @@ def _route_chat(payload, body, rid, *, tried=()):
         profile = profile_for_headers(headers)
         routed_model = _upstream_model(body.get("model"), profile)
         metadata = None
-        if mode in ("enabled", "adaptive") or (requirements is not None and CONFIG.get("cred_pool") is None):
+        check_without_pool = requirements is not None and CONFIG.get("cred_pool") is None
+        if use_catalog_default or mode in ("enabled", "adaptive") or check_without_pool:
             entry = {"profile": profile, "account_key": account_key(
                 profile, headers.get("X-User-Id"), headers.get("X-Enterprise-Id"))}
             metadata = model_capabilities.entry_model(sys.modules[__name__], entry, body.get("model"))
-        if requirements is not None and CONFIG.get("cred_pool") is None:
+        if check_without_pool:
             failures = requirements.violations(metadata)
             if failures:
                 raise model_capabilities.capability_error(failures)
         canonical = body
-        effort = resolve_reasoning_effort(body.get("reasoning_effort"), mode, metadata)
+        effort = (catalog_default_effort(metadata) if use_catalog_default else
+                  resolve_reasoning_effort(body.get("reasoning_effort"), mode, metadata))
         if effort != body.get("reasoning_effort"):
             body = {**body, "reasoning_effort": effort}
         if routed_model != body.get("model"):

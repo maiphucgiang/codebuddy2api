@@ -291,6 +291,20 @@ class ManagedRoutingTests(fixtures.RegionRoutingTests):
             self.assertNotIn(b"synthetic-access", path.read_bytes())
             self.assertNotIn(b"synthetic-management-key", path.read_bytes())
 
+    def test_managed_chat_catalog_effort_respects_environment_lock(self):
+        key = 'chat_use_catalog_default_effort'
+        response = self.client.patch('/admin/settings', json={
+            'revision': self.control.revision, 'values': {key: True}})
+        self.assertEqual(response.status_code, 200, response.text)
+        item = next(item for item in response.json()['items'] if item['key'] == key)
+        self.assertEqual((item['value'], item['source'], item['locked']), (True, 'management', False))
+        self.assertIs(converter.CONFIG[key], True)
+        with patch.dict(converter.CONFIG['settings_sources'], {key: 'environment'}):
+            denied = self.client.patch('/admin/settings', json={
+                'revision': self.control.revision, 'values': {key: False}})
+            self.assertEqual(denied.status_code, 400, denied.text)
+            self.assertIs(self.control.snapshot()['settings'][key], True)
+
     def test_managed_stream_mode_is_an_unlocked_hot_enum(self):
         revision = self.control.snapshot()['revision']
         response = self.client.patch('/admin/settings', json={
