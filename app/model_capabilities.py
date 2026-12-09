@@ -26,6 +26,21 @@ def _positive(value):
     return value if type(value) is int and 0 < value <= 2**53 - 1 else None
 
 
+def chat_output_limit(payload: dict) -> int | None:
+    """Resolve the public Chat token budget before routing."""
+    limit = None
+    for param in ("max_tokens", "max_completion_tokens"):
+        value = payload.get(param)
+        if value is None:
+            continue
+        if _positive(value) is None:
+            raise capability_error([("invalid_output_limit", param, f"{param} 必须是 1 到 2^53−1 之间的整数")])
+        if limit is not None and value != limit:
+            raise capability_error([("invalid_output_limit", param, "max_tokens 与 max_completion_tokens 的值必须相同")])
+        limit = value
+    return limit
+
+
 def sanitize_model(model):
     """Use an explicit schema so future private upstream fields cannot become public by accident."""
     result = {}
@@ -213,6 +228,9 @@ class Requirements:
         thinking = thinking_mode(payload or {}) if protocol == "messages" else None
         output = body.get("max_tokens")
         param = "max_output_tokens" if protocol == "responses" else "max_tokens"
+        if (protocol == "chat" and payload and payload.get("max_tokens") is None
+                and payload.get("max_completion_tokens") is not None):
+            param = "max_completion_tokens"
         if output is not None and _positive(output) is None:
             raise capability_error([("invalid_output_limit", param, "输出上限必须为正整数")])
         if effort is not None and (not isinstance(effort, str) or not effort):
