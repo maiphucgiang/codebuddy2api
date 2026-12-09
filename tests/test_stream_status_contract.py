@@ -35,6 +35,39 @@ def sse_body(text="ok"):
     return "".join("data: " + json.dumps(c) + "\n\n" for c in chunks).encode() + b"data: [DONE]\n\n"
 
 
+def decoded_calls(route, stream, response):
+    if stream:
+        events = [json.loads(line[5:]) for line in response.iter_lines()
+                  if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+    if route == "/v1/responses":
+        body = next(e["response"] for e in events if e["type"] == "response.completed") if stream else response.json()
+        return [(item["call_id"], item["name"], json.loads(item["arguments"]))
+                for item in body["output"] if item["type"] == "function_call"]
+    if route == "/v1/messages":
+        if not stream:
+            return [(b["id"], b["name"], b["input"]) for b in response.json()["content"] if b["type"] == "tool_use"]
+        blocks = {}
+        for e in events:
+            if e["type"] == "content_block_start" and e["content_block"]["type"] == "tool_use":
+                block = e["content_block"]
+                blocks[e["index"]] = [block["id"], block["name"], ""]
+            elif e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta":
+                blocks[e["index"]][2] += e["delta"]["partial_json"]
+        return [(call_id, name, json.loads(args)) for _, (call_id, name, args) in sorted(blocks.items())]
+    if not stream:
+        return [(t["id"], t["function"]["name"], json.loads(t["function"]["arguments"]))
+                for t in response.json()["choices"][0]["message"]["tool_calls"]]
+    slots = {}
+    for e in events:
+        for choice in e["choices"]:
+            for t in choice["delta"].get("tool_calls", []):
+                slot = slots.setdefault(t["index"], ["", "", ""])
+                slot[0] += t.get("id") or ""
+                slot[1] += t["function"].get("name") or ""
+                slot[2] += t["function"].get("arguments") or ""
+    return [(call_id, name, json.loads(args)) for _, (call_id, name, args) in sorted(slots.items())]
+
+
 class StreamStatusTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(converter.CONFIG, {
@@ -77,8 +110,9 @@ class StreamStatusTests(unittest.TestCase):
         return self.client.post(route, json=payload)
 
     def test_complete_message_calls_reach_all_aggregate_routes(self):
-        calls = [{"id": f"call_{i}", "type": "function", "function": {
-            "name": "synthetic_tool", "arguments": json.dumps({"slot": i})}} for i in (1, 2)]
+        expected = [("call_1", "lookup", {"query": "one"}), ("call_2", "count", {"limit": 2})]
+        calls = [{"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                 for call_id, name, args in expected]
         choice = {"message": {"role": "assistant", "tool_calls": calls}, "finish_reason": "tool_calls"}
         wire = "data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n"
         self.respond = lambda request: httpx.Response(200, text=wire)
@@ -86,13 +120,20 @@ class StreamStatusTests(unittest.TestCase):
             for stream in (False, True):
                 with self.subTest(route=route, stream=stream):
                     self.requests.clear()
-                    response = self.post(route, stream=stream, tools=True)
+                    schema = {"type": "object"}
+                    body = {"model": "auto", "stream": stream, "messages": [{"role": "user", "content": "hi"}]}
+                    if route == "/v1/responses":
+                        body["input"] = body.pop("messages")
+                        body["tools"] = [{"type": "function", "name": n, "parameters": schema} for _, n, _ in expected]
+                    elif route == "/v1/messages":
+                        body.update(max_tokens=32, tools=[{"name": n, "input_schema": schema} for _, n, _ in expected])
+                    else:
+                        body["tools"] = [{"type": "function", "function": {"name": n, "parameters": schema}}
+                                         for _, n, _ in expected]
+                    response = self.client.post(route, json=body)
                     self.assertEqual(response.status_code, 200, response.text)
                     self.assertEqual(len(self.requests), 1)
-                    self.assertIn("call_1", response.text)
-                    self.assertIn("call_2", response.text)
-                    if route == ROUTES[0] and not stream:
-                        self.assertEqual(response.json()["choices"][0]["message"]["tool_calls"], calls)
+                    self.assertEqual(decoded_calls(route, stream, response), expected)
 
     def test_indexed_identity_and_arguments_can_arrive_in_the_same_fragments(self):
         parts = [("call_", "look", "{"), ("A", "up", '"x":"A"}')]
@@ -111,6 +152,25 @@ class StreamStatusTests(unittest.TestCase):
                          "function": {"name": "lookup", "arguments": '{"x":"A"}'}}])
         self.assertEqual(len(self.requests), 1)
 
+    def test_aggregate_resolves_repeated_name_from_request_declarations(self):
+        for name, names, expected in (("lookup", ["lookup"], "lookup"), ("ha", ["haha"], "haha"),
+                                      ("ha", ["ha", "haha"], None)):
+            with self.subTest(names=names):
+                self.requests.clear()
+                first = {"index": 0, "id": "a", "function": {"name": name, "arguments": "{"}}
+                last = {"index": 0, "function": {"name": name, "arguments": "}"}}
+                choices = [{"delta": {"tool_calls": [first]}},
+                           {"delta": {"tool_calls": [last]}, "finish_reason": "tool_calls"}]
+                wire = "".join("data: " + json.dumps({"choices": [c]}) + "\n\n" for c in choices) + "data: [DONE]\n\n"
+                self.respond = lambda request: httpx.Response(200, text=wire)
+                body = {"model": "auto", "messages": [{"role": "user", "content": "hi"}], "tools": [
+                    {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in names]}
+                response = self.client.post(ROUTES[0], json=body)
+                self.assertEqual(len(self.requests), 1)
+                self.assertEqual(response.status_code, 200 if expected else 502, response.text)
+                if expected:
+                    self.assertEqual(decoded_calls(ROUTES[0], False, response), [("a", expected, {})])
+
     def test_collected_failure_attempts_in_sqlite(self):
         from tempfile import TemporaryDirectory
         from app.audit_store import AuditStore
@@ -126,6 +186,9 @@ class StreamStatusTests(unittest.TestCase):
 
         def frame(*calls):
             return ("data: " + json.dumps({"choices": [{"delta": {"tool_calls": calls}}]}) + "\n\n").encode()
+
+        def message(**fields):
+            return ("data: " + json.dumps({"choices": [{"message": {"role": "assistant", **fields}}]}) + "\n\n").encode()
 
         def response(data):
             return lambda request: httpx.Response(200, content=data)
@@ -153,6 +216,15 @@ class StreamStatusTests(unittest.TestCase):
             (response(frame({**valid, "function": {"arguments": "{}"}}) + done),
              "tool_args_exhausted", "invalid_tool_identity", 2),
             (response(frame({"index": 0, "type": "function"}) + done), "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame(valid) + message(content="final") + done), "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame(valid) + message(tool_calls=[{**valid, "function": {"name": "WebSearch"}}]) + done),
+             "upstream_sse", "invalid_tool_arguments", 1),
+            (response(frame({"id": "private-id", "function": call["function"]},
+                            {"id": "private-id", "function": {"arguments": '"query":"private-query"}'}}) + done),
+             "upstream_sse", "invalid_tool_identity", 1),
+            (response(frame({"id": "private-id", "function": call["function"]}) +
+                      frame({"index": 4, "function": {"arguments": '"query":"private-query"}'}}) + done),
+             "upstream_sse", "invalid_tool_identity", 1),
             (response(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' + done),
              "upstream_sse", "invalid_sse", 1),
             (response(frame({**valid, "function": {"name": "WebSearch", "arguments": []}}) + done),

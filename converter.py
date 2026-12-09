@@ -4703,7 +4703,7 @@ def _tool_choice_satisfied(tool_calls, body):
 
 
 def _declared_tool_names(body: dict) -> frozenset[str]:
-    """Extract declared function names for conservative realtime identity boundaries."""
+    """Extract declared function names for conservative tool identity validation."""
     names = set()
     for tool in body.get("tools") or []:
         if not isinstance(tool, dict):
@@ -5150,7 +5150,8 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
     collection_limit = (CONFIG.get("max_collect_bytes", 0) if max_collect_bytes is None
                         else max_collect_bytes)
     while True:
-        accumulator = ChatSSEAccumulator(max_collect_bytes=collection_limit)
+        accumulator = ChatSSEAccumulator(max_collect_bytes=collection_limit,
+                                         declared_names=_declared_tool_names(body))
         rejection = None
         async with _checked_chat_stream(url, headers, body, rid=rid, model_name=model_name,
                                         cred=cred, on_channel_body=update_channel_body) as response:

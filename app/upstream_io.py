@@ -212,106 +212,174 @@ def _append_field(buffer, value, charge, *, snapshot, conflict=SSEFormatError):
     return value
 
 
+def _matches(buffer, value):
+    return bool(value) and buffer.tell() == len(value) and buffer.getvalue() == value
+
+
+def _extends(buffer, value):
+    value = value or ""
+    return buffer.tell() <= len(value) and value.startswith(buffer.getvalue())
+
+
 class _CollectedCall:
     def __init__(self):
         self.index = None
         self.id = StringIO()
         self.name = StringIO()
         self.arguments = StringIO()
-        self.id_confirmed = False
-        self.name_confirmed = False
+        self.sealed = False
+
+    def snapshot_row(self, available):
+        if self.sealed or not self.id.tell():
+            raise _InvalidToolIdentity("Snapshot omits a known call")
+        prefixes = [(i, name, args) for i, (index, call_id, name, args) in available
+                    if (index is None or self.index in (None, index)) and _extends(self.id, call_id)]
+        matches = [i for i, name, args in prefixes
+                   if _extends(self.name, name) and _extends(self.arguments, args)]
+        if not matches and len(prefixes) == 1 and _extends(self.name, prefixes[0][1]):
+            raise _InvalidToolArguments("Conflicting tool argument snapshot")
+        if len(matches) != 1:
+            raise _InvalidToolIdentity("Missing or ambiguous upstream tool snapshot")
+        return matches[0]
+
+    def snapshot(self, call_id, name, arguments, charge):
+        for buffer, value in ((self.id, call_id), (self.name, name)):
+            if self.sealed and buffer.tell() and not _matches(buffer, value):
+                raise _InvalidToolIdentity("Changed upstream tool identity")
+            _append_field(buffer, value or "", charge, snapshot=True, conflict=_InvalidToolIdentity)
+        _append_field(self.arguments, arguments or "", charge, snapshot=True, conflict=_InvalidToolArguments)
+
+    def delta(self, call_id, name, arguments, charge, declared_names):
+        """Append fragments and report whether the sender repeated the current ID."""
+        repeated_id = _matches(self.id, call_id)
+        repeated_name = _matches(self.name, name)
+        if call_id and not repeated_id:
+            if self.id.tell() and (self.sealed or repeated_name):
+                raise _InvalidToolIdentity("Conflicting upstream tool id")
+            _append_field(self.id, call_id, charge, snapshot=False)
+        if name:
+            if self.sealed and self.name.tell():
+                if not repeated_name:
+                    raise _InvalidToolIdentity("Conflicting upstream tool name")
+            elif not repeated_name or not _name_reference(name, declared_names, repeated_id):
+                _append_field(self.name, name, charge, snapshot=False)
+        _append_field(self.arguments, arguments, charge, snapshot=False)
+        return repeated_id
 
     def result(self):
         return {"type": "function", "id": self.id.getvalue() or None,
                 "function": {"name": self.name.getvalue() or None, "arguments": self.arguments.getvalue()}}
 
 
-class _CollectedTools:
-    """Resolve explicit indexes and stable IDs without assigning an index to anonymous deltas."""
+def _name_reference(piece, declared_names, repeated_id):
+    """Distinguish a repeated full name from a repeated syllable in a declared name."""
+    if not declared_names:
+        if repeated_id:
+            return True
+        raise _InvalidToolIdentity("Ambiguous repeated tool name")
+    if piece not in declared_names:
+        return False
+    doubled = piece + piece
+    if any(name.startswith(doubled) for name in declared_names):
+        raise _InvalidToolIdentity("Ambiguous declared tool name")
+    return True
 
-    def __init__(self, charge):
+
+class _CollectedTools:
+    def __init__(self, charge, declared_names):
         self.charge = charge
+        self.declared_names = declared_names
         self.calls = []
         self.by_index = {}
-        self.by_id = {}
-        self.pending = set()
+        self.sealed_ids = {}
+        self.unsealed = set()
 
-    def _known(self, index, call_id):
+    def _exact(self, index, call_id):
         indexed = self.by_index.get(index)
-        named = self.by_id.get(call_id)
-        if call_id and (index is None or indexed is not None):
-            for slot in self.pending:
-                if slot.id.tell() == len(call_id) and slot.id.getvalue() == call_id:
-                    if named is not None:
-                        raise _InvalidToolIdentity("Ambiguous upstream tool id")
-                    named = slot
+        if not call_id:
+            return indexed
+        named = self.sealed_ids.get(call_id)
+        if indexed is not None and _matches(indexed.id, call_id):
+            if named is not None and named is not indexed:
+                raise _InvalidToolIdentity("Conflicting upstream tool index and id")
+            return indexed
+        for slot in self.unsealed:
+            # A new explicit index can initially share an ID fragment with another explicit index.
+            if index is not None and indexed is None and slot.index is not None:
+                continue
+            if _matches(slot.id, call_id):
+                if named is not None:
+                    raise _InvalidToolIdentity("Ambiguous upstream tool id")
+                named = slot
         if named is not None and index is not None:
             if named.index not in (None, index) or (indexed is not None and named is not indexed):
-                raise _InvalidToolIdentity("conflicting tool index and id")
+                raise _InvalidToolIdentity("Conflicting upstream tool index and id")
         return indexed or named
 
-    def _infer(self, index, call_id, candidates, *, snapshot):
-        if index is not None:
-            candidates = [] if call_id else [s for s in candidates if s.index is None]
-        elif call_id:
-            candidates = [s for s in candidates if not s.id_confirmed and (not s.id.tell() or
-                          (snapshot and s.id.tell() <= len(call_id) and call_id.startswith(s.id.getvalue())))]
-        if len(candidates) > 1:
-            raise _InvalidToolIdentity("ambiguous tool call")
-        return next(iter(candidates), None)
+    def _delta_slot(self, index, call_id):
+        slot = self._exact(index, call_id)
+        if slot is not None:
+            return slot
+        if index is None and not call_id:
+            if len(self.calls) > 1:
+                raise _InvalidToolIdentity("Ambiguous anonymous tool fragment")
+            return next(iter(self.calls), None)
+        if index is None and any(not s.id.tell() for s in self.calls):
+            raise _InvalidToolIdentity("New tool id without a matching index")
+        if not call_id and any(s.index is None for s in self.calls):
+            raise _InvalidToolIdentity("New tool index without a matching id")
+        return None
 
     def snapshot_slots(self, rows):
-        # Match exact references first, then resolve prefixes against the same pre-snapshot state.
-        slots = [self._known(index, call_id) for index, call_id, *_ in rows]
-        unmatched = set(self.calls).difference(slots)
-        for i, (index, call_id, *_) in enumerate(rows):
-            if slots[i] is None:
-                slots[i] = self._infer(index, call_id, unmatched, snapshot=True)
+        """Match all old calls before applying any part of the new snapshot."""
+        slots = [self._exact(index, call_id) for index, call_id, _, _ in rows]
         matched = [s for s in slots if s is not None]
-        if len(set(matched)) != len(matched) or len(matched) != len(self.calls):
-            raise _InvalidToolIdentity("conflicting tool snapshot")
+        known = set(matched)
+        if len(known) != len(matched):
+            raise _InvalidToolIdentity("Duplicate upstream snapshot call")
+        available = [(i, row) for i, row in enumerate(rows) if slots[i] is None]
+        for old in self.calls:
+            if old in known:
+                continue
+            i = old.snapshot_row(available)
+            if slots[i] is not None:
+                raise _InvalidToolIdentity("Ambiguous upstream snapshot row")
+            slots[i] = old
         return slots
 
-    def merge(self, index, call_id, name, arguments, *, snapshot, slot=None):
-        if not snapshot:
-            slot = self._known(index, call_id)
-            if slot is None:
-                candidates = self.pending if index is None and call_id else self.calls
-                slot = self._infer(index, call_id, candidates, snapshot=False)
+    def _bind(self, index, slot):
         if slot is None:
             if len(self.calls) >= MAX_TOOL_CALLS:
                 raise ValueError("too many tool calls")
             slot = _CollectedCall()
             self.calls.append(slot)
-            self.pending.add(slot)
+            self.unsealed.add(slot)
         if index is not None:
             if self.by_index.get(index, slot) is not slot:
-                raise _InvalidToolIdentity("duplicate tool index")
-            self.by_index[index] = slot
+                raise _InvalidToolIdentity("Duplicate tool index")
             slot.index = index
-        if snapshot and ((call_id == "" and slot.id.tell()) or (name == "" and slot.name.tell())):
-            raise _InvalidToolIdentity("empty snapshot identity")
-        reference = snapshot or (index is None and bool(call_id))
-        repeated_id = call_id and len(call_id) == slot.id.tell() and call_id == slot.id.getvalue()
-        repeated_name = name and len(name) == slot.name.tell() and name == slot.name.getvalue()
-        if call_id and not repeated_id:
-            # A new ID paired with the previous name may be a conflicting reference, not a suffix.
-            if slot.id_confirmed or (not snapshot and slot.id.tell() and repeated_name):
-                raise _InvalidToolIdentity("Conflicting upstream tool id")
-            _append_field(slot.id, call_id, self.charge, snapshot=reference, conflict=_InvalidToolIdentity)
-        if call_id and reference and not slot.id_confirmed:
-            if self.by_id.get(call_id, slot) is not slot:
+            self.by_index[index] = slot
+        return slot
+
+    def delta(self, index, call_id, name, arguments):
+        slot = self._bind(index, self._delta_slot(index, call_id))
+        repeated = slot.delta(call_id, name, arguments, self.charge, self.declared_names)
+        if repeated or (slot.sealed and call_id):
+            self._seal(slot)
+
+    def snapshot(self, rows):
+        for (index, call_id, name, arguments), slot in zip(rows, self.snapshot_slots(rows)):
+            slot = self._bind(index, slot)
+            slot.snapshot(call_id, name, arguments, self.charge)
+            self._seal(slot)
+
+    def _seal(self, slot):
+        if slot.id.tell():
+            key = slot.id.getvalue()
+            if self.sealed_ids.setdefault(key, slot) is not slot:
                 raise _InvalidToolIdentity("Duplicate upstream tool id")
-            self.by_id[call_id] = slot
-            self.pending.discard(slot)
-            slot.id_confirmed = True
-        if name and not (repeated_name and (slot.name_confirmed or repeated_id or reference)):
-            if slot.name_confirmed:
-                raise _InvalidToolIdentity("Conflicting upstream tool name")
-            _append_field(slot.name, name, self.charge, snapshot=reference, conflict=_InvalidToolIdentity)
-        if reference and slot.name.tell():
-            slot.name_confirmed = True
-        _append_field(slot.arguments, arguments, self.charge, snapshot=snapshot, conflict=_InvalidToolArguments)
+        slot.sealed = True
+        self.unsealed.discard(slot)
 
     def result(self):
         # Fill gaps in explicit upstream order with unindexed calls in arrival order.
@@ -344,7 +412,7 @@ class ChatSSEAccumulator:
         self.content = StringIO() if collect else []
         self.reasoning = StringIO() if collect else []
         self.refusal = StringIO() if collect else []
-        self.collected_tools = _CollectedTools(self._charge_text) if collect else None
+        self.collected_tools = _CollectedTools(self._charge_text, self.declared_names) if collect else None
         self.tools = {}
         self.model = self.finish_reason = self.usage = None
         self.done = self.saw_choice = self.saw_output = False
@@ -443,7 +511,9 @@ class ChatSSEAccumulator:
         for key, buffer in (("content", self.content), ("reasoning_content", self.reasoning), ("refusal", self.refusal)):
             value = output.get(key)
             if value is None:
-                continue
+                if not snapshot:
+                    continue
+                value = ""
             if not isinstance(value, str):
                 raise ValueError(key)
             if self.collect:
@@ -457,6 +527,7 @@ class ChatSSEAccumulator:
         if not isinstance(calls, list):
             raise ValueError("tool_calls")
         snapshot_rows = []
+        unindexed_ids = set()
         if snapshot and len(calls) > MAX_TOOL_CALLS:
             raise ValueError("too many tool calls")
         for tool in calls:
@@ -478,18 +549,20 @@ class ChatSSEAccumulator:
             if call_id or name or args:
                 self.saw_output = True
             if self.collect:
+                if index is None and call_id:
+                    if call_id in unindexed_ids:
+                        raise _InvalidToolIdentity("Repeated unindexed id in one frame")
+                    unindexed_ids.add(call_id)
                 if not call_id and index is None and len(calls) > 1:
                     raise _InvalidToolIdentity("ambiguous parallel tool call")
                 if snapshot:
                     snapshot_rows.append((index, call_id, name, args))
                 else:
-                    self.collected_tools.merge(index, call_id, name, args, snapshot=False)
+                    self.collected_tools.delta(index, call_id, name, args)
             else:
                 self._track_stream_tool(index or 0, tool, call_id, name)
-        if snapshot and "tool_calls" in output:
-            slots = self.collected_tools.snapshot_slots(snapshot_rows)
-            for row, slot in zip(snapshot_rows, slots):
-                self.collected_tools.merge(*row, slot=slot, snapshot=True)
+        if snapshot:
+            self.collected_tools.snapshot(snapshot_rows)
         additions["tool_calls"] = calls
         self.filter_detector.feed(additions, None)
 
