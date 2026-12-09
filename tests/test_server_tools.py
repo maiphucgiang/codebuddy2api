@@ -1476,6 +1476,12 @@ class ServerToolEndpointTests(fixtures.RegionRoutingTests):
         store, client = self.audited()
         cases = (({"prompt_cache_hit_tokens": 60}, 60, None),
                  ({"input_tokens_details": {"cache_write_tokens": 20}}, None, 20),
+                 ({"cache_write_tokens": 20}, None, 20),
+                 ({"cache_write_tokens": 0}, None, 0),
+                 ({"cached_tokens": 0, "cache_write_tokens": 0,
+                   "prompt_tokens_details": {"cache_read_input_tokens": 60, "cache_creation_input_tokens": 20}}, 60, 20),
+                 ({"input_tokens_details": {"prompt_cache_hit_tokens": 60, "prompt_cache_write_tokens": 20}}, 60, 20),
+                 ({"input_tokens_details": {"extra": {"cached_tokens": 60}, "prompt_cache_miss_tokens": 20}}, None, None),
                  ({"cache_read_input_tokens": 0, "prompt_cache_write_tokens": 0}, 0, 0),
                  ({"prompt_cache_miss_tokens": 100}, None, None),
                  ({"cache": True, "prompt_cache_write_tokens": 2.5,
@@ -1492,6 +1498,13 @@ class ServerToolEndpointTests(fixtures.RegionRoutingTests):
                         self.assertEqual(usage.get("input_tokens_details"), details or None)
                     elif endpoint == "messages":
                         self.assertEqual(usage["input_tokens"], 100 - (read or 0) - (write or 0))
+                        for key, expected in (("cache_read_input_tokens", read), ("cache_creation_input_tokens", write)):
+                            value = usage[key]
+                            if expected is None:
+                                self.assertIsNone(value)
+                            else:
+                                self.assertIs(type(value), int)
+                                self.assertEqual(value, expected)
                     else:
                         self.assertEqual(usage, raw)
                     row = self.only_record(store)
@@ -1501,9 +1514,9 @@ class ServerToolEndpointTests(fixtures.RegionRoutingTests):
     def test_hosted_tool_sums_cache_categories_across_aliases(self):
         store, client = self.audited()
         first = {"prompt_tokens": 30, "completion_tokens": 2, "total_tokens": 32, "credit": 0.05,
-                 "cached_tokens": 0, "prompt_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 5}}
+                 "cached_tokens": 0, "prompt_tokens_details": {"cache_read_input_tokens": 20, "cache_creation_input_tokens": 5}}
         last = {"input_tokens": 70, "output_tokens": 5, "total_tokens": 75, "credit": 0.075,
-                "cache_read_input_tokens": 40, "prompt_cache_write_tokens": 15}
+                "cache_read_input_tokens": 40, "cache_write_tokens": 15}
         self.chat_rounds = [tool_call_round("WebSearch", {"query": QUERY}, usage=first), final_round(usage=last)]
         payload = {**self.payload("responses", stream=True), "tools": [{"type": "web_search"}]}
         usage = self.final_usage(client.post("/v1/responses", json=payload), "responses", True)
