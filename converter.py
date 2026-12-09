@@ -112,7 +112,8 @@ from app.site_routing import (INTERNATIONAL, PROFILE_ENDPOINTS, site_for_headers
                               profile_site, chat_url_for_headers, search_url_for_headers, fetch_url_for_headers,
                               refresh_url_for_auth, media_url_for_headers, embedding_url_for_headers,
                               paid_embedding_url_for_headers, rerank_url_for_headers)
-from app import dsml, mcp_server, server_tools, web_fetch, web_search, media_generation, media_store, embeddings, rerank
+from app import dsml, hy4_markup, mcp_server, server_tools, web_fetch, web_search
+from app import media_generation, media_store, embeddings, rerank
 from app.inbound_limits import anthropic_path
 from app.client_profiles import (CLI_VERSION, CLI_USER_AGENT, credential_headers, credential_refresh_headers,
                                  catalog_cache_key, account_key, canonical_uid, enterprise_id_of,
@@ -134,6 +135,12 @@ USER_AGENT = CLI_USER_AGENT
 
 _STREAM_MODES = ("compatible", "realtime")
 _REQUEST_POLICY_KEY = object()  # Process-local object key; never serializable or client injectable.
+
+
+@dataclass
+class _Hy4ToolState:
+    recovered_this_round: bool = False
+    dispatched_recovered_tool: bool = False
 
 
 @dataclass(frozen=True)
@@ -4593,15 +4600,18 @@ async def chat_completions(request: Request,
                               body, cred, headers, url)
 
     # Aggregate upstream SSE for non-streaming clients.
+    hy4_state = _Hy4ToolState()
+
     async def fetch(routed, cred, headers, url):
         result, _records = await _run_server_tool_chat(
-            url, headers, routed, model_name, rid, cred, policy=stream_policy)
+            url, headers, routed, model_name, rid, cred, policy=stream_policy,
+            hy4_state=hy4_state if routed.get("model") == "hy4flash-free" else None)
         return result
     # Watch for disconnects across the entire failover sequence.
     try:
         collected = await await_or_hangup(
             _routed_fetch(payload, prepared, model_name, rid, t0, fetch,
-                          body, cred, headers, url), request)
+                          body, cred, headers, url, hy4_state=hy4_state), request)
     except ClientHungUp:
         return _hungup_response(rid, model_name, t0)
     _log_finish(model_name, t0, collected, rid)
@@ -5124,7 +5134,7 @@ def _note_dsml_observation(rid, repairer):
 
 
 async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *, filter_retry=False,
-                             max_collect_bytes=None):
+                             max_collect_bytes=None, hy4_state: _Hy4ToolState | None = None):
     """Collect with bounded repair and one eligible filter retry using a frozen request budget."""
     tool_attempt = 0
     filter_retried = False
@@ -5168,6 +5178,14 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
                 raise rejection
             _note_content_filter(rid, model_name, final=True)
 
+        if hy4_state is not None:
+            try:
+                hy4_state.recovered_this_round = hy4_markup.repair_choice(
+                    result["choices"][0], body, finish=accumulator.finish_reason, filtered=detector.detected)
+            except UpstreamResponseError:
+                if accumulator.usage:
+                    observe_usage(accumulator.usage)
+                raise
         calls = result["choices"][0]["message"].get("tool_calls")
         if not detector.detected:
             allowed = dsml.tool_name_allowlist(body)
@@ -5565,7 +5583,8 @@ def _routed_stream(payload, canonical, model_name, rid, t0, make, routed, cred, 
                              routed, cred, headers, url))
 
 
-async def _routed_fetch(payload, canonical, model_name, rid, t0, fetch, routed, cred, headers, url):
+async def _routed_fetch(payload, canonical, model_name, rid, t0, fetch, routed, cred, headers, url, *,
+                        hy4_state: _Hy4ToolState | None = None):
     """Apply bounded non-streaming failover while preserving canonical routing restrictions."""
     tried = []
     recovered = None
@@ -5584,6 +5603,8 @@ async def _routed_fetch(payload, canonical, model_name, rid, t0, fetch, routed, 
             limit = _failover_limit()
             surface = HTTPException(status_code=status, detail=_safe_err_raw(raw, status),
                                     headers=error.headers if isinstance(error, UpstreamHTTPError) else None)
+            if hy4_state is not None and hy4_state.dispatched_recovered_tool:
+                raise surface from None
             safe = _failover_safe(error, raw)
             if safe:
                 next_body, attempt = await run_in_threadpool(_route_retry_attempt, payload, canonical, rid)
@@ -6411,7 +6432,8 @@ async def create_response(request: Request,
     return response
 
 
-async def _run_server_tool_chat(url, headers, routed, model_name, rid, cred, *, policy):
+async def _run_server_tool_chat(url, headers, routed, model_name, rid, cred, *, policy,
+                                hy4_state: _Hy4ToolState | None = None):
     """Fetch one Chat completion, running declared gateway web tools to completion."""
     spec = routed.get("_server_tools") or {}
     continuing = False
@@ -6424,7 +6446,7 @@ async def _run_server_tool_chat(url, headers, routed, model_name, rid, cred, *, 
             await run_in_threadpool(_guard_request_size, tool_body)
         continuing = True
         return await _fetch_checked_chat(url, headers, tool_body, model_name, rid, cred,
-                                         filter_retry=True,
+                                         filter_retry=True, hy4_state=hy4_state,
                                          max_collect_bytes=policy.max_collect_bytes)
     if not spec:
         return await fetch_chat(routed), []
@@ -6433,11 +6455,17 @@ async def _run_server_tool_chat(url, headers, routed, model_name, rid, cred, *, 
     # and they run on this attempt's account instead of leasing capacity or sticky binding.
     borrowed = (cred, headers)
 
+    def note_dispatch():
+        if hy4_state is not None and hy4_state.recovered_this_round:
+            hy4_state.dispatched_recovered_tool = True
+
     async def search_fn(query, count, allowed, freshness):
+        note_dispatch()
         with observe_nested("web-search"):
             return await _web_search(query, count, allowed, freshness, borrowed=borrowed)
 
     async def fetch_fn(url, prompt, max_length):
+        note_dispatch()
         with observe_nested("web-fetch"):
             return await _web_fetch(url, prompt, max_length, borrowed=borrowed)
 
