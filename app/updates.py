@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -459,8 +460,17 @@ class Updater:
         if not incoming.exists() or (current.exists() and current.read_bytes() == incoming.read_bytes()):
             return
         uv = shutil.which("uv")
-        command = ([uv, "pip", "install", "--python", sys.executable] if uv
-                   else [sys.executable, "-m", "pip", "install"])
+        if not uv:
+            for directory in (".local/bin", ".cargo/bin"):
+                uv = shutil.which("uv", path=str(Path.home() / directory))
+                if uv:
+                    break
+        if uv:
+            command = [uv, "pip", "install", "--python", sys.executable]
+        elif importlib.util.find_spec("pip") is None:
+            raise UpdateError("依赖安装失败：未找到 uv，且当前 Python 环境未安装 pip；请将 uv 加入服务 PATH，或为当前 Python 环境安装 pip")
+        else:
+            command = [sys.executable, "-m", "pip", "install"]
         command += ["--require-hashes", "--only-binary", ":all:", "-r", str(incoming)]
         try:
             result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=600)
