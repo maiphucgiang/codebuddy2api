@@ -98,6 +98,25 @@ class AuditStoreTests(unittest.TestCase):
                 "protocol": "chat", "status_code": 200, "outcome": "success",
                 **values}
 
+    def test_growth_results_reopen_with_only_public_fields(self):
+        private = "private-fixture-account"
+        self.store.event("admin", "growth.result", {
+            "id": private, "source": "manual_batch", "operation": "chain", "outcome": "pending",
+            "task_code": private, "credential": private, "upstream_body": private, "title": private,
+            "before": {"current": 0, "target": 3, "uid": private}, "after": {"current": True, "target": 3},
+            "credit": 2, "energy": -1, "restricted": private})
+        self.store.event("runtime", "growth.result", {
+            "source": private, "operation": private, "outcome": private, "task_code": "skill_1",
+            "before": {"current": 1, "target": 2**54}, "after": {"current": 0.5, "target": 1}})
+        self.store.close()
+        self.store = AuditStore(self.path)
+        manual, = self.store.list_records("admin")["items"]
+        self.assertNotIn(private, str(manual))
+        self.assertEqual(manual["details"], {"source": "manual_batch", "operation": "chain", "outcome": "pending",
+                                             "task_code": "other", "before": {"current": 0, "target": 3}})
+        runtime, = self.store.list_records("runtime")["items"]
+        self.assertEqual(runtime["details"], {"task_code": "skill_1"})
+
     def test_zero_and_unknown_are_distinct_and_no_double_count(self):
         self.assertTrue(self.store.record_request(self.record())['ok'])
         self.store.record_request(self.record("r2", input_tokens=10, output_tokens=5,

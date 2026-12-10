@@ -10,6 +10,8 @@ the matching platform header, because mixing them makes mp tasks fail with
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import quote
 
 import httpx
@@ -53,6 +55,54 @@ class Failure(ValueError):
         self.details = {"error_kind": kind, "http_status": status, "code": code}
 
 
+class AccessStopped(Failure):
+    def __init__(self, reason, attempted=False):
+        self.attempted = attempted
+        super().__init__(reason, message="账号受限、已停用或凭据已变化")
+        self.restricted = reason == "restricted"
+
+
+_ACCESS = ContextVar("growth_access", default=None)
+
+
+@contextmanager
+def access_scope(check):
+    attempted = False
+
+    def guard(write):
+        nonlocal attempted
+        if check is not None and (reason := check()):
+            raise AccessStopped(reason, attempted)
+        attempted = attempted or write
+
+    marker = _ACCESS.set(guard)
+    try:
+        yield
+    finally:
+        _ACCESS.reset(marker)
+
+
+def check_access(*, write=False):
+    guard = _ACCESS.get()
+    if guard is not None:
+        guard(write)
+
+
+def record_result(audit, source, operation, code, result):
+    if audit is None:
+        return
+    kind = "admin" if source.startswith("manual_") else "runtime"
+    details = {key: result[key] for key in ("outcome", "credit", "energy", "restricted") if key in result}
+    for key in ("before", "after"):
+        progress = result.get(key)
+        if isinstance(progress, dict):
+            details[key] = {"current": progress.get("current"), "target": progress.get("target")}
+    try:
+        audit.event(kind, "growth.result", {**details, "source": source, "operation": operation, "task_code": code})
+    except Exception:
+        audit.note_failure()
+
+
 def supported(profile, enterprise=False):
     """Growth center serves personal CN accounts (cn-cli and cn-work), like travel."""
     from . import travel     # 函数内导入：control_store 经本模块加载，避免环。
@@ -76,6 +126,7 @@ def _headers(token, uid="", domain="", *, platform=WEB_PLATFORM, claim=False):
 
 def _growth_request(client, token, uid, domain, method, path, *, body=None, platform=WEB_PLATFORM,
                     claim=False):
+    check_access(write=method != "GET")
     headers = _headers(token, uid, domain, platform=platform, claim=claim)
     try:
         with client.stream(method, HOST + path, headers=headers,
@@ -93,6 +144,8 @@ def _growth_request(client, token, uid, domain, method, path, *, body=None, plat
     except (ValueError, RecursionError):
         raise Failure("protocol" if status == 200 else "http", status) from None
     code = payload.get("code") if isinstance(payload, dict) else None
+    if code == "11140":
+        code = 11140
     if status != 200:
         raise Failure("http", status, code if type(code) is int else None)
     if type(code) is not int:
@@ -192,17 +245,31 @@ def claim_reward(token, code, uid="", domain="", *, platform=WEB_PLATFORM):
     return data.get("credit", 0), data.get("energy", 0), False
 
 
-def sweep_account(token, uid="", domain=""):
-    """Idempotent accept/claim pass over both platforms; runs no behavior chains.
+def sweep_account(token, uid="", domain="", *, audit=None):
+    """Record each attempted accept or claim, or one empty scan when nothing needs writing."""
+    summary = {"ok": True, "accepted": [], "claimed": [], "credit": 0, "energy": 0, "errors": 0, "skip_chains": []}
 
-    Returns a bounded summary; single-task failures are counted and never abort the pass.
-    """
-    accepted, claimed, credit, energy, errors = [], [], 0, 0, 0
+    def failure(operation, code, error, task=None):
+        stopped = isinstance(error, AccessStopped)
+        restricted = error.details.get("code") == 11140 or (stopped and error.restricted)
+        rejected = error.details.get("http_status") == 401
+        if stopped:
+            outcome = "skipped"
+        else:
+            outcome = "pending" if error.details["error_kind"] == "claim_unconfirmed" else "failed"
+            summary["errors"] += 1
+        record_result(audit, "sweep", operation, code, {"outcome": outcome, "before": task, "restricted": restricted})
+        summary["ok"] = False
+        account_blocked = stopped or rejected or restricted
+        if operation == "list" or account_blocked:
+            summary.update(error=error.details, stopped=True, restricted=restricted, account_blocked=account_blocked)
+
     try:
         tasks = merged_tasks(token, uid, domain, for_execution=True)
     except Failure as error:
-        return {"ok": False, "error": error.details, "accepted": [], "claimed": [],
-                "credit": 0, "energy": 0, "errors": 1}
+        failure("list", None, error)
+        return summary
+    attempted = False
     for task in tasks:
         if not available(task):
             continue
@@ -210,18 +277,30 @@ def sweep_account(token, uid="", domain=""):
         platform = task_platform(code)
         try:
             if task["claimable"]:
-                got_credit, got_energy, already = claim_reward(token, code, uid, domain, platform=platform)
+                operation = "claim"
+                credit, energy, already = claim_reward(token, code, uid, domain, platform=platform)
+                result = {"outcome": "already_claimed" if already else "claimed", "credit": credit, "energy": energy}
                 if not already:
-                    claimed.append(code)
-                    credit += got_credit
-                    energy += got_energy
+                    summary["claimed"].append(code)
+                    summary["credit"] += credit
+                    summary["energy"] += energy
             elif task["accept_status"] in UNACCEPTED:
+                operation = "accept"
                 accept_tasks(token, [code], uid, domain, platform=platform)
-                accepted.append(code)
+                summary["accepted"].append(code)
+                result = {"outcome": "accepted"}
+            else:
+                continue
         except Failure as error:
-            errors += 1
-            if error.details.get("code") == 11140:
-                return {"ok": False, "error": error.details, "accepted": accepted, "claimed": claimed,
-                        "credit": credit, "energy": energy, "errors": errors}
-    return {"ok": errors == 0, "accepted": accepted, "claimed": claimed, "credit": credit,
-            "energy": energy, "errors": errors}
+            summary["skip_chains"].append(code)
+            failure(operation, code, error, task)
+            if summary.get("stopped"):
+                return summary
+        else:
+            if operation == "claim":
+                summary["skip_chains"].append(code)
+            record_result(audit, "sweep", operation, code, {**result, "before": task})
+        attempted = True
+    if not attempted:
+        record_result(audit, "sweep", "scan", None, {"outcome": "empty"})
+    return summary

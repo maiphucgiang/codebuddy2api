@@ -80,7 +80,10 @@ def unlock(account_key):
 class Context:
     """One account's upstream context for chain execution."""
 
-    def __init__(self, *, base, token, uid, domain="", nickname="", headers=None, lock_key=None):
+    def __init__(self, *, base, token, uid, domain="", nickname="", headers=None, lock_key=None,
+                 access=None, restrict=None):
+        self.access = access
+        self.restrict = restrict
         self.base = base
         self.token = token
         self.uid = uid
@@ -464,10 +467,17 @@ def run(code, ctx):
         if task["current"] > before["current"]:
             return _result("progressed", "上游已确认进度增长", before, after, claimable=False)
         return _result("pending", "进度尚未确认增长", before, after, claimable=False)
+    except growth_tasks.AccessStopped as error:
+        return _result("pending" if error.attempted else "skipped", str(error), before, after,
+                       restricted=error.restricted, stopped=True)
     except (growth_tasks.Failure, growth_events.Failure, httpx.HTTPError) as error:
         details = getattr(error, "details", {})
         if details.get("code") in (11140, "11140"):
-            raise growth_tasks.Failure("business", details.get("http_status"), 11140, "上游账号受限") from None
+            restriction = growth_tasks.Failure("business", details.get("http_status"), 11140, "上游账号受限")
+            restriction.result = _result("failed", "上游账号受限", before, after, restricted=True, code=11140)
+            raise restriction from None
+        if details.get("http_status") == 401:
+            return _result("failed", "上游凭据已失效", before, after, stopped=True)
         if verifying:
             return _result("pending", "上游进度复查失败", before)
         if details.get("error_kind") == "claim_unconfirmed":
@@ -475,3 +485,21 @@ def run(code, ctx):
         return _result("failed", "成长任务执行失败", before, after)
     finally:
         unlock(ctx.lock_key)
+
+
+def skipped(restricted=False):
+    return _result("skipped", "账号不可用，任务未执行", restricted=restricted, stopped=True)
+
+
+def execute(code, ctx):
+    """Run a single job item with its live lease and expose only safe outcomes."""
+    try:
+        with growth_tasks.access_scope(ctx.access):
+            growth_tasks.check_access()
+            return run(code, ctx)
+    except growth_tasks.AccessStopped as error:
+        return skipped(error.restricted)
+    except Exception as error:
+        if isinstance(error, growth_tasks.Failure) and error.details.get("code") == 11140:
+            return getattr(error, "result", None) or _result("failed", "上游账号受限", restricted=True, code=11140)
+        return _result("failed", "成长任务执行失败")

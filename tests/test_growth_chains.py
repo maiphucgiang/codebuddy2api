@@ -292,6 +292,21 @@ class OrchestrationTests(ChainHarness):
         self.assertEqual(raised.exception.details["code"], 11140)
         self.assertNotIn("private restriction text", str(raised.exception))
 
+    def test_official_restriction_on_report_never_uses_fallback(self):
+        transport = self.transport
+
+        def deny(request):
+            response = transport(request)
+            if request.method == "POST":
+                return httpx.Response(403, json=envelope({}, code=11140))
+            return response
+
+        self.transport = deny
+        with self.assertRaises(growth_tasks.Failure) as error:
+            self.run_chain("RichMeow_Chat")
+        self.assertEqual(error.exception.details["code"], 11140)
+        self.assertEqual(len([p for p in self.posts if p["method"] == "POST"]), 1)
+
     def test_claimable_task_uses_web_claim(self):
         self.tasks_table = [raw_task("automation_1", current=1, target=1)]
         result = self.run_chain("automation_1")

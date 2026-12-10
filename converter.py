@@ -312,6 +312,11 @@ def find_auth_file() -> Path | None:
 # Credential loading, refresh and persistence
 # ---------------------------------------------------------------------------
 
+def _token_expired(expires_at_ms):
+    """Treat credentials as expired sixty seconds before their deadline."""
+    return time.time() * 1000 >= expires_at_ms - 60_000
+
+
 class CredentialManager:
     """Load credentials and refresh expiring tokens with persistence."""
 
@@ -360,9 +365,7 @@ class CredentialManager:
     def _is_expired(self, s: dict | None = None) -> bool:
         if s is None:
             s = self._session()
-        expires_at = (s.get("auth") or {}).get("expiresAt") or 0
-        # Treat tokens as expired 60 seconds early.
-        return time.time() * 1000 >= (expires_at - 60_000)
+        return _token_expired((s.get("auth") or {}).get("expiresAt") or 0)
 
     def _refresh_needed(self, margin_s, keepalive_s):
         summary = self.summary()
@@ -420,12 +423,14 @@ class CredentialManager:
     def _build_headers_from(self, auth: dict, account: dict) -> dict:
         return credential_headers(auth, account)
 
-    def get_headers(self) -> dict:
-        """Return upstream headers with a current token, refreshing when necessary."""
+    def get_headers(self, *, allow_refresh=True) -> dict:
+        """Build current headers, refusing expired credentials when refresh is disabled."""
         with self._lock:
             # 复用同一次会话读取判断过期，稳态只做一次文件版本检查；刷新后才重读。
             s = self._session()
             if self._is_expired(s):
+                if not allow_refresh:
+                    raise RuntimeError("凭证已过期")
                 self._refresh()
                 s = self._session()
             return self._build_headers_from(s.get("auth") or {}, _credential_account(s))
@@ -893,6 +898,42 @@ class CredentialPool:
         with self._lock:
             retry_delay = min(self._sync_retry.values(), default=float("inf")) - time.monotonic()
         return max(0, min(periodic_delay, retry_delay))
+
+    def _growth_entry_key(self, cm, generation, identity):
+        """Check only the live index and published policy under the pool lock."""
+        with self._lock:
+            entry = self._index_cm.get(cm)
+            if entry is None or (identity is not None and entry["account_key"] != identity):
+                raise growth_tasks.AccessStopped("unavailable")
+            if entry.get("restricted"):
+                raise growth_tasks.AccessStopped("restricted")
+            if entry.get("auto_disabled") or not model_policy.credential_enabled(CONFIG, entry):
+                raise growth_tasks.AccessStopped("unavailable")
+            if cm._generation != generation:
+                raise growth_tasks.AccessStopped("unavailable")
+            return entry["account_key"]
+
+    def growth_snapshot(self, cm, generation, *, identity=None, with_headers=False):
+        identity = self._growth_entry_key(cm, generation, identity)
+        try:
+            with cm._lock:
+                summary = cm.summary()
+                if cm._generation != generation or summary["account_key"] != identity or summary["token_expired"]:
+                    raise growth_tasks.AccessStopped("unavailable")
+                headers = cm.get_headers(allow_refresh=False) if with_headers else None
+        except (OSError, ValueError, RuntimeError):
+            raise growth_tasks.AccessStopped("unavailable") from None
+        self._growth_entry_key(cm, generation, identity)
+        if _token_expired(summary["token_expires_at"]):
+            raise growth_tasks.AccessStopped("unavailable")
+        return summary, headers
+
+    def growth_block(self, cm, generation):
+        try:
+            self.growth_snapshot(cm, generation)
+        except growth_tasks.AccessStopped as error:
+            return error.details["error_kind"]
+        return None
 
     def apply_if_current(self, cm, generation, update):
         """Run updates only for enabled accounts with the current credential lease."""
@@ -2126,34 +2167,45 @@ def _sync_credits(pool, ledger, entry, *, checkin, failed, expected_identity=Non
                 _sync_error(pool, ledger, entry, generation, "travel", error)
         if not model_policy.credential_enabled(CONFIG, entry):
             return None
-        # A-layer growth sweep: pure accept/claim, no behavior chains, so it rides the
-        # hourly pass. Enabled chains (growth_auto switches) are driven by the same
-        # module once their behavior layers land; the claim layer alone needs no consent.
         if checkin and model_policy.credential_auto_growth(CONFIG, entry):
+            audit = CONFIG.get("audit_store")
+            enabled = sorted(model_policy.growth_auto_tasks(CONFIG, entry) & set(growth_chains.RUNNERS))
+
+            def growth_access():
+                return pool.growth_block(cm, generation)
+
             try:
-                summary = growth_tasks.sweep_account(token, uid=uid, domain=domain)
-                if _sync_restriction(pool, ledger, entry, generation, "growth", summary):
-                    return None
-                if summary.get("claimed") or summary.get("errors"):
-                    _log(f"[growth] {Path(cid).name}: claimed={len(summary.get('claimed') or [])} "
-                         f"accepted={len(summary.get('accepted') or [])} +{summary.get('credit', 0)}c "
-                         f"+{summary.get('energy', 0)}e errors={summary.get('errors', 0)}")
+                with growth_tasks.access_scope(growth_access):
+                    summary = growth_tasks.sweep_account(token, uid=uid, domain=domain, audit=audit)
             except Exception as error:
-                _sync_error(pool, ledger, entry, generation, "growth", error)
-            enabled = model_policy.growth_auto_tasks(CONFIG, entry) & set(growth_chains.RUNNERS)
-            chain_base = PROFILE_ENDPOINTS[profile_for_headers(headers)]
-            for code in sorted(enabled):
-                try:
-                    ctx = growth_chains.Context(
-                        base=chain_base, token=token, uid=uid, domain=domain,
-                        headers=headers, lock_key=entry.get("account_key") or cid)
-                    outcome = growth_chains.run(code, ctx)
-                    if _sync_restriction(pool, ledger, entry, generation, f"growth:{code}", outcome):
-                        return None
-                    if outcome.get("skipped") or outcome.get("claimed"):
-                        _log(f"[growth] {Path(cid).name} {code}: {outcome.get('message', '')}")
-                except Exception as error:
-                    _sync_error(pool, ledger, entry, generation, f"growth:{code}", error)
+                restricted = _background_restriction_code(error) is not None
+                summary = {"stopped": True, "restricted": restricted, "code": 11140 if restricted else None}
+                growth_tasks.record_result(audit, "sweep", "list", None, {"outcome": "failed", "restricted": restricted})
+            restricted = bool(_background_restriction_code(summary))
+            if restricted:
+                _sync_restriction(pool, ledger, entry, generation, "growth", summary)
+            account_blocked = restricted or summary.get("account_blocked", False)
+            skip = (growth_chains.skipped(restricted or summary.get("restricted", False))
+                    if restricted or summary.get("stopped") else None)
+            ctx = growth_chains.Context(base=PROFILE_ENDPOINTS[profile_for_headers(headers)], token=token, uid=uid,
+                                        domain=domain, headers=headers, lock_key=entry.get("account_key") or cid,
+                                        access=growth_access)
+            handled = set(summary.get("skip_chains", ()))
+            for code in enabled:
+                if skip is not None:
+                    outcome = skip
+                elif code in handled:
+                    outcome = {"outcome": "skipped"}
+                else:
+                    outcome = growth_chains.execute(code, ctx)
+                    if outcome.get("code") == 11140:
+                        _sync_restriction(pool, ledger, entry, generation, "growth", outcome)
+                    if outcome.get("restricted") or outcome.get("stopped"):
+                        skip = growth_chains.skipped(outcome.get("restricted", False))
+                        account_blocked = True
+                growth_tasks.record_result(audit, "scheduled", "chain", code, outcome)
+            if account_blocked or growth_access():
+                return None
         if not model_policy.credential_enabled(CONFIG, entry):
             return None
         # A daily-activity turn spends credits on the account and is opt-in, so it runs

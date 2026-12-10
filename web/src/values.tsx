@@ -285,6 +285,7 @@ const eventActions: Record<string, MessageKey> = {
   "credential.auto_checkin": "logs.action.credential_auto_checkin",
   "credential.auto_travel": "logs.action.credential_auto_travel",
   "credential.auto_growth": "logs.action.credential_auto_growth",
+  "growth.result": "logs.action.growth_result",
   "credential.growth_auto": "logs.action.credential_growth_auto",
   "credential.growth_batch": "logs.action.credential_growth_batch",
   "credential.growth_auto_all": "logs.action.credential_growth_auto_all",

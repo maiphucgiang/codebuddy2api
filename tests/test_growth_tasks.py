@@ -2,6 +2,7 @@
 """Test growth-center task listing, claiming and the automation switch surface."""
 import sys
 import json
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # Allow direct execution.
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 import httpx
 
 from app import growth_chains, growth_tasks, model_policy
+from app.audit_store import AuditStore
 from app.control_store import ControlStore
 
 
@@ -213,6 +215,39 @@ class SweepTests(unittest.TestCase):
         self.assertEqual((summary["claimed"], summary["errors"]), ([], 1))
         self.assertNotIn("private transport text", str(summary))
         self.assertEqual(len([r for r in fake.requests if r.method == "POST"]), 1)
+
+    def test_sweep_audits_receipts_and_empty_pass_after_reopen(self):
+        rows = [raw_task("skill_1", current=1), raw_task("chat_5", current=1), raw_task("private-code", current=1),
+                raw_task("template_5", accept="not_accepted"), raw_task("automation_1", locked=True)]
+        fake = FakeGrowth(rows, [], claims={"chat_5": {"already_claimed": True}, "private-code": {}})
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(root) / "logs.sqlite3"
+        audit = AuditStore(path)
+        try:
+            result = with_fake(fake, growth_tasks.sweep_account, "fixture", audit=audit)
+            self.assertEqual(result["claimed"], ["skill_1"])
+            with_fake(FakeGrowth([raw_task("skill_1", accept="claimed")], []),
+                      growth_tasks.sweep_account, "fixture", audit=audit)
+        finally:
+            audit.close()
+        reopened = AuditStore(path)
+        self.addCleanup(reopened.close)
+        details = [r["details"] for r in reopened.list_records("runtime")["items"]]
+        self.assertEqual(sorted(r["outcome"] for r in details), ["accepted", "already_claimed", "claimed", "empty", "pending"])
+        self.assertTrue(all(r["source"] == "sweep" for r in details))
+        claimed, = [r for r in details if r["outcome"] == "claimed"]
+        self.assertEqual((claimed["credit"], claimed["energy"]), (100, 5))
+        self.assertNotIn("private-code", str(details))
+
+    def test_audit_outage_does_not_change_or_repeat_claim(self):
+        fake = FakeGrowth([raw_task("skill_1", current=1)], [])
+        audit = Mock()
+        audit.event.side_effect = RuntimeError("audit unavailable")
+        summary = with_fake(fake, growth_tasks.sweep_account, "fixture", audit=audit)
+        self.assertEqual(summary["claimed"], ["skill_1"])
+        self.assertTrue(summary["ok"])
+        self.assertEqual(len([r for r in fake.requests if r.method == "POST"]), 1)
+        audit.note_failure.assert_called_once()
 
     def test_sweep_already_claimed_does_not_count_rewards(self):
         code = "chat_5"
