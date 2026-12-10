@@ -88,7 +88,7 @@ class ListMergeTests(unittest.TestCase):
 
     def test_claimable_requires_progress_not_accept_status(self):
         task = growth_tasks._parse_task({"task_code": "expert_5", "accept_status": "completed",
-                                         "target": 5, "current": 2})
+                                         "locked": False, "target": 5, "current": 2})
         self.assertFalse(task["claimable"])   # completed 会回滚：只有 progress 达标才算
 
     def test_claim_headers_carry_web_shape(self):
@@ -137,19 +137,39 @@ class SweepTests(unittest.TestCase):
                          raw_task("RichMeow_Chat", accept="not_accepted", locked=False)]
         mp_tasks = [raw_task("Sequential_Tasks_1", current=1, target=1, accept="not_accepted"),
                     raw_task("first_buddy", accept="claimed"),
-                    raw_task("Library_read", locked=True)]
+                    raw_task("Library_read", current=1, locked=True),
+                    raw_task("skill_1", current=1, target=0, accept="completed"),
+                    raw_task("template_5", target=0, accept="not_accepted")]
         fake = FakeGrowth(default_tasks, mp_tasks)
         summary = with_fake(fake, growth_tasks.sweep_account, "tok")
         self.assertEqual(summary["ok"], True)
         self.assertEqual(sorted(summary["claimed"]), ["Sequential_Tasks_1", "chat_5"])
         self.assertEqual(summary["credit"], 200)
-        self.assertEqual(summary["accepted"], ["RichMeow_Chat", "Sequential_Tasks_1"])
-        self.assertEqual(len(fake.requests_to(growth_tasks.ACCEPT_PATH, platform="web")), 1)
-        self.assertEqual(len(fake.requests_to(growth_tasks.ACCEPT_PATH,
+        self.assertEqual(summary["accepted"], ["RichMeow_Chat", "template_5"])
+        accepts = fake.requests_to(growth_tasks.ACCEPT_PATH, platform="web")
+        self.assertEqual([json.loads(r.content)["task_codes"] for r in accepts], [["RichMeow_Chat"], ["template_5"]])
+        self.assertEqual(fake.requests_to(growth_tasks.ACCEPT_PATH, platform=growth_tasks.MP_PLATFORM), [])
+        self.assertEqual(len(fake.requests_to("/activity/growth/tasks/Sequential_Tasks_1/claim",
                                               platform=growth_tasks.MP_PLATFORM)), 1)
+        self.assertEqual(fake.requests_to("/activity/growth/tasks/skill_1/claim"), [])
         self.assertEqual(len(fake.requests_to("/activity/growth/tasks/chat_5/claim")), 1)
         self.assertEqual(fake.requests_to("/activity/growth/tasks/first_buddy/claim"), [])
         self.assertEqual(fake.requests_to("/activity/growth/tasks/Library_read/claim"), [])
+
+    def test_sweep_does_not_write_mp_tasks_missing_from_mp_list(self):
+        fake = FakeGrowth([raw_task("Sequential_Tasks_1", current=1),
+                           raw_task("wb_wechat_oa_subscribe_task", accept="not_accepted")], [])
+        summary = with_fake(fake, growth_tasks.sweep_account, "tok")
+        self.assertEqual((summary["accepted"], summary["claimed"]), ([], []))
+        self.assertFalse(any(r.method == "POST" for r in fake.requests))
+
+    def test_sweep_already_claimed_does_not_count_rewards(self):
+        code = "chat_5"
+        fake = FakeGrowth([raw_task(code, current=1)], [],
+                          claims={code: {"already_claimed": True, "credit": 100, "energy": 5}})
+        summary = with_fake(fake, growth_tasks.sweep_account, "tok")
+        self.assertEqual(len(fake.requests_to(f"/activity/growth/tasks/{code}/claim")), 1)
+        self.assertEqual((summary["claimed"], summary["credit"], summary["energy"]), ([], 0, 0))
 
     def test_single_failure_does_not_abort(self):
         default_tasks = [raw_task("chat_5", current=5, target=5),

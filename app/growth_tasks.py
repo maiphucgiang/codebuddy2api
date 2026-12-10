@@ -1,8 +1,8 @@
 """WorkBuddy growth-center tasks: dual-platform listing, acceptance and reward claiming.
 
-Claim judgement follows the progress contract only (``!claimed && target>0 &&
-current>=target``): ``accept_status`` briefly flips to ``completed`` upstream and then
-rolls back, so it must never trigger a claim. The mini-program (mp) task list is a
+Only available, unclaimed tasks with confirmed numeric progress can be claimed.
+``accept_status`` briefly flips to ``completed`` upstream and then rolls back, so it
+must never trigger a claim. The mini-program (mp) task list is a
 superset of the default one; callers merge by task_code and submit accept/claim through
 the matching platform header, because mixing them makes mp tasks fail with
 ``task not found``.
@@ -21,6 +21,9 @@ TIMEOUT = 12.0
 MAX_RESPONSE_BYTES = 1 << 20
 MP_PLATFORM = "miniprogram"
 WEB_PLATFORM = "web"
+MP_ONLY_CODES = frozenset({"wb_wechat_oa_subscribe_task"})
+UNACCEPTED = ("", "not_accepted")
+OPEN_STATUSES = (*UNACCEPTED, "accepted", "in_progress", "completed")
 
 # 任务分组与中文标签（存储键=上游 task_code；UI 改名只动这里）。
 GROUPS = {
@@ -102,24 +105,28 @@ def _number(value):
     return value if type(value) is int and -(2**31) <= value < 2**31 else 0
 
 
+def available(task):
+    return not task["locked"] and not task["claimed"] and task["accept_status"] in OPEN_STATUSES
+
+
 def _parse_task(raw):
     if not isinstance(raw, dict) or not isinstance(raw.get("task_code"), str):
         return None
-    current, target = _number(raw.get("current")), _number(raw.get("target"))
     progress = raw.get("progress")
-    if isinstance(progress, dict):
-        # progress 可能是 {current,target} 对象（实测口径），覆盖平铺字段。
-        obj_current, obj_target = _number(progress.get("current")), _number(progress.get("target"))
-        if obj_target > 0 or obj_current > 0:
-            current, target = obj_current, obj_target
-    claimed = raw.get("accept_status") == "claimed"
-    return {"task_code": raw["task_code"], "title": raw.get("title") or "",
+    source = progress if isinstance(progress, dict) else raw
+    current, target = source.get("current"), source.get("target")
+    if not (type(current) is int and 0 <= current < 2**31 and type(target) is int and 0 < target < 2**31):
+        current, target = 0, 0
+    status = raw.get("accept_status")
+    task = {"task_code": raw["task_code"], "title": raw.get("title") or "",
             "description": raw.get("description") or raw.get("task_desc") or "",
             "credit": _number(raw.get("reward_credit")), "energy": _number(raw.get("reward_energy")),
-            "locked": raw.get("locked") is True, "accept_status": raw.get("accept_status") or "",
-            "target": target, "current": current,
-            "claimable": (not claimed and target > 0 and current >= target), "claimed": claimed,
+            "locked": raw.get("locked") is not False,
+            "accept_status": status if isinstance(status, str) else "unknown",
+            "target": target, "current": current, "claimed": status == "claimed",
             "group": GROUPS.get(raw["task_code"], "other")}
+    task["claimable"] = available(task) and target > 0 and current >= target
+    return task
 
 
 def list_tasks(token, uid="", domain="", *, platform=WEB_PLATFORM):
@@ -132,9 +139,14 @@ def list_tasks(token, uid="", domain="", *, platform=WEB_PLATFORM):
     return [task for task in (_parse_task(item) for item in tasks) if task is not None]
 
 
-def merged_tasks(token, uid="", domain=""):
-    """Merge the mp superset with the default list by task_code; mp entries win."""
-    merged = {task["task_code"]: task for task in list_tasks(token, uid, domain)}
+def task_platform(code):
+    return MP_PLATFORM if code in MP_ONLY_CODES or GROUPS.get(code) == "miniprogram" else WEB_PLATFORM
+
+
+def merged_tasks(token, uid="", domain="", *, for_execution=False):
+    """Merge both lists; only the mp list can authorize writes for mp tasks."""
+    merged = {task["task_code"]: task for task in list_tasks(token, uid, domain)
+              if not for_execution or task_platform(task["task_code"]) == WEB_PLATFORM}
     for task in list_tasks(token, uid, domain, platform=MP_PLATFORM):
         merged[task["task_code"]] = task
     return sorted(merged.values(), key=lambda task: task["task_code"])
@@ -165,9 +177,6 @@ def claim_reward(token, code, uid="", domain="", *, platform=WEB_PLATFORM):
         _number(data.get("energy")) if isinstance(data, dict) else 0, already
 
 
-MP_ONLY_CODES = frozenset({"wb_wechat_oa_subscribe_task"})
-
-
 def sweep_account(token, uid="", domain=""):
     """Idempotent accept/claim pass over both platforms; runs no behavior chains.
 
@@ -175,22 +184,25 @@ def sweep_account(token, uid="", domain=""):
     """
     accepted, claimed, credit, energy, errors = [], [], 0, 0, 0
     try:
-        tasks = merged_tasks(token, uid, domain)
+        tasks = merged_tasks(token, uid, domain, for_execution=True)
     except Failure as error:
         return {"ok": False, "error": error.details, "accepted": [], "claimed": [],
                 "credit": 0, "energy": 0, "errors": 1}
     for task in tasks:
+        if not available(task):
+            continue
         code = task["task_code"]
-        platform = MP_PLATFORM if code in MP_ONLY_CODES or task.get("group") == "miniprogram" else WEB_PLATFORM
+        platform = task_platform(code)
         try:
-            if not task["locked"] and not task["claimed"] and task["accept_status"] in ("", "not_accepted"):
+            if task["claimable"]:
+                got_credit, got_energy, already = claim_reward(token, code, uid, domain, platform=platform)
+                if not already:
+                    claimed.append(code)
+                    credit += got_credit
+                    energy += got_energy
+            elif task["accept_status"] in UNACCEPTED:
                 accept_tasks(token, [code], uid, domain, platform=platform)
                 accepted.append(code)
-            if task["claimable"]:
-                got_credit, got_energy, _already = claim_reward(token, code, uid, domain, platform=platform)
-                claimed.append(code)
-                credit += got_credit
-                energy += got_energy
         except Failure as error:
             errors += 1
             if error.details.get("code") == 11140:

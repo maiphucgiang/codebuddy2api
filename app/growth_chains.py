@@ -92,17 +92,23 @@ def _find_task(tasks, code):
     return next((task for task in tasks if task["task_code"] == code), None)
 
 
+def _read_task(ctx, code):
+    tasks = growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain, for_execution=True)
+    return _find_task(tasks, code)
+
+
+def _needs_action(task):
+    return (task is not None and growth_tasks.available(task) and task["accept_status"] != "completed"
+            and 0 <= task["current"] < task["target"])
+
+
 def _task_with_poll(ctx, code, *, attempts=POLL_ATTEMPTS):
-    """Read one task, polling within budget because upstream scores asynchronously."""
-    tasks = growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain)
-    task = _find_task(tasks, code)
-    if task is None or task["claimable"] or task["claimed"]:
-        return task
+    task = _read_task(ctx, code)
     for _ in range(attempts - 1):
-        time.sleep(POLL_GAP_S)
-        task = _find_task(growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain), code)
-        if task is None or task["claimable"] or task["claimed"]:
+        if not _needs_action(task):
             break
+        time.sleep(POLL_GAP_S)
+        task = _read_task(ctx, code)
     return task
 
 
@@ -119,24 +125,8 @@ def _report_desktop(ctx, events):
         raise
 
 
-def _claim_if_ready(ctx, code, task, message):
-    if task is None:
-        return message + "（任务不存在）"
-    if task["claimed"]:
-        return message + "；奖励此前已领取"
-    if not task["claimable"]:
-        return (message + f"；进度 {task['current']}/{task['target']}（异步计分未归账，下次重试）")
-    credit, energy, _ = growth_tasks.claim_reward(
-        ctx.token, code, ctx.uid, ctx.domain,
-        platform=MP_PLATFORM if code in growth_tasks.KNOWN_TASK_CODES
-        and growth_tasks.GROUPS.get(code) == "miniprogram" else growth_tasks.WEB_PLATFORM)
-    return message + f"；已领奖 +{credit}c +{energy}e"
-
-
-
-
-def _need(task, default_target):
-    target = task["target"] or default_target
+def _need(task):
+    target = task["target"]
     return max(0, target - task["current"]), target
 
 
@@ -145,7 +135,7 @@ def _need(task, default_target):
 # ---------------------------------------------------------------------------
 
 def run_chat_5(ctx, task):
-    need, target = _need(task, 5)
+    need, target = _need(task)
     if need <= 0:
         return "进度已达标，无需上报"
     for index in range(need):
@@ -182,7 +172,7 @@ def run_library_read(ctx, task):
 
 
 def run_template_5(ctx, task):
-    need, _target = _need(task, 5)
+    need, _target = _need(task)
     if need <= 0:
         return "进度已达标，无需上报"
     templates = [("1", "深度研究"), ("2", "周报生成"), ("3", "竞品分析"), ("4", "活动策划"), ("5", "代码评审")]
@@ -369,59 +359,21 @@ def secrets_token():
     return secrets.token_hex(8)
 
 
-def _mp_task(ctx, code):
-    tasks = growth_tasks.list_tasks(ctx.token, ctx.uid, ctx.domain, platform=MP_PLATFORM)
-    return _find_task(tasks, code)
+def _needs_mp_accept(task):
+    return _needs_action(task) and task["accept_status"] in growth_tasks.UNACCEPTED
 
 
-def _accept_with_verify_mp(ctx, code):
-    for _attempt in (1, 2):
-        growth_tasks.accept_tasks(ctx.token, [code], ctx.uid, ctx.domain, platform=MP_PLATFORM)
-        time.sleep(ACCEPT_VERIFY_GAP_S)
-        task = _mp_task(ctx, code)
-        if task is not None and task["accept_status"] not in ("", "not_accepted"):
-            return task
-    return None
-
-
-def _run_mp_mini_chat(ctx, code, *, activity_id=None, model=None):
-    task = _mp_task(ctx, code)
-    if task is None:
-        return "mp 口径未下发该任务（活动可能已结束）"
-    if task["claimed"]:
-        return "已领取"
-    if task["accept_status"] in ("", "not_accepted"):
-        verified = _accept_with_verify_mp(ctx, code)
-        if verified is None:
-            return "accept 未登记生效（上游 200+OK 但未落账形态），待下次重试"
-        task = verified     # accept 前 target 恒为 0，回读拿真实目标
-    target = task["target"] or 1
-    if task["current"] >= target or task["accept_status"] == "completed":
-        credit, energy, _ = growth_tasks.claim_reward(ctx.token, code, ctx.uid, ctx.domain,
-                                                      platform=MP_PLATFORM)
-        return f"已领取奖励（+{credit}c +{energy}e）"
-    need = target - task["current"]
+def _run_mp_mini_chat(ctx, task, *, activity_id=None, model=None):
+    need = task["target"] - task["current"]
     for index in range(need):
         time.sleep(MP_CHAT_GAP_S + (index % 4))
         conversation_id = f"wb2api-mp-{int(time.time() * 1000)}-{index}"
         _report_mp(ctx, [_mini_chat_event(conversation_id, activity_id=activity_id, model=model)])
-    task = _mp_task(ctx, code) or task
-    for _ in range(2):
-        time.sleep(POLL_GAP_S)
-        task = _mp_task(ctx, code) or task
-        if task["claimable"] or task["claimed"] or task["current"] >= target:
-            break
-    if task["claimed"]:
-        return "本轮已入账（claimed）"
-    if task["current"] < target:
-        return f"已上报 {need} 次但进度 {task['current']}/{target}（异步计分未归账，下次重试）"
-    credit, energy, _ = growth_tasks.claim_reward(ctx.token, code, ctx.uid, ctx.domain,
-                                                  platform=MP_PLATFORM)
-    return f"任务点亮并领取奖励（+{credit}c +{energy}e）"
+    return f"已提交 {need} 次小程序上报请求"
 
 
 def run_sequential_1(ctx, task):
-    return _run_mp_mini_chat(ctx, "Sequential_Tasks_1")
+    return _run_mp_mini_chat(ctx, task)
 
 
 RUNNERS = {
@@ -448,31 +400,43 @@ def run(code, ctx):
     if not try_lock(ctx.lock_key):
         return {"ok": False, "skipped": True, "message": "该账号有任务动作正在执行中，请稍后再试"}
     try:
-        tasks = growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain)
-        task = _find_task(tasks, code)
+        task = _read_task(ctx, code)
+        platform = growth_tasks.task_platform(code)
+        if platform == MP_PLATFORM and _needs_mp_accept(task):
+            for _ in range(2):
+                growth_tasks.accept_tasks(ctx.token, [code], ctx.uid, ctx.domain, platform=platform)
+                time.sleep(ACCEPT_VERIFY_GAP_S)
+                task = _read_task(ctx, code)
+                if not _needs_mp_accept(task):
+                    break
+            else:
+                return {"ok": True, "skipped": True, "message": "accept 未登记生效，待下次重试"}
+
+        message = ""
+        runner_called = _needs_action(task)
+        if runner_called:
+            message = runner(ctx, task)
+            task = _task_with_poll(ctx, code, attempts=3)
+
         if task is None:
-            return {"ok": False, "skipped": True, "message": "该账号没有此任务"}
+            return {"ok": False, "skipped": not runner_called, "message": "该账号没有此任务"}
         if task["claimed"]:
-            return {"ok": True, "skipped": True, "message": "该任务已领取过奖励"}
-        message = runner(ctx, task)
-        after = _task_with_poll(ctx, code, attempts=3)
-        if after is not None and not after["target"]:
-            # 上游故障签名（2026-11-03 实证）：任务在列但 progress/target 缺失，同窗口上报不落账。
-            return {"ok": False,
-                    "message": f"{message}；上游任务进度数据缺失，疑似上游故障，请稍后重试"}
-        result = {"ok": True, "message": message,
-                  "progress_after": (f"{after['current']}/{after['target']}"
-                                     if after and after["target"] else None)}
-        if after is not None and after["claimable"]:
-            credit, energy, already = growth_tasks.claim_reward(
-                ctx.token, code, ctx.uid, ctx.domain,
-                platform=MP_PLATFORM if growth_tasks.GROUPS.get(code) == "miniprogram"
-                else growth_tasks.WEB_PLATFORM)
-            result["claimed"] = True
-            result["message"] = message + ("；奖励此前已领取" if already
-                                            else f"；已自动领奖 +{credit}c +{energy}e")
-        elif after is not None and after.get("claimable") is False:
+            return {"ok": True, "skipped": not runner_called, "message": "该任务已领取过奖励"}
+        if not growth_tasks.available(task):
+            return {"ok": False, "skipped": not runner_called, "message": "任务已锁定或状态不可用"}
+        if not task["target"]:
+            return {"ok": False, "skipped": not runner_called, "message": "上游任务进度数据缺失或无效，请稍后重试"}
+        result = {"ok": True, "progress_after": f"{task['current']}/{task['target']}"}
+        if task["claimable"]:
+            credit, energy, already = growth_tasks.claim_reward(ctx.token, code, ctx.uid, ctx.domain, platform=platform)
+            result["claimed"] = not already
+            result["message"] = (message or "任务进度已达标") + (
+                "；奖励此前已领取" if already else f"；已自动领奖 +{credit}c +{energy}e")
+        else:
             result["claimable"] = False
+            if not runner_called:
+                result["skipped"] = True
+            result["message"] = message or "任务进度尚未达标，等待上游确认"
         return result
     finally:
         unlock(ctx.lock_key)
