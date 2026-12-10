@@ -249,21 +249,17 @@ def market_expert_list(base, token, uid, expert_type="", domain=""):
 
 
 def desktop_chat(base, headers, expert_id="", model=FAST_MODEL, prompt="1+1等于几？直接回答。"):
-    """One real desktop-fingerprint chat turn; returns (conversation_id, server_request_id)."""
+    """Send one model request using the account's client identity and return both IDs."""
     conversation_id = "wb2api-conv-" + secrets.token_hex(8)
     body = {"model": model,
             "messages": [{"role": "system", "content": "You are a helpful assistant. 当前处于中文环境，使用简体中文回答。"},
                          {"role": "user", "content": prompt}],
             "agent": "cli", "temperature": 1, "stream": True,
             "stream_options": {"include_usage": True}}
-    outgoing = {**headers, "X-Domain": base, "X-Product": "SaaS", "X-Conversation-ID": conversation_id,
+    outgoing = {**headers, "X-Domain": base, "X-Conversation-ID": conversation_id,
                 "X-Request-ID": str(int(time.time() * 1000)), "X-Agent-Intent": "craft",
-                "X-Agent-Type": "auxiliary", "X-Agent-Runtime": "local-agent",
-                "X-IDE-Name": "WorkBuddy", "X-IDE-Type": "WorkBuddy",
-                "X-IDE-Version": "5.9.3", "x-codebuddy-request": "1",
-                "X-Requested-With": "XMLHttpRequest", "User-Agent": DESKTOP_UA,
-                "Accept": "text/event-stream"}
-    outgoing.pop("X-Client-Platform", None)
+                "X-Agent-Type": "auxiliary", "x-codebuddy-request": "1",
+                "X-Requested-With": "XMLHttpRequest", "Accept": "text/event-stream"}
     if expert_id:
         outgoing["X-Expert-Id"] = expert_id
     growth_tasks.check_access(write=True)
