@@ -20,7 +20,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -420,12 +420,89 @@ class InstallTests(UpdaterFixture):
         self.assertIn("数据目录", self.wait(updater)["message"])
         self.assert_untouched()
 
+    def dependency_staging(self):
+        staged = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        incoming = staged / "requirements.txt"
+        incoming.write_text("pinned==2\n")
+        return self.updater(), staged, incoming
+
+    def test_dependency_install_prefers_uv_from_path(self):
+        updater, staged, incoming = self.dependency_staging()
+        completed = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch.object(updates.shutil, "which", return_value="/usr/local/bin/uv") as which, \
+                patch.object(updates.importlib.util, "find_spec") as find_spec, \
+                patch.object(updates.subprocess, "run", return_value=completed) as run:
+            updater._install_dependencies(staged)
+        which.assert_called_once_with("uv")
+        find_spec.assert_not_called()
+        run.assert_called_once_with(
+            ["/usr/local/bin/uv", "pip", "install", "--python", sys.executable,
+             "--require-hashes", "--only-binary", ":all:", "-r", str(incoming)],
+            cwd=self.root, capture_output=True, text=True, timeout=600)
+
+    def test_dependency_install_falls_back_to_user_uv(self):
+        home = self.root / "home"
+        for directory in (".local/bin", ".cargo/bin"):
+            with self.subTest(directory=directory):
+                updater, staged, incoming = self.dependency_staging()
+                uv = str(home / directory / "uv")
+
+                def find_uv(command, path=None):
+                    return uv if path == str(home / directory) else None
+
+                completed = SimpleNamespace(returncode=0, stdout="", stderr="")
+                with patch.object(updates.Path, "home", return_value=home), \
+                        patch.object(updates.shutil, "which", side_effect=find_uv) as which, \
+                        patch.object(updates.importlib.util, "find_spec") as find_spec, \
+                        patch.object(updates.subprocess, "run", return_value=completed) as run:
+                    updater._install_dependencies(staged)
+                expected = [call("uv"), call("uv", path=str(home / ".local/bin"))]
+                if directory == ".cargo/bin":
+                    expected.append(call("uv", path=str(home / ".cargo/bin")))
+                self.assertEqual(which.call_args_list, expected)
+                find_spec.assert_not_called()
+                self.assertEqual(run.call_args.args[0], [
+                    uv, "pip", "install", "--python", sys.executable,
+                    "--require-hashes", "--only-binary", ":all:", "-r", str(incoming)])
+
+    def test_dependency_install_uses_pip_when_uv_is_missing(self):
+        updater, staged, incoming = self.dependency_staging()
+        home = self.root / "home"
+        completed = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch.object(updates.Path, "home", return_value=home), \
+                patch.object(updates.shutil, "which", return_value=None) as which, \
+                patch.object(updates.importlib.util, "find_spec", return_value=Mock()) as find_spec, \
+                patch.object(updates.subprocess, "run", return_value=completed) as run:
+            updater._install_dependencies(staged)
+        self.assertEqual(which.call_args_list, [
+            call("uv"), call("uv", path=str(home / ".local/bin")), call("uv", path=str(home / ".cargo/bin"))])
+        find_spec.assert_called_once_with("pip")
+        run.assert_called_once_with(
+            [sys.executable, "-m", "pip", "install", "--require-hashes", "--only-binary", ":all:",
+             "-r", str(incoming)], cwd=self.root, capture_output=True, text=True, timeout=600)
+
+    def test_dependency_install_without_uv_or_pip_fails_before_subprocess(self):
+        updater, staged, _ = self.dependency_staging()
+        home = self.root / "home"
+        with patch.object(updates.Path, "home", return_value=home), \
+                patch.object(updates.shutil, "which", return_value=None), \
+                patch.object(updates.importlib.util, "find_spec", return_value=None) as find_spec, \
+                patch.object(updates.subprocess, "run") as run, \
+                self.assertRaises(UpdateError) as raised:
+            updater._install_dependencies(staged)
+        find_spec.assert_called_once_with("pip")
+        run.assert_not_called()
+        self.assertEqual(str(raised.exception),
+                         "依赖安装失败：未找到 uv，且当前 Python 环境未安装 pip；"
+                         "请将 uv 加入服务 PATH，或为当前 Python 环境安装 pip")
+
     def test_changed_requirements_are_installed_with_hashes_before_the_swap(self):
         self.archive = tarball(release_files("1.1.0", requirements="pinned==2\n"), prefix="codebuddy2api-1.1.0")
         updater = self.updater()
         updater.check()
         failed = SimpleNamespace(returncode=1, stdout="", stderr="resolver\nERROR: no matching wheel")
-        with patch.object(updates.subprocess, "run", return_value=failed) as run:
+        with patch.object(updates.shutil, "which", return_value="/usr/bin/uv"), \
+                patch.object(updates.subprocess, "run", return_value=failed) as run:
             updater.install("v1.1.0")
             job = self.wait(updater)
         command = run.call_args.args[0]
