@@ -17,6 +17,8 @@ import httpx
 
 import converter
 from app import buddy_task, growth_events, rate_measurement
+from app.client_profiles import credential_headers
+from app.site_routing import PROFILE_DOMAINS
 from app.upstream_compat import (channel_fallback_url, is_channel_check_error, normalize_tool_schemas,
                                  workbuddy_origin_fallback_url)
 from tests import test_region_routing as fixtures
@@ -443,22 +445,33 @@ class AutomationCompatTests(unittest.TestCase):
         self.assertEqual([request.url.path for request in calls], ["/v2/chat/completions"])
 
     def test_growth_chat_never_falls_back_so_the_reported_id_stays_valid(self):
-        calls = []
-
-        def handle(request):
-            calls.append(request)
-            return httpx.Response(400, json=CHANNEL_ERROR)
-
-        transport = httpx.MockTransport(handle)
         real_client = growth_events.httpx.Client
-        with patch.object(growth_events.httpx, "Client",
-                          side_effect=lambda **kwargs: real_client(transport=transport, **kwargs)):
-            with self.assertRaises(growth_events.Failure):
-                growth_events.desktop_chat("https://synthetic.invalid", {})
-        self.assertEqual([request.url.path for request in calls], ["/v2/chat/completions"])
-        self.assertEqual(calls[0].headers["X-Agent-Type"], "auxiliary")
-        self.assertEqual(calls[0].headers["X-Agent-Runtime"], "local-agent")
-        self.assertEqual(calls[0].headers["X-IDE-Version"], "5.9.3")
+        for profile in ("cn-work", "cn-cli", None):
+            with self.subTest(profile=profile):
+                if profile is None:
+                    headers = {"Authorization": "Bearer fixture"}
+                else:
+                    auth = {"domain": PROFILE_DOMAINS[profile], "accessToken": "fixture"}
+                    headers = credential_headers(auth, {"uid": "fixture"})
+                calls, transport = self.transport()
+                with patch.object(growth_events.httpx, "Client",
+                                  side_effect=lambda **kwargs: real_client(transport=transport, **kwargs)):
+                    with self.assertRaises(growth_events.Failure) as caught:
+                        growth_events.desktop_chat("https://synthetic.invalid", headers)
+                self.assertEqual(caught.exception.details["http_status"], 400)
+                self.assertEqual([r.url.path for r in calls], ["/v2/chat/completions"])
+                sent = calls[0].headers
+                self.assertEqual(sent["Authorization"], headers["Authorization"])
+                self.assertEqual(sent["X-Agent-Type"], "auxiliary")
+                self.assertEqual(sent["X-Agent-Intent"], "craft")
+                self.assertTrue(sent["X-Conversation-ID"])
+                self.assertTrue(sent["X-Request-ID"])
+                for key in ("X-IDE-Type", "X-IDE-Name", "X-IDE-Version", "X-Agent-Runtime", "X-Product"):
+                    self.assertEqual(sent.get(key), headers.get(key))
+                if profile:
+                    self.assertEqual(sent["User-Agent"], headers["User-Agent"])
+                else:
+                    self.assertNotRegex(sent.get("User-Agent", ""), r"WorkBuddy|CodeBuddy|CLI/")
 
     def test_rate_probe_uses_console_after_channel_rejection(self):
         calls = []

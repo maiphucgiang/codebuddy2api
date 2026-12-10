@@ -8,11 +8,14 @@ chains look like one persistent device.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import secrets
 import time
 
 import httpx
+
+from . import growth_tasks
 
 DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) WorkBuddyDesktop/5.9.3 "
               "Chrome/148.0.7778.97 Electron/41.8.1 Safari/537.36")
@@ -50,16 +53,31 @@ def fingerprint(uid, nickname=""):
             "cpuCores": 24, "memorySize": 32, "timestamp": now, "presentAt": now}
 
 
+def _check_denial(raw, status):
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        payload = None
+    if isinstance(payload, dict) and payload.get("code") in (11140, "11140"):
+        raise growth_tasks.Failure("business", status, 11140)
+    if status == 401:
+        raise growth_tasks.Failure("http", status)
+
+
 def _post_json(base, path, headers, payload):
+    growth_tasks.check_access(write=True)
     with httpx.Client(follow_redirects=False) as client:
         response = client.post(base + path, headers=headers, json=payload, timeout=15)
     if response.status_code != 200:
+        _check_denial(response.content[:65536], response.status_code)
         raise Failure("http", response.status_code)
     try:
         body = response.json()
     except ValueError:
         raise Failure("protocol", response.status_code) from None
     if isinstance(body, dict) and body.get("code") not in (None, 0):
+        if body.get("code") in (11140, "11140"):
+            raise growth_tasks.Failure("business", response.status_code, 11140)
         raise Failure("business", response.status_code, body.get("code"),
                       str(body.get("msg") or "")[:200])
     return body.get("data") if isinstance(body, dict) else body
@@ -231,26 +249,25 @@ def market_expert_list(base, token, uid, expert_type="", domain=""):
 
 
 def desktop_chat(base, headers, expert_id="", model=FAST_MODEL, prompt="1+1等于几？直接回答。"):
-    """One real desktop-fingerprint chat turn; returns (conversation_id, server_request_id)."""
+    """Send one model request using the account's client identity and return both IDs."""
     conversation_id = "wb2api-conv-" + secrets.token_hex(8)
     body = {"model": model,
             "messages": [{"role": "system", "content": "You are a helpful assistant. 当前处于中文环境，使用简体中文回答。"},
                          {"role": "user", "content": prompt}],
             "agent": "cli", "temperature": 1, "stream": True,
             "stream_options": {"include_usage": True}}
-    outgoing = {**headers, "X-Domain": base, "X-Product": "SaaS", "X-Conversation-ID": conversation_id,
+    outgoing = {**headers, "X-Domain": base, "X-Conversation-ID": conversation_id,
                 "X-Request-ID": str(int(time.time() * 1000)), "X-Agent-Intent": "craft",
-                "X-Agent-Type": "auxiliary", "X-Agent-Runtime": "local-agent",
-                "X-IDE-Name": "WorkBuddy", "X-IDE-Type": "WorkBuddy",
-                "X-IDE-Version": "5.9.3", "x-codebuddy-request": "1",
-                "X-Requested-With": "XMLHttpRequest", "User-Agent": DESKTOP_UA,
-                "Accept": "text/event-stream"}
-    outgoing.pop("X-Client-Platform", None)
+                "X-Agent-Type": "auxiliary", "x-codebuddy-request": "1",
+                "X-Requested-With": "XMLHttpRequest", "Accept": "text/event-stream"}
     if expert_id:
         outgoing["X-Expert-Id"] = expert_id
+    growth_tasks.check_access(write=True)
     with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(60, connect=10)) as client:
         with client.stream("POST", base + "/v2/chat/completions", headers=outgoing, json=body) as response:
             if response.status_code != 200:
+                chunk = next(response.iter_bytes(65536), b"")
+                _check_denial(chunk, response.status_code)
                 raise Failure("http", response.status_code)
             searched = 0
             async_buffer = bytearray()

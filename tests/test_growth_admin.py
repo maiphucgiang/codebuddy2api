@@ -18,6 +18,7 @@ from app import admin_account
 from app.admin_api import install_admin
 from app import growth_tasks
 from app.control_store import ControlStore
+from app.audit_store import AuditStore
 from app.gateway_management import GROWTH_JOBS, Management
 
 from tests.admin_session import login as session_login
@@ -119,6 +120,15 @@ class GrowthAdminTests(unittest.TestCase):
         self.assertEqual(bad.status_code, 400, bad.text)
 
 
+def finished_growth_job(identity):
+    for _ in range(200):
+        view = GROWTH_JOBS.view(f"growth:{identity}")
+        if view["status"] == "completed":
+            return view
+        time.sleep(0.01)
+    raise AssertionError("growth job did not finish")
+
+
 class GrowthManualRunTests(unittest.TestCase):
     """Manual runs are background jobs: the request returns at once, the banner follows the job."""
 
@@ -130,27 +140,21 @@ class GrowthManualRunTests(unittest.TestCase):
         root = Path(tempfile.mkdtemp())
         self.store = ControlStore(root / "control.sqlite3")
         self.addCleanup(self.store.close)
-        self.management = Management(SimpleNamespace(CONFIG={"control_store": self.store}))
-        for target, value in (("_growth_chain_context", SimpleNamespace(token="t", uid="u", domain="d")),
+        self.audit = AuditStore(root / "logs.sqlite3")
+        self.addCleanup(self.audit.close)
+        self.management = Management(SimpleNamespace(CONFIG={"control_store": self.store, "audit_store": self.audit}))
+        for target, value in (("_growth_chain_context", SimpleNamespace(token="t", uid="u", domain="d", access=None)),
                               ("_growth_task_list", self.TASKS)):
             patcher = patch.object(Management, target, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
-
-    def finished(self, identity):
-        for _ in range(200):
-            view = GROWTH_JOBS.view(f"growth:{identity}")
-            if view["status"] == "completed":
-                return view
-            time.sleep(0.01)
-        self.fail("growth job did not finish")
 
     def test_auto_all_runs_enabled_switches_even_with_master_off(self):
         self.store.set_growth_auto("acct-a", {"chat_5": True, "skill_1": True, "expert_5": False})
         self.store.set_auto_growth("acct-a", False)
         with patch("app.growth_chains.run", return_value={"ok": True, "message": "done"}) as run:
             started = self.management.admin_growth_auto_all("acct-a")
-            job = self.finished("acct-a")
+            job = finished_growth_job("acct-a")
         self.assertEqual(started["total"], 2)
         self.assertEqual([call.args[0] for call in run.call_args_list], ["chat_5", "skill_1"])
         self.assertEqual([row["title"] for row in job["results"]], ["对话活跃", "技能使用"])
@@ -159,17 +163,19 @@ class GrowthManualRunTests(unittest.TestCase):
         self.store.set_growth_auto("acct-b", {"chat_5": False})
         with patch("app.growth_chains.run", return_value={"ok": True, "message": "done"}) as run:
             self.management.admin_growth_auto_all("acct-b")
-            self.finished("acct-b")
+            finished_growth_job("acct-b")
         self.assertEqual([call.args[0] for call in run.call_args_list], ["chat_5", "skill_1"])
 
     def test_upstream_failure_is_reported_per_task(self):
         self.store.set_growth_auto("acct-c", {"chat_5": True, "skill_1": True})
-        outcomes = [growth_tasks.Failure("http", 502), {"ok": True, "message": "done"}]
+        outcomes = [growth_tasks.Failure("http", 502, message="private upstream text"), {"ok": True, "message": "done"}]
         with patch("app.growth_chains.run", side_effect=outcomes):
             self.management.admin_growth_auto_all("acct-c")
-            job = self.finished("acct-c")
+            job = finished_growth_job("acct-c")
         self.assertEqual([item["ok"] for item in job["results"]], [False, True])
         self.assertIn("执行失败", job["results"][0]["message"])
+        self.assertEqual(job["results"][0].get("outcome"), "failed")
+        self.assertNotIn("private upstream text", str(job))
 
     def test_a_running_job_is_returned_instead_of_starting_another(self):
         started, gate = threading.Event(), threading.Event()
@@ -178,7 +184,7 @@ class GrowthManualRunTests(unittest.TestCase):
         def slow(code, ctx):
             started.set()
             gate.wait()   # Held until the test has read the running view, however slow the machine.
-            return {"ok": True, "message": code}
+            return {"outcome": "pending", "ok": False, "message": "待确认"}
         with patch("app.growth_chains.run", side_effect=slow):
             first = self.management.admin_growth_auto("acct-d", "chat_5")
             second = self.management.admin_growth_auto("acct-d", "skill_1")
@@ -186,7 +192,10 @@ class GrowthManualRunTests(unittest.TestCase):
             self.assertTrue(started.wait(5))
             running = GROWTH_JOBS.view("growth:acct-d")
             gate.set()
-            job = self.finished("acct-d")
+            job = finished_growth_job("acct-d")
+        events = [r for r in self.audit.list_records("admin")["items"] if r["action"] == "growth.result"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["details"]["outcome"], "pending")
         self.assertEqual((first["status"], second["started_at"]), ("running", first["started_at"]))
         self.assertEqual(running["current"], [{"item": {"task_code": "chat_5", "title": "对话活跃"}, "step": None}])
         self.assertEqual([row["task_code"] for row in job["results"]], ["chat_5"])

@@ -1,8 +1,8 @@
 """WorkBuddy growth-center tasks: dual-platform listing, acceptance and reward claiming.
 
-Claim judgement follows the progress contract only (``!claimed && target>0 &&
-current>=target``): ``accept_status`` briefly flips to ``completed`` upstream and then
-rolls back, so it must never trigger a claim. The mini-program (mp) task list is a
+Only available, unclaimed tasks with confirmed numeric progress can be claimed.
+``accept_status`` briefly flips to ``completed`` upstream and then rolls back, so it
+must never trigger a claim. The mini-program (mp) task list is a
 superset of the default one; callers merge by task_code and submit accept/claim through
 the matching platform header, because mixing them makes mp tasks fail with
 ``task not found``.
@@ -10,6 +10,8 @@ the matching platform header, because mixing them makes mp tasks fail with
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import quote
 
 import httpx
@@ -21,6 +23,9 @@ TIMEOUT = 12.0
 MAX_RESPONSE_BYTES = 1 << 20
 MP_PLATFORM = "miniprogram"
 WEB_PLATFORM = "web"
+MP_ONLY_CODES = frozenset({"wb_wechat_oa_subscribe_task"})
+UNACCEPTED = ("", "not_accepted")
+OPEN_STATUSES = (*UNACCEPTED, "accepted", "in_progress", "completed")
 
 # 任务分组与中文标签（存储键=上游 task_code；UI 改名只动这里）。
 GROUPS = {
@@ -50,6 +55,54 @@ class Failure(ValueError):
         self.details = {"error_kind": kind, "http_status": status, "code": code}
 
 
+class AccessStopped(Failure):
+    def __init__(self, reason, attempted=False):
+        self.attempted = attempted
+        super().__init__(reason, message="账号受限、已停用或凭据已变化")
+        self.restricted = reason == "restricted"
+
+
+_ACCESS = ContextVar("growth_access", default=None)
+
+
+@contextmanager
+def access_scope(check):
+    attempted = False
+
+    def guard(write):
+        nonlocal attempted
+        if check is not None and (reason := check()):
+            raise AccessStopped(reason, attempted)
+        attempted = attempted or write
+
+    marker = _ACCESS.set(guard)
+    try:
+        yield
+    finally:
+        _ACCESS.reset(marker)
+
+
+def check_access(*, write=False):
+    guard = _ACCESS.get()
+    if guard is not None:
+        guard(write)
+
+
+def record_result(audit, source, operation, code, result):
+    if audit is None:
+        return
+    kind = "admin" if source.startswith("manual_") else "runtime"
+    details = {key: result[key] for key in ("outcome", "credit", "energy", "restricted") if key in result}
+    for key in ("before", "after"):
+        progress = result.get(key)
+        if isinstance(progress, dict):
+            details[key] = {"current": progress.get("current"), "target": progress.get("target")}
+    try:
+        audit.event(kind, "growth.result", {**details, "source": source, "operation": operation, "task_code": code})
+    except Exception:
+        audit.note_failure()
+
+
 def supported(profile, enterprise=False):
     """Growth center serves personal CN accounts (cn-cli and cn-work), like travel."""
     from . import travel     # 函数内导入：control_store 经本模块加载，避免环。
@@ -73,53 +126,61 @@ def _headers(token, uid="", domain="", *, platform=WEB_PLATFORM, claim=False):
 
 def _growth_request(client, token, uid, domain, method, path, *, body=None, platform=WEB_PLATFORM,
                     claim=False):
+    check_access(write=method != "GET")
     headers = _headers(token, uid, domain, platform=platform, claim=claim)
-    with client.stream(method, HOST + path, headers=headers,
-                       json=body if body is not None else None, timeout=TIMEOUT) as response:
-        raw = bytearray()
-        for chunk in response.iter_bytes():
-            if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
-                raise Failure("protocol", response.status_code)
-            raw.extend(chunk)
-        try:
-            payload = json.loads(raw)
-        except (ValueError, RecursionError):
-            if response.status_code != 200:
-                raise Failure("http", response.status_code) from None
-            raise Failure("protocol", response.status_code) from None
-        code = payload.get("code") if isinstance(payload, dict) else None
-        message = str(payload.get("msg") or "")[:200] if isinstance(payload, dict) else ""
-        if response.status_code != 200:
-            raise Failure("http", response.status_code, code if type(code) is int else None, message)
-        if code != 0:
-            raise Failure("business", response.status_code,
-                          code if type(code) is int else None, message)
-        data = payload.get("data")
-        return data if data is not None else {}
+    try:
+        with client.stream(method, HOST + path, headers=headers,
+                           json=body if body is not None else None, timeout=TIMEOUT) as response:
+            status = response.status_code
+            raw = bytearray()
+            for chunk in response.iter_bytes():
+                if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
+                    raise Failure("protocol", status)
+                raw.extend(chunk)
+    except httpx.HTTPError:
+        raise Failure("claim_unconfirmed" if claim else "transport") from None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise Failure("protocol" if status == 200 else "http", status) from None
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if code == "11140":
+        code = 11140
+    if status != 200:
+        raise Failure("http", status, code if type(code) is int else None)
+    if type(code) is not int:
+        raise Failure("protocol", status)
+    if code != 0:
+        raise Failure("business", status, code)
+    return payload.get("data")
 
 
 def _number(value):
     return value if type(value) is int and -(2**31) <= value < 2**31 else 0
 
 
+def available(task):
+    return not task["locked"] and not task["claimed"] and task["accept_status"] in OPEN_STATUSES
+
+
 def _parse_task(raw):
     if not isinstance(raw, dict) or not isinstance(raw.get("task_code"), str):
         return None
-    current, target = _number(raw.get("current")), _number(raw.get("target"))
     progress = raw.get("progress")
-    if isinstance(progress, dict):
-        # progress 可能是 {current,target} 对象（实测口径），覆盖平铺字段。
-        obj_current, obj_target = _number(progress.get("current")), _number(progress.get("target"))
-        if obj_target > 0 or obj_current > 0:
-            current, target = obj_current, obj_target
-    claimed = raw.get("accept_status") == "claimed"
-    return {"task_code": raw["task_code"], "title": raw.get("title") or "",
+    source = progress if isinstance(progress, dict) else raw
+    current, target = source.get("current"), source.get("target")
+    if not (type(current) is int and 0 <= current < 2**31 and type(target) is int and 0 < target < 2**31):
+        current, target = None, None
+    status = raw.get("accept_status")
+    task = {"task_code": raw["task_code"], "title": raw.get("title") or "",
             "description": raw.get("description") or raw.get("task_desc") or "",
             "credit": _number(raw.get("reward_credit")), "energy": _number(raw.get("reward_energy")),
-            "locked": raw.get("locked") is True, "accept_status": raw.get("accept_status") or "",
-            "target": target, "current": current,
-            "claimable": (not claimed and target > 0 and current >= target), "claimed": claimed,
+            "locked": raw.get("locked") is not False,
+            "accept_status": status if isinstance(status, str) else "unknown",
+            "target": target, "current": current, "claimed": status == "claimed",
             "group": GROUPS.get(raw["task_code"], "other")}
+    task["claimable"] = available(task) and target is not None and current >= target
+    return task
 
 
 def list_tasks(token, uid="", domain="", *, platform=WEB_PLATFORM):
@@ -132,11 +193,22 @@ def list_tasks(token, uid="", domain="", *, platform=WEB_PLATFORM):
     return [task for task in (_parse_task(item) for item in tasks) if task is not None]
 
 
-def merged_tasks(token, uid="", domain=""):
-    """Merge the mp superset with the default list by task_code; mp entries win."""
-    merged = {task["task_code"]: task for task in list_tasks(token, uid, domain)}
+def task_platform(code):
+    return MP_PLATFORM if code in MP_ONLY_CODES or GROUPS.get(code) == "miniprogram" else WEB_PLATFORM
+
+
+def merged_tasks(token, uid="", domain="", *, for_execution=False):
+    """Keep one complete row per task: claimed first, then locked, otherwise prefer mp."""
+    web = {task["task_code"]: task for task in list_tasks(token, uid, domain)}
+    merged = {code: task for code, task in web.items()
+              if not for_execution or task_platform(code) == WEB_PLATFORM}
     for task in list_tasks(token, uid, domain, platform=MP_PLATFORM):
-        merged[task["task_code"]] = task
+        code = task["task_code"]
+        web_task = web.get(code)
+        if web_task is not None and not task["claimed"]:
+            if web_task["claimed"] or (web_task["locked"] and not task["locked"]):
+                task = web_task
+        merged[code] = task
     return sorted(merged.values(), key=lambda task: task["task_code"])
 
 
@@ -156,45 +228,79 @@ def claim_reward(token, code, uid="", domain="", *, platform=WEB_PLATFORM):
             data = _growth_request(client, token, uid, domain, "POST", path,
                                    body=None, platform=platform, claim=True)
         except Failure as error:
+            if error.details["error_kind"] == "protocol" and error.details["http_status"] == 200:
+                raise Failure("claim_unconfirmed") from None
             # mp 口径在部分任务/租户形态 400：降级 Web 域（面板实测可领）。
-            if platform == WEB_PLATFORM or error.details.get("http_status") != 400:
+            if (platform == WEB_PLATFORM or error.details.get("http_status") != 400
+                    or error.details.get("code") == 11140):
                 raise
             return claim_reward(token, code, uid, domain, platform=WEB_PLATFORM)
-    already = data.get("already_claimed") is True if isinstance(data, dict) else False
-    return _number(data.get("credit")) if isinstance(data, dict) else 0, \
-        _number(data.get("energy")) if isinstance(data, dict) else 0, already
+    if isinstance(data, dict) and data.get("already_claimed") is True:
+        return 0, 0, True
+    if not isinstance(data, dict) or data.get("already_claimed", False) is not False:
+        raise Failure("claim_unconfirmed")
+    amounts = [data[key] for key in ("credit", "energy") if key in data]
+    if not amounts or not all(type(value) is int and 0 <= value < 2**31 for value in amounts):
+        raise Failure("claim_unconfirmed")
+    return data.get("credit", 0), data.get("energy", 0), False
 
 
-MP_ONLY_CODES = frozenset({"wb_wechat_oa_subscribe_task"})
+def sweep_account(token, uid="", domain="", *, audit=None):
+    """Record each attempted accept or claim, or one empty scan when nothing needs writing."""
+    summary = {"ok": True, "accepted": [], "claimed": [], "credit": 0, "energy": 0, "errors": 0, "skip_chains": []}
 
+    def failure(operation, code, error, task=None):
+        stopped = isinstance(error, AccessStopped)
+        restricted = error.details.get("code") == 11140 or (stopped and error.restricted)
+        rejected = error.details.get("http_status") == 401
+        if stopped:
+            outcome = "skipped"
+        else:
+            outcome = "pending" if error.details["error_kind"] == "claim_unconfirmed" else "failed"
+            summary["errors"] += 1
+        record_result(audit, "sweep", operation, code, {"outcome": outcome, "before": task, "restricted": restricted})
+        summary["ok"] = False
+        account_blocked = stopped or rejected or restricted
+        if operation == "list" or account_blocked:
+            summary.update(error=error.details, stopped=True, restricted=restricted, account_blocked=account_blocked)
 
-def sweep_account(token, uid="", domain=""):
-    """Idempotent accept/claim pass over both platforms; runs no behavior chains.
-
-    Returns a bounded summary; single-task failures are counted and never abort the pass.
-    """
-    accepted, claimed, credit, energy, errors = [], [], 0, 0, 0
     try:
-        tasks = merged_tasks(token, uid, domain)
+        tasks = merged_tasks(token, uid, domain, for_execution=True)
     except Failure as error:
-        return {"ok": False, "error": error.details, "accepted": [], "claimed": [],
-                "credit": 0, "energy": 0, "errors": 1}
+        failure("list", None, error)
+        return summary
+    attempted = False
     for task in tasks:
+        if not available(task):
+            continue
         code = task["task_code"]
-        platform = MP_PLATFORM if code in MP_ONLY_CODES or task.get("group") == "miniprogram" else WEB_PLATFORM
+        platform = task_platform(code)
         try:
-            if not task["locked"] and not task["claimed"] and task["accept_status"] in ("", "not_accepted"):
-                accept_tasks(token, [code], uid, domain, platform=platform)
-                accepted.append(code)
             if task["claimable"]:
-                got_credit, got_energy, _already = claim_reward(token, code, uid, domain, platform=platform)
-                claimed.append(code)
-                credit += got_credit
-                energy += got_energy
+                operation = "claim"
+                credit, energy, already = claim_reward(token, code, uid, domain, platform=platform)
+                result = {"outcome": "already_claimed" if already else "claimed", "credit": credit, "energy": energy}
+                if not already:
+                    summary["claimed"].append(code)
+                    summary["credit"] += credit
+                    summary["energy"] += energy
+            elif task["accept_status"] in UNACCEPTED:
+                operation = "accept"
+                accept_tasks(token, [code], uid, domain, platform=platform)
+                summary["accepted"].append(code)
+                result = {"outcome": "accepted"}
+            else:
+                continue
         except Failure as error:
-            errors += 1
-            if error.details.get("code") == 11140:
-                return {"ok": False, "error": error.details, "accepted": accepted, "claimed": claimed,
-                        "credit": credit, "energy": energy, "errors": errors}
-    return {"ok": errors == 0, "accepted": accepted, "claimed": claimed, "credit": credit,
-            "energy": energy, "errors": errors}
+            summary["skip_chains"].append(code)
+            failure(operation, code, error, task)
+            if summary.get("stopped"):
+                return summary
+        else:
+            if operation == "claim":
+                summary["skip_chains"].append(code)
+            record_result(audit, "sweep", operation, code, {**result, "before": task})
+        attempted = True
+    if not attempted:
+        record_result(audit, "sweep", "scan", None, {"outcome": "empty"})
+    return summary

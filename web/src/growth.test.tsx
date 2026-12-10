@@ -202,7 +202,8 @@ it("runs one task manually and surfaces the claim result", async () => {
           title: "对话活跃补报",
           ok: true,
           claimed: true,
-          message: "已补报 2 条对话活跃事件；已自动领奖 +100c +0e",
+          outcome: "claimed",
+          message: "unverified legacy text",
         },
       ],
     }),
@@ -215,7 +216,38 @@ it("runs one task manually and surfaces the claim result", async () => {
   expect(post).toHaveBeenCalledWith("/credentials/cnwork/growth-tasks/auto", {
     task_code: "chat_5",
   });
-  expect(await screen.findByText(/已自动领奖 \+100c \+0e/)).toBeTruthy();
+  expect(await screen.findByText(/本次已领取/)).toBeTruthy();
+  expect(screen.queryByText(/unverified legacy text/)).toBeNull();
+});
+
+it("shows the outcome of each batch item without trusting worker completion or free text", async () => {
+  fixture();
+  const outcomes = ["claimed", "already_claimed", "progressed", "pending", "skipped", "failed"];
+  vi.spyOn(api, "get").mockResolvedValue({
+    data: { ...growthView, tasks: [{ ...growthView.tasks[0], current: null, target: null }] },
+  } as never);
+  vi.spyOn(api, "post").mockResolvedValue({
+    data: job({
+      status: "completed",
+      total: 6,
+      completed: 6,
+      finished_at: 2,
+      results: outcomes.map((outcome, i) => ({
+        title: `任务${i}`,
+        outcome,
+        message: "private upstream text",
+      })),
+    }),
+  } as never);
+  render(<Credentials />);
+  openDetail("cn-work.info");
+  expect(await screen.findByText(/进度未知/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "全部执行 cn-work.info" }));
+  const labels = ["本次已领取", "此前已领取", "进度增长", "待确认", "已跳过", "执行失败"];
+  for (const [i, label] of labels.entries()) {
+    expect(await screen.findByText(new RegExp(`任务${i}：${label}`))).toBeTruthy();
+  }
+  expect(screen.queryByText(/private upstream text/)).toBeNull();
 });
 
 it("syncs the account's task switches to every other selected account", async () => {

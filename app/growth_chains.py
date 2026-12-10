@@ -12,6 +12,8 @@ import secrets
 import threading
 import time
 
+import httpx
+
 from . import growth_events, growth_tasks
 
 # 面板实测：桌面 /v2/report 走 CLI 域；mp 指纹走 CodeBuddy CN 域。
@@ -78,7 +80,10 @@ def unlock(account_key):
 class Context:
     """One account's upstream context for chain execution."""
 
-    def __init__(self, *, base, token, uid, domain="", nickname="", headers=None, lock_key=None):
+    def __init__(self, *, base, token, uid, domain="", nickname="", headers=None, lock_key=None,
+                 access=None, restrict=None):
+        self.access = access
+        self.restrict = restrict
         self.base = base
         self.token = token
         self.uid = uid
@@ -92,17 +97,28 @@ def _find_task(tasks, code):
     return next((task for task in tasks if task["task_code"] == code), None)
 
 
-def _task_with_poll(ctx, code, *, attempts=POLL_ATTEMPTS):
-    """Read one task, polling within budget because upstream scores asynchronously."""
-    tasks = growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain)
-    task = _find_task(tasks, code)
-    if task is None or task["claimable"] or task["claimed"]:
-        return task
+def _read_task(ctx, code):
+    tasks = growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain, for_execution=True)
+    return _find_task(tasks, code)
+
+
+def _needs_action(task):
+    return (task is not None and growth_tasks.available(task) and task["accept_status"] != "completed"
+            and task["target"] is not None and task["current"] < task["target"])
+
+
+def _comparable(before, task):
+    return (task is not None and before["target"] is not None and task["target"] == before["target"]
+            and task["current"] >= before["current"])
+
+
+def _task_with_poll(ctx, code, before, *, attempts=POLL_ATTEMPTS):
+    task = _read_task(ctx, code)
     for _ in range(attempts - 1):
-        time.sleep(POLL_GAP_S)
-        task = _find_task(growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain), code)
-        if task is None or task["claimable"] or task["claimed"]:
+        if not _needs_action(task) or not _comparable(before, task):
             break
+        time.sleep(POLL_GAP_S)
+        task = _read_task(ctx, code)
     return task
 
 
@@ -119,24 +135,8 @@ def _report_desktop(ctx, events):
         raise
 
 
-def _claim_if_ready(ctx, code, task, message):
-    if task is None:
-        return message + "（任务不存在）"
-    if task["claimed"]:
-        return message + "；奖励此前已领取"
-    if not task["claimable"]:
-        return (message + f"；进度 {task['current']}/{task['target']}（异步计分未归账，下次重试）")
-    credit, energy, _ = growth_tasks.claim_reward(
-        ctx.token, code, ctx.uid, ctx.domain,
-        platform=MP_PLATFORM if code in growth_tasks.KNOWN_TASK_CODES
-        and growth_tasks.GROUPS.get(code) == "miniprogram" else growth_tasks.WEB_PLATFORM)
-    return message + f"；已领奖 +{credit}c +{energy}e"
-
-
-
-
-def _need(task, default_target):
-    target = task["target"] or default_target
+def _need(task):
+    target = task["target"]
     return max(0, target - task["current"]), target
 
 
@@ -145,7 +145,7 @@ def _need(task, default_target):
 # ---------------------------------------------------------------------------
 
 def run_chat_5(ctx, task):
-    need, target = _need(task, 5)
+    need, target = _need(task)
     if need <= 0:
         return "进度已达标，无需上报"
     for index in range(need):
@@ -182,7 +182,7 @@ def run_library_read(ctx, task):
 
 
 def run_template_5(ctx, task):
-    need, _target = _need(task, 5)
+    need, _target = _need(task)
     if need <= 0:
         return "进度已达标，无需上报"
     templates = [("1", "深度研究"), ("2", "周报生成"), ("3", "竞品分析"), ("4", "活动策划"), ("5", "代码评审")]
@@ -369,59 +369,21 @@ def secrets_token():
     return secrets.token_hex(8)
 
 
-def _mp_task(ctx, code):
-    tasks = growth_tasks.list_tasks(ctx.token, ctx.uid, ctx.domain, platform=MP_PLATFORM)
-    return _find_task(tasks, code)
+def _needs_mp_accept(task):
+    return _needs_action(task) and task["accept_status"] in growth_tasks.UNACCEPTED
 
 
-def _accept_with_verify_mp(ctx, code):
-    for _attempt in (1, 2):
-        growth_tasks.accept_tasks(ctx.token, [code], ctx.uid, ctx.domain, platform=MP_PLATFORM)
-        time.sleep(ACCEPT_VERIFY_GAP_S)
-        task = _mp_task(ctx, code)
-        if task is not None and task["accept_status"] not in ("", "not_accepted"):
-            return task
-    return None
-
-
-def _run_mp_mini_chat(ctx, code, *, activity_id=None, model=None):
-    task = _mp_task(ctx, code)
-    if task is None:
-        return "mp 口径未下发该任务（活动可能已结束）"
-    if task["claimed"]:
-        return "已领取"
-    if task["accept_status"] in ("", "not_accepted"):
-        verified = _accept_with_verify_mp(ctx, code)
-        if verified is None:
-            return "accept 未登记生效（上游 200+OK 但未落账形态），待下次重试"
-        task = verified     # accept 前 target 恒为 0，回读拿真实目标
-    target = task["target"] or 1
-    if task["current"] >= target or task["accept_status"] == "completed":
-        credit, energy, _ = growth_tasks.claim_reward(ctx.token, code, ctx.uid, ctx.domain,
-                                                      platform=MP_PLATFORM)
-        return f"已领取奖励（+{credit}c +{energy}e）"
-    need = target - task["current"]
+def _run_mp_mini_chat(ctx, task, *, activity_id=None, model=None):
+    need = task["target"] - task["current"]
     for index in range(need):
         time.sleep(MP_CHAT_GAP_S + (index % 4))
         conversation_id = f"wb2api-mp-{int(time.time() * 1000)}-{index}"
         _report_mp(ctx, [_mini_chat_event(conversation_id, activity_id=activity_id, model=model)])
-    task = _mp_task(ctx, code) or task
-    for _ in range(2):
-        time.sleep(POLL_GAP_S)
-        task = _mp_task(ctx, code) or task
-        if task["claimable"] or task["claimed"] or task["current"] >= target:
-            break
-    if task["claimed"]:
-        return "本轮已入账（claimed）"
-    if task["current"] < target:
-        return f"已上报 {need} 次但进度 {task['current']}/{target}（异步计分未归账，下次重试）"
-    credit, energy, _ = growth_tasks.claim_reward(ctx.token, code, ctx.uid, ctx.domain,
-                                                  platform=MP_PLATFORM)
-    return f"任务点亮并领取奖励（+{credit}c +{energy}e）"
+    return f"已提交 {need} 次小程序上报请求"
 
 
 def run_sequential_1(ctx, task):
-    return _run_mp_mini_chat(ctx, "Sequential_Tasks_1")
+    return _run_mp_mini_chat(ctx, task)
 
 
 RUNNERS = {
@@ -440,39 +402,104 @@ RUNNERS = {
 }
 
 
+def _progress(task):
+    if task is not None and task["target"] is not None:
+        return {"current": task["current"], "target": task["target"]}
+    return None
+
+
+def _result(outcome, message, before=None, after=None, **fields):
+    before, after = _progress(before), _progress(after)
+    return {"outcome": outcome, "ok": outcome in ("progressed", "claimed", "already_claimed"),
+            "claimed": outcome == "claimed", "skipped": outcome == "skipped",
+            "message": message, "before": before, "after": after,
+            "progress_after": f"{after['current']}/{after['target']}" if after else None, **fields}
+
+
 def run(code, ctx):
-    """Run one chain with the account mutex held; returns the human-readable outcome."""
+    """Classify one execution from task observations and the claim receipt under the account lock."""
     runner = RUNNERS.get(code)
     if runner is None:
-        return {"ok": False, "skipped": True, "message": "该任务暂无自动链"}
+        return _result("skipped", "该任务暂无自动链")
     if not try_lock(ctx.lock_key):
-        return {"ok": False, "skipped": True, "message": "该账号有任务动作正在执行中，请稍后再试"}
+        return _result("skipped", "该账号有任务动作正在执行中，请稍后再试")
+    before = after = None
+    verifying = False
     try:
-        tasks = growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain)
-        task = _find_task(tasks, code)
+        before = task = _read_task(ctx, code)
         if task is None:
-            return {"ok": False, "skipped": True, "message": "该账号没有此任务"}
-        if task["claimed"]:
-            return {"ok": True, "skipped": True, "message": "该任务已领取过奖励"}
-        message = runner(ctx, task)
-        after = _task_with_poll(ctx, code, attempts=3)
-        if after is not None and not after["target"]:
-            # 上游故障签名（2026-11-03 实证）：任务在列但 progress/target 缺失，同窗口上报不落账。
-            return {"ok": False,
-                    "message": f"{message}；上游任务进度数据缺失，疑似上游故障，请稍后重试"}
-        result = {"ok": True, "message": message,
-                  "progress_after": (f"{after['current']}/{after['target']}"
-                                     if after and after["target"] else None)}
-        if after is not None and after["claimable"]:
-            credit, energy, already = growth_tasks.claim_reward(
-                ctx.token, code, ctx.uid, ctx.domain,
-                platform=MP_PLATFORM if growth_tasks.GROUPS.get(code) == "miniprogram"
-                else growth_tasks.WEB_PLATFORM)
-            result["claimed"] = True
-            result["message"] = message + ("；奖励此前已领取" if already
-                                            else f"；已自动领奖 +{credit}c +{energy}e")
-        elif after is not None and after.get("claimable") is False:
-            result["claimable"] = False
-        return result
+            return _result("skipped", "该账号没有此任务")
+        if before["claimed"]:
+            return _result("already_claimed", "该任务已领取过奖励", before, skipped=True)
+        if not growth_tasks.available(before):
+            return _result("skipped", "任务已锁定或状态不可用", before)
+        platform = growth_tasks.task_platform(code)
+        if platform == MP_PLATFORM and _needs_mp_accept(task):
+            for _ in range(2):
+                growth_tasks.accept_tasks(ctx.token, [code], ctx.uid, ctx.domain, platform=platform)
+                time.sleep(ACCEPT_VERIFY_GAP_S)
+                verifying = True
+                after = task = _read_task(ctx, code)
+                verifying = False
+                if not _needs_mp_accept(task) or not _comparable(before, task):
+                    break
+            else:
+                return _result("pending", "accept 未登记生效，等待上游确认", before, after)
+
+        if _needs_action(task) and _comparable(before, task):
+            runner(ctx, task)
+            verifying = True
+            after = None
+            after = task = _task_with_poll(ctx, code, before, attempts=3)
+            verifying = False
+
+        if task is not None and task["claimed"]:
+            return _result("already_claimed", "奖励此前已领取", before, after)
+        if task is not None and task["target"] is None:
+            return _result("pending", "上游任务进度数据缺失或无效", before, after)
+        if not _comparable(before, task) or not growth_tasks.available(task):
+            return _result("pending", "任务状态已变化，结果待确认", before, after)
+        if task["claimable"]:
+            credit, energy, already = growth_tasks.claim_reward(ctx.token, code, ctx.uid, ctx.domain, platform=platform)
+            if already:
+                return _result("already_claimed", "奖励此前已领取", before, after)
+            return _result("claimed", f"已自动领奖 +{credit}c +{energy}e", before, after, credit=credit, energy=energy)
+        if task["current"] > before["current"]:
+            return _result("progressed", "上游已确认进度增长", before, after, claimable=False)
+        return _result("pending", "进度尚未确认增长", before, after, claimable=False)
+    except growth_tasks.AccessStopped as error:
+        return _result("pending" if error.attempted else "skipped", str(error), before, after,
+                       restricted=error.restricted, stopped=True)
+    except (growth_tasks.Failure, growth_events.Failure, httpx.HTTPError) as error:
+        details = getattr(error, "details", {})
+        if details.get("code") in (11140, "11140"):
+            restriction = growth_tasks.Failure("business", details.get("http_status"), 11140, "上游账号受限")
+            restriction.result = _result("failed", "上游账号受限", before, after, restricted=True, code=11140)
+            raise restriction from None
+        if details.get("http_status") == 401:
+            return _result("failed", "上游凭据已失效", before, after, stopped=True)
+        if verifying:
+            return _result("pending", "上游进度复查失败", before)
+        if details.get("error_kind") == "claim_unconfirmed":
+            return _result("pending", "领取回执待确认", before, after)
+        return _result("failed", "成长任务执行失败", before, after)
     finally:
         unlock(ctx.lock_key)
+
+
+def skipped(restricted=False):
+    return _result("skipped", "账号不可用，任务未执行", restricted=restricted, stopped=True)
+
+
+def execute(code, ctx):
+    """Run a single job item with its live lease and expose only safe outcomes."""
+    try:
+        with growth_tasks.access_scope(ctx.access):
+            growth_tasks.check_access()
+            return run(code, ctx)
+    except growth_tasks.AccessStopped as error:
+        return skipped(error.restricted)
+    except Exception as error:
+        if isinstance(error, growth_tasks.Failure) and error.details.get("code") == 11140:
+            return getattr(error, "result", None) or _result("failed", "上游账号受限", restricted=True, code=11140)
+        return _result("failed", "成长任务执行失败")

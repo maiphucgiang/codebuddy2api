@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.staticfiles import StaticFiles
 
 from .background_jobs import JobBoard
-from . import (checkin, daily_chat, growth_chains, growth_events, growth_tasks, model_policy, model_rates,
+from . import (checkin, daily_chat, growth_chains, growth_tasks, model_policy, model_rates,
                output_probes, travel, trial_management)
 
 
@@ -194,18 +194,10 @@ class Management:
             if entry is None:
                 raise HTTPException(404, "凭证不存在")
             supported = growth_tasks.supported(entry.get("profile"), entry.get("enterprise") is True)
-            cm, generation = entry["cm"], entry["cm"]._generation
         if not supported:
             return {"supported": False, "auto_growth": False, "growth_auto": {}, "tasks": [],
                     "message": "成长计划仅适用于国内个人账号"}
-        with cm._lock:
-            headers = cm.get_headers()
-        if not pool.apply_if_current(cm, generation, lambda: None):
-            return {"supported": True, "stale": True, "auto_growth": False, "growth_auto": {},
-                    "tasks": [], "message": "凭证已变化，请刷新核验"}
-        token = self.gateway._bearer_token(headers)
-        tasks = growth_tasks.merged_tasks(token, uid=headers.get("X-User-Id", ""),
-                                          domain=headers.get("X-Domain", ""))
+        _, tasks = self._growth_prepare(identity, "manual_list", ())
         state = self.CONFIG.get("control_store").snapshot()["credentials"].get(identity, {}) or {}
         for task in tasks:
             # Only codes with a chain can be switched or run; others are left to the claim sweep.
@@ -220,71 +212,94 @@ class Management:
         if pool is None:
             raise HTTPException(404, "凭证不存在")
         with pool._lock:
-            entry = next((entry for entry in pool.entries() if entry.get("account_key") == identity), None)
+            entry = next(iter(pool.entries_by_identity(identity)), None)
             if entry is None:
                 raise HTTPException(404, "凭证不存在")
-            if not growth_tasks.supported(entry.get("profile"), entry.get("enterprise") is True):
-                raise HTTPException(400, "成长计划仅适用于国内个人账号")
-            if not model_policy.credential_enabled(self.CONFIG, entry):
-                raise HTTPException(400, "账号已人工停用")
-            cm, generation = entry["cm"], entry["cm"]._generation
-            summary = cm.summary()
-        with cm._lock:
-            headers = cm.get_headers()
-        if not pool.apply_if_current(cm, generation, lambda: None):
-            raise HTTPException(409, "凭证已变化，请刷新核验后重试")
+            cm = entry["cm"]
+            generation = cm._generation
+            profile, enterprise = entry.get("profile"), entry.get("enterprise") is True
+        if not growth_tasks.supported(profile, enterprise):
+            raise HTTPException(400, "成长计划仅适用于国内个人账号")
+        summary, headers = pool.growth_snapshot(cm, generation, identity=identity, with_headers=True)
         token = self.gateway._bearer_token(headers)
         profile = profile_for_headers(headers)
         return growth_chains.Context(
             base=PROFILE_ENDPOINTS[profile], token=token, uid=headers.get("X-User-Id", ""),
             domain=headers.get("X-Domain", ""),
             nickname=(summary.get("email") or "").split("@")[0],
-            headers=headers, lock_key=identity)
+            headers=headers, lock_key=identity, access=lambda: pool.growth_block(cm, generation),
+            restrict=lambda: pool.note_restriction(cm, 11140, generation=generation))
 
-    @staticmethod
-    def _run_growth_chain(code, ctx):
-        """Upstream failures become a readable outcome instead of an opaque 400."""
+    def _growth_prepare(self, identity, source, codes):
+        ctx = None
         try:
-            return growth_chains.run(code, ctx)
-        except (growth_tasks.Failure, growth_events.Failure) as error:
-            return {"ok": False, "message": f"执行失败：{error}"}
+            ctx = self._growth_chain_context(identity)
+            with growth_tasks.access_scope(ctx.access):
+                return ctx, self._growth_task_list(ctx, for_execution=source != "manual_list")
+        except HTTPException:
+            raise
+        except Exception as error:
+            restricted = isinstance(error, growth_tasks.Failure) and error.details.get("code") == 11140
+            stopped = isinstance(error, growth_tasks.AccessStopped)
+            if restricted and ctx is not None:
+                ctx.restrict()
+            restricted = restricted or (stopped and error.restricted)
+            result = {"outcome": "skipped" if stopped else "failed", "restricted": restricted}
+            audit = self.CONFIG.get("audit_store")
+            growth_tasks.record_result(audit, source, "list", None, result)
+            for code in codes:
+                growth_tasks.record_result(audit, source, "chain", code, growth_chains.skipped(restricted))
+            if restricted:
+                raise HTTPException(403, "账号受限") from None
+            if stopped:
+                raise HTTPException(409, "账号不可用") from None
+            raise HTTPException(502, "成长任务列表获取失败") from None
 
     def _start_growth_job(self, identity, ctx, codes, tasks, kind):
         """Run task chains one by one in the background; the banner shows the current task."""
-        titles = {task["task_code"]: task.get("title") or task["task_code"] for task in tasks or ()}
+        titles = {task["task_code"]: task.get("title") or task["task_code"] for task in tasks}
+        source = "manual_single" if kind == "single" else "manual_batch"
+        stopped = None
 
         def run(code, _progress):
-            return {"task_code": code, "title": titles.get(code, code), **self._run_growth_chain(code, ctx)}
+            nonlocal stopped
+            outcome = stopped if stopped is not None else growth_chains.execute(code, ctx)
+            if outcome.get("restricted") or outcome.get("stopped"):
+                stopped = growth_chains.skipped(outcome.get("restricted", False))
+            if outcome.get("code") == 11140:
+                ctx.restrict()
+            growth_tasks.record_result(self.CONFIG.get("audit_store"), source, "chain", code, outcome)
+            return {"task_code": code, "title": titles.get(code, code), **outcome}
         return GROWTH_JOBS.start(f"growth:{identity}", codes, run, meta={"account": identity, "kind": kind},
                                  label=lambda code: {"task_code": code, "title": titles.get(code, code)})
 
     @staticmethod
-    def _growth_task_list(ctx):
-        try:
-            return growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain)
-        except growth_tasks.Failure:
-            return None
+    def _growth_task_list(ctx, *, for_execution):
+        return growth_tasks.merged_tasks(ctx.token, ctx.uid, ctx.domain, for_execution=for_execution)
 
     def admin_growth_auto(self, identity, task_code):
         """Start one task chain manually, regardless of its automation switch."""
         if task_code not in growth_chains.RUNNERS:
             raise HTTPException(400, "该任务暂无自动链")
-        ctx = self._growth_chain_context(identity)
-        return self._start_growth_job(identity, ctx, [task_code], self._growth_task_list(ctx), "single")
+        job = GROWTH_JOBS.view(f"growth:{identity}")
+        if job and job["status"] == "running":
+            return job
+        ctx, tasks = self._growth_prepare(identity, "manual_single", [task_code])
+        return self._start_growth_job(identity, ctx, [task_code], tasks, "single")
 
     def admin_growth_auto_all(self, identity):
         """Start every task whose switch is on, or every open task when none is switched on.
 
         A manual run ignores the scheduled master switch.
         """
-        ctx = self._growth_chain_context(identity)
+        job = GROWTH_JOBS.view(f"growth:{identity}")
+        if job and job["status"] == "running":
+            return job
         state = self.CONFIG["control_store"].snapshot()["credentials"].get(identity, {}) or {}
         enabled = sorted(code for code, on in (state.get("growth_auto") or {}).items()
                          if on is True and code in growth_chains.RUNNERS)
-        tasks = self._growth_task_list(ctx)
+        ctx, tasks = self._growth_prepare(identity, "manual_batch", enabled)
         if not enabled:
-            if tasks is None:
-                raise HTTPException(502, "成长任务列表获取失败")
             enabled = [task["task_code"] for task in tasks if task["task_code"] in growth_chains.RUNNERS
                        and not task["claimed"] and not task["locked"]]
         return self._start_growth_job(identity, ctx, enabled, tasks, "all")

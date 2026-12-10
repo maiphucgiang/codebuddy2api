@@ -25,6 +25,7 @@ class BillingCatalogDecouplingTests(unittest.TestCase):
         self.enterContext(patch.object(converter, "_sync_usage", Mock()))
         self.enterContext(patch.object(converter.model_policy, "credential_auto_checkin", return_value=False))
         self.enterContext(patch.object(converter.model_policy, "credential_auto_travel", return_value=False))
+        self.enterContext(patch.object(converter.model_policy, "credential_auto_growth", return_value=False))
         self.cache = ModelCatalogCache(self.root / "models.json")
         self.models = [{"id": "paid-model", "supportsToolCall": True, "credits": "x1 credits"}]
 
@@ -85,9 +86,13 @@ class BillingCatalogDecouplingTests(unittest.TestCase):
 
     def test_domestic_billing_failure_keeps_account_eligible_without_balance(self):
         pool, ledger, entry = self.build("www.codebuddy.cn")
-        with patch.object(converter.credits_mod, "fetch_credits", side_effect=RuntimeError("billing down")), \
-             patch.object(converter.credits_mod, "fetch_model_scopes", return_value=self.catalog_fetch()):
+        with (patch.object(converter.credits_mod, "fetch_credits", side_effect=RuntimeError("billing down")) as billing,
+              patch.object(converter.credits_mod, "fetch_model_scopes", return_value=self.catalog_fetch()) as catalog,
+              patch("httpx.Client.send", side_effect=AssertionError("unexpected upstream request")) as send):
             self.run_cycle(pool, ledger)
+        send.assert_not_called()
+        billing.assert_called_once()
+        catalog.assert_called_once()
         self.assertTrue(pool._eligible(entry, "paid-model"))
 
     def test_intl_billing_failure_does_not_remove_paid_balance_gate(self):

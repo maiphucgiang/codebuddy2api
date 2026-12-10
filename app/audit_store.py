@@ -105,6 +105,37 @@ def safe_attempt(value: Any) -> dict:
     return result
 
 
+def safe_growth_result(value):
+    from .growth_tasks import KNOWN_TASK_CODES, MP_ONLY_CODES
+
+    code = value.get("task_code")
+    result = {"task_code": code if isinstance(code, str) and code in KNOWN_TASK_CODES | MP_ONLY_CODES else "other"}
+    for key, allowed in (("source", ("manual_single", "manual_batch", "manual_list", "scheduled", "sweep")),
+                         ("operation", ("chain", "list", "scan", "accept", "claim")),
+                         ("outcome", ("claimed", "already_claimed", "progressed", "pending", "skipped", "failed",
+                                      "accepted", "empty"))):
+        if value.get(key) in allowed:
+            result[key] = value[key]
+
+    def safe_int(n):
+        return type(n) is int and 0 <= n < 2**53
+
+    for key in ("before", "after"):
+        progress = value.get(key)
+        if not isinstance(progress, dict):
+            continue
+        current, target = progress.get("current"), progress.get("target")
+        if safe_int(current) and safe_int(target) and target > 0:
+            result[key] = {"current": current, "target": target}
+    if result.get("outcome") == "claimed":
+        for key in ("credit", "energy"):
+            if safe_int(value.get(key)):
+                result[key] = value[key]
+    if value.get("restricted") is True:
+        result["restricted"] = True
+    return result
+
+
 CREDIT_CHANGES = ("income", "consume", "expire", "adjust")
 
 
@@ -584,15 +615,20 @@ class AuditStore:
             state = db.execute("SELECT * FROM state").fetchone()
             if source.get("epoch", state["epoch"]) != state["epoch"]:
                 return {"ok": True, "recorded": False, "reason": "stale_epoch"}
-            event_id = safe_label(source.get("event_id", source.get("id"))) or uuid.uuid4().hex
+            event_id = None if action == "growth.result" else safe_label(source.get("event_id", source.get("id")))
+            event_id = event_id or uuid.uuid4().hex
             if not db.execute("INSERT OR IGNORE INTO ingest VALUES(?,?,?)", (event_id, kind, started_at)).rowcount:
                 return {"ok": True, "recorded": False, "reason": "duplicate"}
             if (started_at <= state["cleared_at"] or
                     source.get("detail_generation", state["detail_generation"]) != state["detail_generation"]):
                 return {"ok": True, "recorded": False, "reason": "details_cleared"}
+            if action == "growth.result":
+                clean = safe_growth_result(source)
+            else:
+                clean = safe_credit_change(source) if kind == "credit" else safe_attempt(source)
             data = {"id": event_id, "kind": kind, "action": safe_label(action),
                     "started_at": started_at,
-                    "details": safe_credit_change(source) if kind == "credit" else safe_attempt(source)}
+                    "details": clean}
             payload = json.dumps(data)
             db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (event_id, data["started_at"], kind, data["action"], payload, len(payload.encode()) + 128))
             self._prune()

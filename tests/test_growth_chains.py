@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # Allow direct exe
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -89,7 +89,7 @@ class BehaviorChainTests(ChainHarness):
 
     def test_rich_meow_posts_six_event_desktop_chain(self):
         result = self.run_chain("RichMeow_Chat")
-        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["outcome"], "pending")
         reports = [post for post in self.posts if post["path"] == "/v2/report"]
         self.assertEqual(len(reports), 1)
         events = reports[0]["body"]
@@ -115,7 +115,7 @@ class BehaviorChainTests(ChainHarness):
 
     def test_chat_5_reports_only_the_gap(self):
         result = self.run_chain("chat_5")
-        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["outcome"], "pending")
         reports = [post for post in self.posts if post["path"] == "/v2/report"]
         self.assertEqual(len(reports), 2)      # 3/5 → 补 2 条
         self.assertEqual(reports[0]["body"][0]["eventCode"], "chat_request_send")
@@ -133,7 +133,7 @@ class BehaviorChainTests(ChainHarness):
 
     def test_library_read_uses_web_shape_on_account_domain(self):
         result = self.run_chain("Library_read")
-        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["outcome"], "pending")
         report = [post for post in self.posts if post["path"] == "/v2/report"][0]
         self.assertEqual(report["host"], "www.workbuddy.cn")
         event = report["body"][0]
@@ -158,7 +158,7 @@ class BehaviorChainTests(ChainHarness):
 
         self.transport = reject_account_domain
         result = self.run_chain("RichMeow_Chat")
-        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["outcome"], "pending")
         fallback = [post for post in self.posts
                     if post["path"] == "/v2/report" and post["host"] == "copilot.tencent.com"]
         self.assertGreaterEqual(len(fallback), 1)
@@ -174,15 +174,140 @@ class OrchestrationTests(ChainHarness):
         self.tasks_table = [raw_task("RichMeow_Chat", accept="claimed")]
         result = self.run_chain("RichMeow_Chat")
         self.assertTrue(result["skipped"])
+        self.assertEqual(result.get("outcome"), "already_claimed")
         self.assertEqual([post for post in self.posts if post["path"] == "/v2/report"], [])
 
     def test_unknown_task_reports_missing(self):
         self.tasks_table = []
         result = self.run_chain("RichMeow_Chat")
         self.assertTrue(result["skipped"])
+        self.assertEqual(result.get("outcome"), "skipped")
         self.assertIn("没有此任务", result["message"])
 
-    def test_claimable_after_chain_auto_claims(self):
+    def test_skill_gate_never_calls_runner_or_paid_chat(self):
+        code = "skill_1"
+        for name, fields in (
+                ("locked", {"locked": True, "current": 1}),
+                ("claimed", {"accept_status": "claimed", "current": 1}),
+                ("unknown lock", {"locked": None}),
+                ("unknown state", {"accept_status": "unavailable", "current": 1}),
+                ("unknown target", {"target": 0}),
+                ("missing count", {"current": None}),
+                ("negative count", {"current": -1}),
+                ("boolean count", {"current": False}),
+                ("oversized count", {"current": 2**31}),
+                ("partial progress", {"current": 1, "progress": {"target": 1}}),
+                ("invalid progress", {"current": 1, "progress": {"current": "1", "target": 0}}),
+                ("status ahead", {"accept_status": "completed", "current": 0}),
+                ("ready", {"current": 1, "accept_status": "not_accepted"})):
+            runner = Mock(wraps=growth_chains.run_skill_1)
+            with (self.subTest(name=name), patch.dict(growth_chains.RUNNERS, {code: runner}),
+                  patch.object(growth_chains, "_real_chat", side_effect=AssertionError("unexpected paid chat")) as chat):
+                self.posts.clear()
+                result = self.run_chain(code, task_table=[{**raw_task(code), **fields}])
+                runner.assert_not_called()
+                chat.assert_not_called()
+                writes = [p["path"] for p in self.posts if p["method"] == "POST"]
+                self.assertEqual(writes, [f"/activity/growth/tasks/{code}/claim"] if name == "ready" else [])
+                self.assertEqual(bool(result.get("claimed")), name == "ready")
+
+    def test_post_action_claim_uses_new_state(self):
+        code = "automation_1"
+        for locked, already in ((True, False), (False, True), (False, False)):
+            def change_state(ctx, task):
+                self.tasks_table = [raw_task(code, current=1, locked=locked)]
+                return "测试占位"
+
+            with self.subTest(locked=locked, already=already), patch.dict(
+                    growth_chains.RUNNERS, {code: change_state}):
+                self.posts.clear()
+                result = self.run_chain(code, task_table=[raw_task(code)],
+                                        claims={code: {"already_claimed": already, "credit": 100}})
+                writes = [p["path"] for p in self.posts if p["method"] == "POST"]
+                self.assertEqual(writes, [] if locked else [f"/activity/growth/tasks/{code}/claim"])
+                self.assertEqual(bool(result.get("claimed")), not locked and not already)
+
+    def test_outcome_requires_comparable_observations(self):
+        code = "skill_1"
+        for current, target, expected in ((2, 4, "progressed"), (1, 4, "pending"), (0, 4, "pending"),
+                                          (2, 2, "pending"), (None, 4, "pending"), (None, None, "pending")):
+            def no_activity(ctx, task):
+                self.tasks_table = [] if target is None else [raw_task(code, current=current, target=target)]
+                return "untrusted provider text"
+
+            runner = Mock(side_effect=no_activity)
+            with self.subTest(current=current, target=target), patch.dict(growth_chains.RUNNERS, {code: runner}):
+                self.posts.clear()
+                result = self.run_chain(code, task_table=[raw_task(code, current=1, target=4)])
+                runner.assert_called_once()
+                self.assertEqual(result.get("outcome"), expected)
+                self.assertEqual(result["ok"], expected == "progressed")
+                self.assertEqual(result["before"], {"current": 1, "target": 4})
+                self.assertEqual(result["after"], None if current is None else {"current": current, "target": target})
+                self.assertNotIn("untrusted", str(result))
+                self.assertFalse(any(p["method"] == "POST" for p in self.posts))
+
+    def test_read_error_after_runner_is_not_replayed_or_published(self):
+        code = "skill_1"
+        ctx = growth_chains.Context(base="local", token="fixture", uid="fixture")
+        before = growth_tasks._parse_task(raw_task(code))
+        runner = Mock(return_value="no work")
+        for error in (httpx.ReadTimeout("private text"), growth_tasks.Failure("http", 503, message="private text")):
+            with self.subTest(error=type(error)), patch.dict(growth_chains.RUNNERS, {code: runner}), patch.object(
+                    growth_chains, "_read_task", side_effect=[before, error]) as read_task:
+                runner.reset_mock()
+                result = growth_chains.run(code, ctx)
+                runner.assert_called_once()
+                self.assertEqual(read_task.call_count, 2)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["outcome"], "pending")
+                self.assertIsNone(result["after"])
+                self.assertNotIn("private text", str(result))
+
+    def test_claim_requires_a_trustworthy_receipt(self):
+        code = "skill_1"
+        for receipt, expected in ((None, "pending"), ({}, "pending"), ({"already_claimed": False}, "pending"),
+                                  ({"already_claimed": "false", "credit": 4}, "pending"),
+                                  ({"credit": True}, "pending"), ({"credit": 4, "energy": -1}, "pending"),
+                                  ({"credit": 0, "energy": 0}, "claimed"), ({"energy": 2}, "claimed"),
+                                  ({"already_claimed": True}, "already_claimed")):
+            with self.subTest(receipt=receipt):
+                self.posts.clear()
+                result = self.run_chain(code, task_table=[raw_task(code, current=1)], claims={code: receipt})
+                self.assertEqual(result.get("outcome"), expected)
+                self.assertEqual(bool(result.get("claimed")), expected == "claimed")
+                self.assertEqual(result["ok"], expected != "pending")
+                self.assertEqual(len([p for p in self.posts if p["method"] == "POST"]), 1)
+
+    def test_restriction_after_runner_preserves_code_without_upstream_text(self):
+        code = "skill_1"
+        ctx = growth_chains.Context(base="local", token="fixture", uid="fixture")
+        runner = Mock()
+        error = growth_tasks.Failure("business", 200, 11140, "private restriction text")
+        with patch.dict(growth_chains.RUNNERS, {code: runner}), patch.object(
+                growth_chains, "_read_task", side_effect=[growth_tasks._parse_task(raw_task(code)), error]):
+            with self.assertRaises(growth_tasks.Failure) as raised:
+                growth_chains.run(code, ctx)
+        runner.assert_called_once()
+        self.assertEqual(raised.exception.details["code"], 11140)
+        self.assertNotIn("private restriction text", str(raised.exception))
+
+    def test_official_restriction_on_report_never_uses_fallback(self):
+        transport = self.transport
+
+        def deny(request):
+            response = transport(request)
+            if request.method == "POST":
+                return httpx.Response(403, json=envelope({}, code=11140))
+            return response
+
+        self.transport = deny
+        with self.assertRaises(growth_tasks.Failure) as error:
+            self.run_chain("RichMeow_Chat")
+        self.assertEqual(error.exception.details["code"], 11140)
+        self.assertEqual(len([p for p in self.posts if p["method"] == "POST"]), 1)
+
+    def test_claimable_task_uses_web_claim(self):
         self.tasks_table = [raw_task("automation_1", current=1, target=1)]
         result = self.run_chain("automation_1")
         self.assertTrue(result["ok"], result)
@@ -277,7 +402,7 @@ class MiniProgramTests(ChainHarness):
     def test_sequential_1_accepts_and_reports_mp_chat(self):
         self.tasks_table = self.mp_tasks()
         result = self.run_chain("Sequential_Tasks_1")
-        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["outcome"], "pending")
         accept = [post for post in self.posts if post["path"] == growth_tasks.ACCEPT_PATH]
         self.assertEqual(accept[-1]["headers"]["x-client-platform"], growth_tasks.MP_PLATFORM)
         report = [post for post in self.posts if post["path"] == "/v2/report"][-1]
@@ -286,6 +411,80 @@ class MiniProgramTests(ChainHarness):
         event = report["body"][0]
         self.assertEqual(event["eventCode"], "chat_request_send")
         self.assertEqual(event["platform"], "mini_program")
+
+    def test_accept_reread_is_authoritative(self):
+        code = "Sequential_Tasks_1"
+        transport = self.transport
+        for name, rows in (
+                ("missing", []),
+                ("locked", [raw_task(code, current=1, locked=True)]),
+                ("claimed", [raw_task(code, current=1, accept="claimed")]),
+                ("unknown target", [raw_task(code, current=1, target=0)]),
+                ("unknown count", [raw_task(code, current=False)]),
+                ("unknown status", [raw_task(code, current=1, accept="unavailable")]),
+                ("completed only", [raw_task(code, accept="completed")]),
+                ("ready", [raw_task(code, current=1, accept="not_accepted")])):
+            def change_on_accept(request):
+                response = transport(request)
+                if request.url.path == growth_tasks.ACCEPT_PATH:
+                    self.tasks_table = rows
+                return response
+
+            with self.subTest(name=name), patch.object(self, "transport", change_on_accept), patch.object(
+                    growth_chains, "_report_mp", side_effect=AssertionError("unexpected report")):
+                self.posts.clear()
+                result = self.run_chain(code, task_table=self.mp_tasks())
+                writes = [(p["path"], p["headers"]["x-client-platform"]) for p in self.posts if p["method"] == "POST"]
+                expected = [(growth_tasks.ACCEPT_PATH, growth_tasks.MP_PLATFORM)]
+                if name == "ready":
+                    expected.append((f"/activity/growth/tasks/{code}/claim", growth_tasks.MP_PLATFORM))
+                self.assertEqual(writes, expected)
+                self.assertEqual(bool(result.get("claimed")), name == "ready")
+
+    def test_mp_runner_claims_only_against_the_latest_target(self):
+        code = "Sequential_Tasks_1"
+        for target in (1, 2):
+            def update_progress(ctx, events):
+                self.tasks_table = [raw_task(code, current=1, target=target)]
+
+            with (self.subTest(target=target), patch.object(growth_chains, "_mini_chat_event", return_value={}),
+                  patch.object(growth_chains, "_report_mp", side_effect=update_progress) as provider):
+                self.posts.clear()
+                result = self.run_chain(code, task_table=[raw_task(code)])
+                provider.assert_called_once()
+                writes = [p["path"] for p in self.posts if p["method"] == "POST"]
+                self.assertEqual(writes, [f"/activity/growth/tasks/{code}/claim"] if target == 1 else [])
+                self.assertEqual(bool(result.get("claimed")), target == 1)
+
+    def test_missing_mp_task_does_not_claim_web_progress(self):
+        code = "Sequential_Tasks_1"
+        transport = self.transport
+
+        def web_only(request):
+            response = transport(request)
+            if request.method == "GET" and request.headers["x-client-platform"] == growth_tasks.MP_PLATFORM:
+                return httpx.Response(200, json=envelope({"tasks": []}))
+            return response
+
+        self.transport = web_only
+        self.run_chain(code, task_table=[raw_task(code, current=1)])
+        self.assertEqual([p["path"] for p in self.posts if p["method"] == "POST"], [])
+
+    def test_web_account_restriction_precedes_mp_claim(self):
+        code = "Sequential_Tasks_1"
+        transport = self.transport
+
+        def restricted(request):
+            if request.method == "GET" and request.headers["x-client-platform"] == growth_tasks.WEB_PLATFORM:
+                return httpx.Response(403, json=envelope({}, code=11140))
+            return transport(request)
+
+        self.transport = restricted
+        with self.assertRaises(growth_tasks.Failure) as error:
+            self.run_chain(code, task_table=[raw_task(code, current=1)])
+        self.assertEqual(error.exception.details["code"], 11140)
+        self.assertEqual(self.posts, [])
+
     def test_accept_not_registered_waits_for_next_round(self):
         self.tasks_table = self.mp_tasks()
         original = self.transport
@@ -299,7 +498,8 @@ class MiniProgramTests(ChainHarness):
 
         self.transport = stale_accept
         result = self.run_chain("Sequential_Tasks_1")
-        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["outcome"], "pending")
         self.assertIn("accept 未登记生效", result["message"])
         self.assertEqual([post for post in self.posts if post["path"] == "/v2/report"], [])
 

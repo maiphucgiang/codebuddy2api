@@ -3,12 +3,18 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
+import httpx
+from fastapi import HTTPException
 import converter
 from app import checkin, credits, daily_chat, growth_tasks, model_policy
 from app.control_store import ControlStore
+from app.gateway_management import Management
+from tests.test_growth_admin import finished_growth_job
 from tests import test_credential_actions as fixtures
 from tests.admin_session import credentials
 
@@ -203,6 +209,189 @@ class AutomationTests(unittest.TestCase):
         self.assertTrue(self.pool._index_cm[entry["cm"]]["auto_disabled"])
         self.assertFalse(model_policy.credential_enabled(converter.CONFIG, entry))
         balance.assert_not_called()
+
+    def test_busy_growth_credential_does_not_block_another_account(self):
+        a = self.entry["cm"]
+        b = self.entries["cn-work"]["cm"]
+        identity = self.entry["account_key"]
+
+        def manual_check():
+            try:
+                Management(converter)._growth_chain_context(identity)
+            except growth_tasks.AccessStopped as error:
+                return error.details["error_kind"]
+            return None
+
+        for name, method, check in (
+                ("outbound", "summary", lambda: self.pool.growth_block(a, a._generation)),
+                ("manual", "get_headers", manual_check)):
+            read = getattr(a, method)
+            entered, release = threading.Event(), threading.Event()
+
+            def busy_read(*args, **kwargs):
+                with a._lock:
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError("credential was not released")
+                    return read(*args, **kwargs)
+
+            with (self.subTest(entry=name), patch.object(a, method, side_effect=busy_read),
+                  ThreadPoolExecutor(2) as workers):
+                waiting = workers.submit(check)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    other = workers.submit(self.pool.growth_block, b, b._generation)
+                    self.assertIsNone(other.result(timeout=1))
+                    with self.pool._lock:
+                        self.pool.entry_for(a)["restricted"] = True
+                finally:
+                    release.set()
+                try:
+                    self.assertEqual(waiting.result(timeout=2), "restricted")
+                finally:
+                    with self.pool._lock:
+                        self.pool.entry_for(a)["restricted"] = False
+        self.assertFalse(self.requests)
+
+    def test_growth_context_rechecks_token_expiry_without_refresh(self):
+        cm = self.entry["cm"]
+        with patch.object(cm, "_is_expired", side_effect=[False, True]), patch.object(cm, "_refresh") as refresh:
+            with self.assertRaises(growth_tasks.AccessStopped):
+                Management(converter)._growth_chain_context(self.entry["account_key"])
+        refresh.assert_not_called()
+        self.assertFalse(self.requests)
+
+    def test_growth_guard_checks_expiry_at_final_authorization(self):
+        cm = self.entry["cm"]
+        now = [converter.time.time()]
+        read = cm.summary
+
+        def delayed_read():
+            summary = read()
+            now[0] = summary["token_expires_at"] / 1000 - 59
+            return summary
+
+        with patch.object(converter.time, "time", side_effect=lambda: now[0]), patch.object(cm, "summary", delayed_read):
+            self.assertEqual(self.pool.growth_block(cm, cm._generation), "unavailable")
+        self.assertFalse(self.requests)
+
+    def test_manual_growth_restriction_stops_batch_and_honors_generation(self):
+        management = Management(converter)
+        entry = self.entry
+        identity = entry["account_key"]
+        self.control.set_growth_auto(identity, {"skill_1": True, "chat_5": True})
+        for stale in (True, False):
+            posts = []
+
+            def restrict(client, token, uid, domain, method, path, **kwargs):
+                if method == "GET":
+                    return {"tasks": [{"task_code": code, "accept_status": "accepted", "locked": False,
+                                       "current": 1, "target": 1} for code in ("skill_1", "chat_5")]}
+                posts.append(path)
+                if stale:
+                    entry["cm"].invalidate()
+                raise growth_tasks.Failure("http", 403, 11140, "private-fixture-msg")
+
+            with self.subTest(stale=stale), patch.object(growth_tasks, "_growth_request", side_effect=restrict):
+                management.admin_growth_auto_all(identity)
+                job = finished_growth_job(identity)
+                self.assertEqual(len(posts), 1)
+                self.assertEqual([r["outcome"] for r in job["results"]], ["failed", "skipped"])
+                self.assertEqual(bool(self.pool._index_cm[entry["cm"]].get("restricted")), not stale)
+                self.assertNotIn("private-fixture-msg", str(job))
+        records = [r["details"] for r in self.audit.list_records("admin")["items"] if r["action"] == "growth.result"]
+        self.assertEqual(sorted(r["outcome"] for r in records), ["failed", "failed", "skipped", "skipped"])
+        self.assertTrue(all(r["source"] == "manual_batch" and r["restricted"] for r in records))
+
+    def test_manual_growth_restricted_list_never_starts_action(self):
+        identity = self.entry["account_key"]
+        with patch.object(growth_tasks, "list_tasks", side_effect=growth_tasks.Failure("http", 403, 11140)) as read:
+            with self.assertRaises(HTTPException) as error:
+                Management(converter).admin_growth_auto_all(identity)
+        self.assertEqual(error.exception.status_code, 403)
+        read.assert_called_once()
+        self.assertTrue(self.pool._index_cm[self.entry["cm"]]["restricted"])
+        row, = [r["details"] for r in self.audit.list_records("admin")["items"] if r["action"] == "growth.result"]
+        self.assertEqual((row["operation"], row["outcome"], row["restricted"]), ("list", "failed", True))
+
+    def test_hourly_chain_does_not_replay_an_unconfirmed_sweep_claim(self):
+        entry = self.entry
+        self.preference(entry, "auto_checkin", False)
+        self.preference(entry, "auto_travel", False)
+        self.control.set_growth_auto(entry["account_key"], {"skill_1": True})
+        task = growth_tasks._parse_task({"task_code": "skill_1", "current": 1, "target": 1,
+                                         "accept_status": "accepted", "locked": False})
+        with patch.object(growth_tasks, "list_tasks", return_value=[task]), patch.object(
+                growth_tasks, "claim_reward", side_effect=growth_tasks.Failure("claim_unconfirmed")) as claim:
+            self.periodic(entry)
+        claim.assert_called_once()
+        records = [r["details"] for r in self.audit.list_records("runtime")["items"] if r["action"] == "growth.result"]
+        self.assertEqual([(r["source"], r["outcome"]) for r in reversed(records)],
+                         [("sweep", "pending"), ("scheduled", "skipped")])
+
+    def test_hourly_growth_401_stops_account_sync_without_disabling_account(self):
+        entry = self.entry
+        identity = entry["account_key"]
+        self.control.set_auto_checkin(identity, False)
+        self.control.set_auto_travel(identity, False)
+        self.control.set_growth_auto(identity, {"skill_1": True})
+        with (patch.object(httpx.MockTransport, "handle_request", autospec=True,
+                           return_value=httpx.Response(401, json={})) as upstream,
+              patch.object(credits, "fetch_credits") as balance):
+            ref = converter._sync_credits(self.pool, self.ledger, entry, checkin=True, failed=set())
+        upstream.assert_called_once()
+        request = upstream.call_args.args[1]
+        self.assertEqual((request.method, request.url.path), ("GET", growth_tasks.TASKS_PATH))
+        balance.assert_not_called()
+        self.assertIsNone(ref)
+        self.assertFalse(self.pool.entry_for(entry["cm"]).get("restricted"))
+        reopened = ControlStore(self.root / "control.sqlite3")
+        self.addCleanup(reopened.close)
+        settings = reopened.snapshot()["credentials"][identity]
+        self.assertTrue(settings.get("enabled", True))
+        self.assertFalse(settings.get("auto_disabled"))
+
+    def test_hourly_growth_restriction_stops_chains_and_balance(self):
+        entry = self.entry
+        self.preference(entry, "auto_checkin", False)
+        self.preference(entry, "auto_travel", False)
+        self.control.set_growth_auto(entry["account_key"], {"chat_5": True, "skill_1": True})
+        with patch.object(growth_tasks, "list_tasks", return_value=[]), patch.object(
+                converter.growth_chains, "run", side_effect=growth_tasks.Failure("http", 403, 11140)) as run, patch.object(
+                credits, "fetch_credits") as balance:
+            converter._sync_credits(self.pool, self.ledger, entry, checkin=True, failed=set())
+        run.assert_called_once()
+        balance.assert_not_called()
+        self.assertTrue(self.pool._index_cm[entry["cm"]]["restricted"])
+        results = [r["details"] for r in self.audit.list_records("runtime")["items"] if r["action"] == "growth.result"]
+        self.assertEqual([(r["source"], r["outcome"]) for r in reversed(results)],
+                         [("sweep", "empty"), ("scheduled", "failed"), ("scheduled", "skipped")])
+
+    def test_disabled_lease_blocks_claim_after_list(self):
+        entry = self.entry
+        ctx = Management(converter)._growth_chain_context(entry["account_key"])
+
+        def read(ctx, code):
+            self.control.set_credential(entry["account_key"], False)
+            return growth_tasks._parse_task({"task_code": code, "current": 1, "target": 1,
+                                             "accept_status": "accepted", "locked": False})
+
+        with patch.object(converter.growth_chains, "_read_task", side_effect=read), patch.object(
+                growth_tasks.httpx.Client, "stream", side_effect=AssertionError("unexpected request")) as send:
+            result = converter.growth_chains.execute("skill_1", ctx)
+        send.assert_not_called()
+        self.assertEqual(result["outcome"], "skipped")
+
+    def test_rejected_token_stops_batch_without_official_restriction(self):
+        identity = self.entry["account_key"]
+        self.control.set_growth_auto(identity, {"skill_1": True, "chat_5": True})
+        with patch.object(growth_tasks, "list_tasks", side_effect=growth_tasks.Failure("http", 401)) as read, \
+                patch.object(Management, "_growth_task_list", return_value=[]):
+            Management(converter).admin_growth_auto_all(identity)
+            job = finished_growth_job(identity)
+        read.assert_called_once()
+        self.assertEqual([r["outcome"] for r in job["results"]], ["failed", "skipped"])
+        self.assertFalse(self.pool._index_cm[self.entry["cm"]].get("restricted"))
 
     def test_growth_exception_restriction_disables_account_and_skips_balance(self):
         entry = self.entry
