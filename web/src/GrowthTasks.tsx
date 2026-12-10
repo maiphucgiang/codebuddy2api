@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorMessage, list, object, text, type Credential, type RecordValue } from "./api";
 import { jobResponse, useJobPolling, type Job } from "./jobs";
+import { t } from "./i18n";
 import s from "./ui.module.scss";
 
 type GrowthTask = {
@@ -11,8 +12,8 @@ type GrowthTask = {
   energy: number;
   locked: boolean;
   accept_status: string;
-  target: number;
-  current: number;
+  target: number | null;
+  current: number | null;
   claimable: boolean;
   claimed: boolean;
   group: string;
@@ -60,17 +61,19 @@ export function describeGrowth(item: RecordValue): string {
   return `执行 ${text(item.title ?? item.task_code)}`;
 }
 
+const outcomes = ["claimed", "already_claimed", "progressed", "pending", "skipped", "failed"];
+
 function summary(job: Job): string {
-  const results = job.results;
-  if (!results.length) return "没有可执行的任务（均已领取或未解锁）";
-  if (job.meta.kind === "single") return text(results[0].message) || "已执行";
-  const failed = results.filter((row) => row.ok !== true);
-  return (
-    `已执行 ${results.length} 个任务，其中 ${results.filter((row) => row.claimed === true).length} 个领奖` +
-    (failed.length
-      ? `；未完成：${failed.map((row) => `${text(row.title ?? row.task_code)}（${text(row.message)}）`).join("，")}`
-      : "")
-  );
+  if (!job.results.length) return job.total === 0 ? t("growth.empty") : t("growth.pending");
+  return job.results
+    .map((row) => {
+      const outcome = outcomes.find((value) => value === row.outcome) ?? "pending";
+      return t("growth.result", {
+        title: text(row.title ?? row.task_code),
+        status: t(`growth.${outcome}`),
+      });
+    })
+    .join(t("growth.separator"));
 }
 
 /** 成长计划子栏：仅国内个人账号渲染（上游成长中心为个人 CN 专属）。 */
@@ -130,7 +133,7 @@ export function GrowthTasks({
     if (job.finished_at === seenFinish.current) return;
     const opened = seenFinish.current === undefined;
     seenFinish.current = job.finished_at;
-    setNotice(opened ? `上次执行：${summary(job)}` : summary(job));
+    setNotice(opened ? t("growth.lastRun", { summary: summary(job) }) : summary(job));
     if (!opened) void load();
   }, [job, load]);
 
@@ -238,9 +241,10 @@ export function GrowthTasks({
                 {task.title}
               </label>
               <span className={s.badge}>
-                {`${task.current}/${task.target || "—"}${
-                  task.credit || task.energy ? ` · +${task.credit}c +${task.energy}e` : ""
-                }`}
+                {task.current != null && task.target != null && task.target > 0
+                  ? `${task.current}/${task.target}`
+                  : t("growth.unknownProgress")}
+                {task.credit || task.energy ? ` · +${task.credit}c +${task.energy}e` : ""}
               </span>
               {/* 提示挂在外层：禁用按钮在部分浏览器不触发悬停提示。 */}
               <span

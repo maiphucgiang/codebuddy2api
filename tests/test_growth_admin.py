@@ -164,12 +164,14 @@ class GrowthManualRunTests(unittest.TestCase):
 
     def test_upstream_failure_is_reported_per_task(self):
         self.store.set_growth_auto("acct-c", {"chat_5": True, "skill_1": True})
-        outcomes = [growth_tasks.Failure("http", 502), {"ok": True, "message": "done"}]
+        outcomes = [growth_tasks.Failure("http", 502, message="private upstream text"), {"ok": True, "message": "done"}]
         with patch("app.growth_chains.run", side_effect=outcomes):
             self.management.admin_growth_auto_all("acct-c")
             job = self.finished("acct-c")
         self.assertEqual([item["ok"] for item in job["results"]], [False, True])
         self.assertIn("执行失败", job["results"][0]["message"])
+        self.assertEqual(job["results"][0].get("outcome"), "failed")
+        self.assertNotIn("private upstream text", str(job))
 
     def test_a_running_job_is_returned_instead_of_starting_another(self):
         started, gate = threading.Event(), threading.Event()

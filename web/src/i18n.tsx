@@ -5,6 +5,17 @@ export type Lang = "zh" | "en";
 // Variable keys; both languages ship fully loaded. zh defines the key set and
 // en is typed against it, so a key missing from either side fails type-checking.
 const zh = {
+  "growth.claimed": "本次已领取",
+  "growth.already_claimed": "此前已领取",
+  "growth.progressed": "进度增长",
+  "growth.pending": "待确认",
+  "growth.skipped": "已跳过",
+  "growth.failed": "执行失败",
+  "growth.result": "{title}：{status}",
+  "growth.separator": "；",
+  "growth.lastRun": "上次执行：{summary}",
+  "growth.empty": "没有可执行的任务（均已领取或未解锁）",
+  "growth.unknownProgress": "进度未知",
   "storage.title": "存储管理",
   "storage.desc": "日志库体积、归档、清理与压缩指引。",
   "storage.status": "存储状态",
@@ -657,6 +668,17 @@ const zh = {
 export type MessageKey = keyof typeof zh;
 
 const en: Record<MessageKey, string> = {
+  "growth.claimed": "Claimed this run",
+  "growth.already_claimed": "Previously claimed",
+  "growth.progressed": "Progress increased",
+  "growth.pending": "Unconfirmed",
+  "growth.skipped": "Skipped",
+  "growth.failed": "Failed",
+  "growth.result": "{title}: {status}",
+  "growth.separator": "; ",
+  "growth.lastRun": "Last run: {summary}",
+  "growth.empty": "No tasks available to run (already claimed or locked).",
+  "growth.unknownProgress": "Progress unknown",
   "storage.title": "Storage",
   "storage.desc": "Log database size, archiving, cleanup and compaction guide.",
   "storage.status": "Storage status",

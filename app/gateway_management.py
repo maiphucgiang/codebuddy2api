@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.staticfiles import StaticFiles
 
 from .background_jobs import JobBoard
-from . import (checkin, daily_chat, growth_chains, growth_events, growth_tasks, model_policy, model_rates,
+from . import (checkin, daily_chat, growth_chains, growth_tasks, model_policy, model_rates,
                output_probes, travel, trial_management)
 
 
@@ -246,8 +246,10 @@ class Management:
         """Upstream failures become a readable outcome instead of an opaque 400."""
         try:
             return growth_chains.run(code, ctx)
-        except (growth_tasks.Failure, growth_events.Failure) as error:
-            return {"ok": False, "message": f"执行失败：{error}"}
+        except Exception:
+            # The job board stores exception text unless the management boundary translates it.
+            return {"outcome": "failed", "ok": False, "claimed": False, "message": "成长任务执行失败",
+                    "before": None, "after": None}
 
     def _start_growth_job(self, identity, ctx, codes, tasks, kind):
         """Run task chains one by one in the background; the banner shows the current task."""
