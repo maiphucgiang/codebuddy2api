@@ -8,6 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
+import httpx
 from fastapi import HTTPException
 import converter
 from app import checkin, credits, daily_chat, growth_tasks, model_policy
@@ -327,6 +328,28 @@ class AutomationTests(unittest.TestCase):
         records = [r["details"] for r in self.audit.list_records("runtime")["items"] if r["action"] == "growth.result"]
         self.assertEqual([(r["source"], r["outcome"]) for r in reversed(records)],
                          [("sweep", "pending"), ("scheduled", "skipped")])
+
+    def test_hourly_growth_401_stops_account_sync_without_disabling_account(self):
+        entry = self.entry
+        identity = entry["account_key"]
+        self.control.set_auto_checkin(identity, False)
+        self.control.set_auto_travel(identity, False)
+        self.control.set_growth_auto(identity, {"skill_1": True})
+        with (patch.object(httpx.MockTransport, "handle_request", autospec=True,
+                           return_value=httpx.Response(401, json={})) as upstream,
+              patch.object(credits, "fetch_credits") as balance):
+            ref = converter._sync_credits(self.pool, self.ledger, entry, checkin=True, failed=set())
+        upstream.assert_called_once()
+        request = upstream.call_args.args[1]
+        self.assertEqual((request.method, request.url.path), ("GET", growth_tasks.TASKS_PATH))
+        balance.assert_not_called()
+        self.assertIsNone(ref)
+        self.assertFalse(self.pool.entry_for(entry["cm"]).get("restricted"))
+        reopened = ControlStore(self.root / "control.sqlite3")
+        self.addCleanup(reopened.close)
+        settings = reopened.snapshot()["credentials"][identity]
+        self.assertTrue(settings.get("enabled", True))
+        self.assertFalse(settings.get("auto_disabled"))
 
     def test_hourly_growth_restriction_stops_chains_and_balance(self):
         entry = self.entry
