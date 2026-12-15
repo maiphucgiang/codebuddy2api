@@ -86,8 +86,9 @@ def credential_enabled(config, entry, policy=None):
 
 
 def credential_auto_checkin(config, entry, policy=None):
-    """Check-in only earns credits, so every profile opts in unless the account turns it off."""
-    return _policy(config, policy)["credentials"].get(entry.get("account_key"), {}).get("auto_checkin", True)
+    """Personal accounts opt in unless the account turns check-in off; enterprise tenants stay out."""
+    default = entry.get("enterprise") is not True
+    return _policy(config, policy)["credentials"].get(entry.get("account_key"), {}).get("auto_checkin", default)
 
 
 def credential_auto_travel(config, entry, policy=None):

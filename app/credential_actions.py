@@ -187,7 +187,7 @@ def _one(gateway, pool, ledger, entry, action, *, automatic=False, consent_revis
                     "message": "今日已签到" if current else "凭证已变化，请刷新列表核验"}
         result = checkin.perform(gateway._bearer_token(headers),
             uid=headers.get("X-User-Id", ""), domain=headers.get("X-Domain", ""),
-            can_claim=lambda: pool.apply_if_current(cm, generation, lambda: None))
+            can_claim=lambda: pool.apply_if_current(cm, generation, lambda: None), key=entry.get("account_key") or cid)
         current = pool.apply_if_current(cm, generation, lambda: ledger.mark_checkin(
             cid, day, result["ok"], result.get("code"), result["message"], state=result["state"]))
         if not current:
