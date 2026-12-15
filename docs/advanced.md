@@ -149,7 +149,7 @@ Domestic and international CodeBuddy requests use standalone CLI 2.191.1. Domest
 
 ## Automation and rewards
 
-Automatic check-in and Buddy travel are per-account switches (WebUI credentials page): on by default for domestic personal accounts, off internationally, applied live without restart. The growth center is personal-only, so enterprise accounts never travel and no longer surface the upstream 403.
+Automatic check-in and Buddy travel are per-account switches (WebUI credentials page): check-in is on by default for every profile and travel is on by default for domestic personal accounts, applied live without restart. The growth center is personal-only, so enterprise accounts never travel and no longer surface the upstream 403.
 For domestic personal accounts, `auto_growth` defaults to on and enables an hourly scan that accepts open tasks and claims eligible rewards. Only tasks explicitly enabled in `growth_auto` run after the scan; these switches default to off. Manual **Run all** runs the selected tasks, or, if none are selected, all runnable tasks that are neither claimed nor locked. Each account has one manual job at a time; closing the drawer does not stop it.
 Growth-task model requests use the client identity supplied by the account headers; activity reports use separate templates.
 
