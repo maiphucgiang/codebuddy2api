@@ -1,4 +1,6 @@
 """Activity-gated check-in with safe status labels shared by manual and scheduled work."""
+import threading
+
 from . import credits
 
 MESSAGES = {
@@ -22,16 +24,28 @@ def normalize(result):
             "code": result.get("code"), "message": MESSAGES[state]}
 
 
-def perform(access_token, uid="", domain="", *, can_claim=lambda: True):
-    if not can_claim():
-        return normalize({"state": "cancelled"})
-    status = credits.fetch_checkin_status(access_token, uid=uid, domain=domain)
-    if status.get("state") != "available":
-        return normalize(status)
-    # A setting change, account disable or new credential generation during the query cancels the claim.
-    if not can_claim():
-        return normalize({"state": "cancelled"})
-    return normalize(credits.daily_checkin(access_token, uid=uid, domain=domain))
+_claim_locks = {}
+_claim_locks_guard = threading.Lock()
+
+
+def _claim_lock(key: str) -> threading.Lock:
+    # One lock per account keeps the registry bounded by the credential count.
+    with _claim_locks_guard:
+        return _claim_locks.setdefault(key, threading.Lock())
+
+
+def perform(access_token, uid="", domain="", *, can_claim=lambda: True, key=""):
+    """Query and claim under the account's lock, so a concurrent caller sees the first claim's result."""
+    with _claim_lock(key or f"{uid}@{domain}"):
+        if not can_claim():
+            return normalize({"state": "cancelled"})
+        status = credits.fetch_checkin_status(access_token, uid=uid, domain=domain)
+        if status.get("state") != "available":
+            return normalize(status)
+        # A setting change, account disable or new credential generation during the query cancels the claim.
+        if not can_claim():
+            return normalize({"state": "cancelled"})
+        return normalize(credits.daily_checkin(access_token, uid=uid, domain=domain))
 
 
 def view(record):

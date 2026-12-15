@@ -42,14 +42,22 @@ class AutomationTests(unittest.TestCase):
         with patch.object(credits, 'fetch_credits', return_value={'credits': 10, 'intl': entry['profile'].startswith('intl')}):
             return converter._sync_credits(self.pool, self.ledger, entry, checkin=True, failed=set())
 
-    def test_defaults_are_domestic_on_international_off(self):
+    def test_check_in_defaults_follow_personal_accounts_and_travel_stays_domestic(self):
+        self.add_account('enterprise-tenant', 'cn-cli', enterprise='fylzonuezfnk')
+        self.configure(profiles=('cn-cli', 'intl-work', 'enterprise-tenant'))
+        entry = self.entries['enterprise-tenant']
+        self.assertTrue(entry['enterprise'])
+        self.assertFalse(model_policy.credential_auto_checkin(converter.CONFIG, entry))
         rows = self.client.get('/admin/credentials').json()['credentials']
         for row in rows:
             domestic = row['profile'].startswith('cn-')
-            self.assertIs(row['auto_checkin'], domestic)
-            self.assertIs(row['auto_travel'], domestic)
-            self.assertIs(row['travel_supported'], domestic)
+            personal = row['name'] != 'enterprise-tenant.info'
+            self.assertIs(row['auto_checkin'], personal)
+            self.assertIs(row['auto_travel'], domestic and personal)
+            self.assertIs(row['travel_supported'], domestic and personal)
             self.assertEqual(row['checkin']['state'], 'unknown')
+        self.preference(entry, 'auto_checkin', True)
+        self.assertTrue(model_policy.credential_auto_checkin(converter.CONFIG, entry))
 
     def test_settings_persist_without_claiming_and_preserve_account_disable(self):
         entry = self.entries['intl-work']
@@ -72,9 +80,10 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(self.control.snapshot()['revision'], before)
         self.assertEqual(self.client.patch('/admin/credentials/unknown', json={'auto_checkin': True}).status_code, 404)
 
-    def test_international_can_enable_checkin_later_without_enabling_travel(self):
+    def test_international_check_in_switch_is_independent_of_travel(self):
         entry = self.entries['intl-work']
         with patch.object(credits, 'daily_checkin', return_value={'ok': True}) as claim:
+            self.preference(entry, 'auto_checkin', False)
             self.periodic(entry)
             self.status_query.assert_not_called()
             claim.assert_not_called()
@@ -538,6 +547,37 @@ class CheckinProtocolTests(unittest.TestCase):
             result = checkin.perform('synthetic')
             self.assertFalse(result['ok'])
             claim.assert_not_called()
+
+    def test_concurrent_check_ins_for_one_account_claim_once(self):
+        entered, release = threading.Event(), threading.Event()
+        statuses, claims = [], []
+
+        def status(*args, **kwargs):
+            statuses.append(threading.current_thread().name)
+            if len(statuses) == 1:
+                entered.set()
+                release.wait(5)
+            return {'state': 'already', 'already': True} if claims else {'state': 'available'}
+
+        def claim(*args, **kwargs):
+            claims.append(threading.current_thread().name)
+            return {'ok': True}
+
+        with patch.object(credits, 'fetch_checkin_status', side_effect=status), \
+                patch.object(credits, 'daily_checkin', side_effect=claim):
+            first = threading.Thread(target=checkin.perform, args=('synthetic',), kwargs={'key': 'account'})
+            first.start()
+            self.assertTrue(entered.wait(5))
+            second = threading.Thread(target=checkin.perform, args=('synthetic',), kwargs={'key': 'account'})
+            second.start()
+            second.join(0.2)
+            # The second caller waits for the first claim instead of querying alongside it.
+            self.assertEqual(len(statuses), 1)
+            release.set()
+            for thread in (first, second):
+                thread.join(5)
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(len(statuses), 2)
 
 if __name__ == '__main__':
     unittest.main()

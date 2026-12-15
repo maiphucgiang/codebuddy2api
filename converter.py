@@ -2123,7 +2123,7 @@ def _sync_credits(pool, ledger, entry, *, checkin, failed, expected_identity=Non
                 def can_claim():
                     return (model_policy.credential_auto_checkin(CONFIG, entry)
                             and pool.apply_if_current(cm, generation, lambda: None))
-                result = checkin_service.perform(token, uid=uid, domain=domain, can_claim=can_claim)
+                result = checkin_service.perform(token, uid=uid, domain=domain, can_claim=can_claim, key=identity)
                 if _sync_restriction(pool, ledger, entry, generation, "checkin", result):
                     return None
                 if result["state"] == "cancelled":

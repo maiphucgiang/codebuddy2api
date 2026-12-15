@@ -86,8 +86,8 @@ def credential_enabled(config, entry, policy=None):
 
 
 def credential_auto_checkin(config, entry, policy=None):
-    """International accounts opt in explicitly; the preference is independent of routing."""
-    default = entry.get("profile") in {"cn-cli", "cn-work"}
+    """Personal accounts opt in unless the account turns check-in off; enterprise tenants stay out."""
+    default = entry.get("enterprise") is not True
     return _policy(config, policy)["credentials"].get(entry.get("account_key"), {}).get("auto_checkin", default)
 
 

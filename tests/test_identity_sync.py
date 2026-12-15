@@ -92,10 +92,10 @@ class IdentitySyncTests(unittest.TestCase):
 
     def test_official_versions_and_private_data_are_profile_scoped(self):
         expected = {
-            "cn-cli": ("CLI/2.190.0 CodeBuddy/2.190.0", "2.190.0", "false", "2.190.0"),
-            "intl-cli": ("CLI/2.190.0 CodeBuddy/2.190.0", "2.190.0", "false", "2.190.0"),
-            "cn-work": ("WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", "5.12.3", "false", "5.12.3:2.181.0"),
-            "intl-work": ("WorkBuddy/5.12.4 WorkBuddy AI/5.12.4 CLI/2.181.0", "5.12.4", "true", "5.12.4:2.181.0"),
+            "cn-cli": ("CLI/2.191.1 CodeBuddy/2.191.1", "2.191.1", "false", "2.191.1"),
+            "intl-cli": ("CLI/2.191.1 CodeBuddy/2.191.1", "2.191.1", "false", "2.191.1"),
+            "cn-work": ("WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0", "5.13.1", "true", "5.13.1:2.185.0"),
+            "intl-work": ("WorkBuddy/5.12.5 WorkBuddy/5.12.5 CLI/2.181.0", "5.12.5", "true", "5.12.5:2.181.0"),
         }
         for profile, (user_agent, ide_version, private_data, revision) in expected.items():
             with self.subTest(profile=profile):
@@ -123,6 +123,11 @@ class IdentitySyncTests(unittest.TestCase):
                 self.assertEqual(headers["X-Private-Data"], expected)
                 self.assertEqual(headers["X-Enterprise-Id"], "tenant")
                 self.assertNotIn("X-Id-Source", headers)
+
+        for profile in ("cn-work", "intl-work"):
+            headers = client_profiles.credential_headers(
+                {"domain": DOMAINS[profile], "accessToken": "synthetic"}, {"uid": "A"})
+            self.assertEqual(headers["X-Private-Data"], "true", profile)
 
         payload = base64.urlsafe_b64encode(json.dumps({
             "id_source": "sso_login", "token_source": "qq"}).encode()).rstrip(b"=").decode()

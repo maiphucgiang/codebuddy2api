@@ -145,11 +145,11 @@ WebUI 系统设置可配置这两项；环境变量为 `CODEBUDDY2API_UPSTREAM_K
 scoped 模式可选传入 `X-Codebuddy-Session-ID`、`metadata.conversation_id` / `metadata.conversationId` 或顶层 `conversation_id` / `conversationId`。多处值须一致；冲突、非字符串、控制字符或超过 512 UTF-8 字节时返回 400。空值回退为协议适配后的指令与首条用户输入指纹，包含图片引用但不抓取 URL；缺少可靠输入时使用临时会话。无显式 ID 的相同输入仍无法区分；`user`、`metadata.user_id`、`prompt_cache_key` 不是会话 ID。原始标识不记录、不转发上游。
 
 设回 `legacy` 即恢复新请求的旧行为，在途请求保留入口模式。
-国内和国际 CodeBuddy 请求均使用独立 CLI 2.190.0。国内 WorkBuddy 5.12.3 和国际 WorkBuddy AI 5.12.4 均使用内嵌 CLI 2.181.0。CLI 均发送 `X-Agent-Runtime: other`，国际 WorkBuddy 发送 `local-agent`。国内 WorkBuddy 使用会话稳定的 UUIDv7 会话 ID、逐次请求／追踪头，并在 JSON 请求体达到 1024 字节时使用 gzip；CLI 与国际 WorkBuddy 保持原有 ID 关系，聊天 JSON 始终使用 gzip。国内 WorkBuddy 在响应开始前遇到 408/502/503/504 或建连失败时，以同账号和原 `X-Domain` 在 `wb.tencentbuddy.com` 重试一次；内容过滤、渠道和模型特定错误不触发域名回退；502/504 回退会记录可能重复计费警告。所有身份头均在本地生成，不读取硬件 ID。
+国内和国际 CodeBuddy 请求均使用独立 CLI 2.191.1。国内 WorkBuddy 5.13.1 使用内嵌 CLI 2.185.0，国际 WorkBuddy 5.12.5 使用内嵌 CLI 2.181.0。CLI 均发送 `X-Agent-Runtime: other`，国际 WorkBuddy 发送 `local-agent`。国内 WorkBuddy 使用会话稳定的 UUIDv7 会话 ID、逐次请求／追踪头，并在 JSON 请求体达到 1024 字节时使用 gzip；CLI 与国际 WorkBuddy 保持原有 ID 关系，聊天 JSON 始终使用 gzip。国内 WorkBuddy 在响应开始前遇到 408/502/503/504 或建连失败时，以同账号和原 `X-Domain` 在 `wb.tencentbuddy.com` 重试一次；内容过滤、渠道和模型特定错误不触发域名回退；502/504 回退会记录可能重复计费警告。所有身份头均在本地生成，不读取硬件 ID。
 
 ## 自动化与奖励
 
-自动签到与 Buddy 旅行是按账号设置的开关（WebUI 凭证页）：国内个人账号默认开启，国际默认关闭，保存即生效，无需重启。成长中心仅面向个人账号，企业账号不参与旅行（也不再显示上游 403）。
+自动签到与 Buddy 旅行是按账号设置的开关（WebUI 凭证页）：签到对所有画像的个人账号默认开启，旅行只对国内个人账号默认开启，保存即生效，无需重启。成长中心仅面向个人账号，企业账号不参与旅行（也不再显示上游 403）。
 
 国内个人账号默认开启 `auto_growth`，每小时扫描一次，接取开放的任务并领取已达标的奖励。扫描后只运行 `growth_auto` 明确勾选的任务，各项默认关闭。手动「全部执行」运行勾选项；没有勾选时，只运行未领、未锁定且有执行链的任务。每个账号同时只有一个手动任务批次，关闭抽屉不会中断执行。
 成长任务的模型请求沿用账号请求头中的客户端身份；活动上报使用独立模板。

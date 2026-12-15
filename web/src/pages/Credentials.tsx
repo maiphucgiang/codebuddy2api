@@ -1578,7 +1578,7 @@ export function Credentials() {
               <Panel title="自动任务与日常维护">
                 <div className={s.panelBody}>
                   <p className={s.storageSubtle}>
-                    自动任务按账号保存：国内默认签到后旅行，国际默认关闭。开关分别生效；余额同步不触发领取，关闭开关不撤回已发送的请求。
+                    自动任务按账号保存：个人账号默认签到，旅行只对国内个人账号默认开启。开关分别生效；余额同步不触发领取，关闭开关不撤回已发送的请求。
                   </p>
                   {renderAutomationPanel(liveDetail)}
                   <div className={s.rowActions}>
