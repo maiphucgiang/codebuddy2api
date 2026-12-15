@@ -161,11 +161,11 @@ class RegionRoutingTests(unittest.TestCase):
         self.assertEqual(request.headers["x-domain"], self.credentials[uid]["auth"]["domain"])
         self.assertEqual(request.headers["authorization"], "Bearer synthetic-access-" + uid)
         expected_private = "true" if request.headers.get("X-Enterprise-Id") else "false"
-        if profile in ("cn-cli", "cn-work"):
+        if profile == "cn-cli":
             self.assertEqual(request.headers["X-Private-Data"], expected_private, profile)
+        elif profile == "cn-work":
+            self.assertEqual(request.headers["X-Private-Data"], "true", profile)
         expected_identity = client_profiles.identity_headers(profile)
-        if profile == "cn-work":
-            expected_identity["X-Private-Data"] = expected_private
         for name, value in expected_identity.items():
             self.assertEqual(request.headers[name], value, (profile, name))
         self.assertEqual(request.headers["x-ide-type"],

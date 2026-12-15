@@ -42,11 +42,11 @@ class AutomationTests(unittest.TestCase):
         with patch.object(credits, 'fetch_credits', return_value={'credits': 10, 'intl': entry['profile'].startswith('intl')}):
             return converter._sync_credits(self.pool, self.ledger, entry, checkin=True, failed=set())
 
-    def test_defaults_are_domestic_on_international_off(self):
+    def test_check_in_defaults_on_and_travel_stays_domestic(self):
         rows = self.client.get('/admin/credentials').json()['credentials']
         for row in rows:
             domestic = row['profile'].startswith('cn-')
-            self.assertIs(row['auto_checkin'], domestic)
+            self.assertIs(row['auto_checkin'], True)
             self.assertIs(row['auto_travel'], domestic)
             self.assertIs(row['travel_supported'], domestic)
             self.assertEqual(row['checkin']['state'], 'unknown')
@@ -72,9 +72,10 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(self.control.snapshot()['revision'], before)
         self.assertEqual(self.client.patch('/admin/credentials/unknown', json={'auto_checkin': True}).status_code, 404)
 
-    def test_international_can_enable_checkin_later_without_enabling_travel(self):
+    def test_international_check_in_switch_is_independent_of_travel(self):
         entry = self.entries['intl-work']
         with patch.object(credits, 'daily_checkin', return_value={'ok': True}) as claim:
+            self.preference(entry, 'auto_checkin', False)
             self.periodic(entry)
             self.status_query.assert_not_called()
             claim.assert_not_called()
