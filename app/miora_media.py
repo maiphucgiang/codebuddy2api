@@ -361,6 +361,7 @@ class CapabilityCache:
         self._lock = threading.RLock()
         self._items: dict[str, tuple[float, dict]] = {}
         self._failures: dict[str, tuple[float, Exception]] = {}
+        self._locks: dict[str, threading.Lock] = {}
 
     def _now(self) -> float:
         return self._clock() if self._clock is not None else time.monotonic()
@@ -393,6 +394,15 @@ class CapabilityCache:
     def put_failure(self, key: str, error: Exception) -> None:
         with self._lock:
             self._failures[key] = (self._now(), error)
+
+    def lock_for(self, key: str) -> threading.Lock:
+        """Return the per-key lock used to keep a cold capability lookup single-flight."""
+        with self._lock:
+            lock = self._locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[key] = lock
+            return lock
 
     def clear(self) -> None:
         with self._lock:
@@ -690,6 +700,12 @@ def reference_max_bytes(info) -> int:
     return value if type(value) is int and value > 0 else DEFAULT_UPLOAD_MAX_BYTES
 
 
+def effective_max_n(info) -> int:
+    """Return the model's declared n cap, defaulting to one image when undeclared."""
+    value = (info or {}).get("max_n")
+    return value if type(value) is int and value >= 1 else 1
+
+
 def _format_ratio_number(value: float) -> str:
     if float(value).is_integer():
         return str(int(value))
@@ -799,7 +815,7 @@ def reference_params(info, references) -> list:
 
 def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution=None,
                           aspect_ratio=None, background=None, quality=None,
-                          references=None) -> dict:
+                          references=None, n=None) -> dict:
     """Shape and validate one Miora ``image.generate`` params object."""
     model_id = (info or {}).get("model_id") or "当前模型"
     if not model_supports_tool(info, tool):
@@ -817,6 +833,14 @@ def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution
         raise ValueError(f"prompt 长度超过上限 {media_generation.MAX_PROMPT_CHARS} 字符")
     if media_generation.has_control_chars(prompt):
         raise ValueError("prompt 包含无效控制字符")
+    if n is not None:
+        if type(n) is not int or n < 1:
+            raise ValueError("n 必须是正整数")
+        cap = effective_max_n(info)
+        if n > cap:
+            if cap == 1:
+                raise ValueError(f"模型 {model_id} 最多支持生成 1 张图片，n 必须为 1")
+            raise ValueError(f"模型 {model_id} 最多支持生成 {cap} 张图片，n 不能超过 {cap}")
 
     def clean_optional(value, field):
         if value is None:
@@ -889,6 +913,9 @@ def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution
 
     if quality is not None:
         params["quality"] = quality
+
+    if n is not None and n > 1:
+        params["n"] = n
 
     if references is not None:
         references = reference_params(info, references)

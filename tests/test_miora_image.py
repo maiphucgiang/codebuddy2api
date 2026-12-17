@@ -5,24 +5,30 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import asyncio
 import base64
+import concurrent.futures
 import copy
 import hashlib
 import json
 import os
+import socket
 import tempfile
+import threading
 import time
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpcore
 import httpx
 from fastapi.testclient import TestClient
 
 import converter
 from app import client_profiles, credits, media_generation, media_store, miora_media
 from app.control_store import ControlStore
+from app.inference_resources import RequestResources
 from tests import test_media_generation as media_tests
 from tests import test_region_routing as fixtures
 from tests.test_region_routing import DOMAINS, PROFILES, catalogs
@@ -59,6 +65,12 @@ class MioraFixture(unittest.TestCase):
         self.fixture_sequence = 0
         self.credentials = {}
         self.account_profiles = {}
+        self.dns_requests = []
+        self.dns_queue = []
+        self.dns_map = {}
+        self.async_client_calls = 0
+        self.pinned_transports = []
+        self.async_client_options = []
         for profile in PROFILES:
             self.add_account(profile, profile)
         transport = httpx.MockTransport(self.handle_upstream)
@@ -69,13 +81,33 @@ class MioraFixture(unittest.TestCase):
             return real_sync(*args, **kwargs)
 
         def async_client(*args, **kwargs):
+            self.async_client_calls += 1
+            options = dict(kwargs)
+            self.async_client_options.append(options)
+            provided = options.get("transport")
+            if isinstance(provided, httpx.AsyncHTTPTransport):
+                self.pinned_transports.append(provided)
             kwargs["transport"] = transport
             return real_async(*args, **kwargs)
 
         self.enterContext(patch.object(httpx, "Client", side_effect=sync_client))
         self.enterContext(patch.object(httpx, "AsyncClient", side_effect=async_client))
+        self.enterContext(patch.object(socket, "getaddrinfo", side_effect=self.fake_getaddrinfo))
         self.configure()
         self.client = self.enterContext(TestClient(converter.app))
+
+    def fake_getaddrinfo(self, host, port, *args, **kwargs):
+        self.dns_requests.append((host, port))
+        if self.dns_queue:
+            action = self.dns_queue.pop(0)
+            if isinstance(action, BaseException):
+                raise action
+            infos = action
+        else:
+            address = self.dns_map.get(str(host).lower().rstrip("."), "93.184.216.34")
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            infos = [(family, socket.SOCK_STREAM, 6, "", (address, int(port)))]
+        return infos
 
     def add_account(self, uid, profile, enterprise=""):
         now = time.time()
@@ -128,6 +160,11 @@ class MioraImageTests(MioraFixture):
         self.requests = []
         self.media_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = media_store.MediaStore(self.media_root)
+        self.caps_queue = []
+        self.capability_gate = None
+        self.capability_started = None
+        self.download_routes = {}
+        self.download_route_requests = []
         self.addCleanup(self.store.close)
         self.media_requests = []
         self.image_status = 200
@@ -243,11 +280,26 @@ class MioraImageTests(MioraFixture):
 
     def handle_upstream(self, request):
         path = request.url.path
+        route = self.download_routes.get((request.url.host, path))
+        if route is not None:
+            self.download_route_requests.append(request)
+            return route(request)
         if path == "/redirect.png" and request.url.host in fixtures.HOSTS.values():
             return httpx.Response(302, headers={"Location": "http://127.0.0.1/private.png"})
         if path == "/miora/v1/capabilities":
             self.capability_requests.append(request)
             self.assert_miora_account(request)
+            if self.capability_gate is not None:
+                if self.capability_started is not None:
+                    self.capability_started.set()
+                self.capability_gate.wait(2)
+            if self.caps_queue:
+                action = self.caps_queue.pop(0)
+                if isinstance(action, BaseException):
+                    raise action
+                status, payload, *rest = action
+                return httpx.Response(status, json=payload,
+                                      headers=rest[0] if rest else None)
             if self.caps_mode == "http_error":
                 return httpx.Response(self.caps_status, json={
                     "code": self.caps_status, "msg": "capabilities unavailable",
@@ -430,6 +482,283 @@ class MioraImageTests(MioraFixture):
         for bad in ([{}], [{"file_key": "  "}], ["", "fk_a"]):
             with self.assertRaises(ValueError):
                 miora_media.reference_params(info, bad)
+
+    def test_reference_dns_failure_is_rejected_without_request(self):
+        before_clients = self.async_client_calls
+        self.dns_queue = [socket.gaierror("synthetic dns failure")]
+        failed = self.client.post("/v1/images/edits", json={
+            "prompt": "edit", "images": [{"image_url": "https://missing.example/ref.png"}]})
+        self.assertEqual(failed.status_code, 400, failed.text)
+        self.assertIn("域名解析", failed.json()["error"]["message"])
+        self.assertEqual(self.async_client_calls, before_clients)
+        self.assertEqual(self.miora_upload_requests, [])
+        self.assertEqual(self.dns_requests[-1], ("missing.example", 443))
+        self.dns_queue = [[]]
+        empty = self.client.post("/v1/images/edits", json={
+            "prompt": "edit", "images": [{"image_url": "https://empty.example/ref.png"}]})
+        self.assertEqual(empty.status_code, 400, empty.text)
+        self.assertIn("域名解析", empty.json()["error"]["message"])
+        self.assertEqual(self.async_client_calls, before_clients)
+        self.assertEqual(self.miora_upload_requests, [])
+
+    def test_reference_dns_private_addresses_are_rejected_without_request(self):
+        before_clients = self.async_client_calls
+        self.dns_queue = [[(socket.AF_INET6, socket.SOCK_STREAM, 6, "",
+                            ("::ffff:127.0.0.1", 443))]]
+        mapped = self.client.post("/v1/images/edits", json={
+            "prompt": "edit", "images": [{"image_url": "https://nip.example/ref.png"}]})
+        self.assertEqual(mapped.status_code, 400, mapped.text)
+        self.assertIn("内网地址", mapped.json()["error"]["message"])
+        self.assertEqual(self.async_client_calls, before_clients)
+        # Every resolved address is checked, not only the first one.
+        self.dns_queue = [[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443)),
+        ]]
+        mixed = self.client.post("/v1/images/edits", json={
+            "prompt": "edit", "images": [{"image_url": "https://mixed.example/ref.png"}]})
+        self.assertEqual(mixed.status_code, 400, mixed.text)
+        self.assertIn("内网地址", mixed.json()["error"]["message"])
+        self.assertEqual(self.async_client_calls, before_clients)
+        self.assertEqual(self.miora_upload_requests, [])
+        self.assertEqual(self.download_route_requests, [])
+
+    def test_reference_dns_multicast_and_reserved_addresses_are_rejected(self):
+        before_clients = self.async_client_calls
+        for raw in ("224.0.0.1", "ff02::1", "64:ff9b::127.0.0.1"):
+            self.dns_queue = [[
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (raw, 443, 0, 0)),
+            ]]
+            result = self.client.post("/v1/images/edits", json={
+                "prompt": "edit",
+                "images": [{"image_url": "https://blocked.example/ref.png"}]})
+            self.assertEqual(result.status_code, 400, (raw, result.text))
+            self.assertIn("内网地址", result.json()["error"]["message"])
+        self.assertEqual(self.async_client_calls, before_clients)
+        self.assertEqual(self.miora_upload_requests, [])
+        self.assertEqual(self.download_route_requests, [])
+
+    def test_reference_download_shares_deadline_across_redirects(self):
+        clock = {"now": 100.0}
+        dns_timeouts, http_timeouts = [], []
+        info = miora_media.static_image_model_info("hy-image-3.5")
+        replies = [
+            (301, {"location": "https://second.example/final.png"}),
+            (200, {}),
+        ]
+
+        class FakeResponse:
+            def __init__(self, status, headers):
+                self.status_code = status
+                self.headers = headers
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, size):
+                yield PNG_BYTES
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                http_timeouts.append(kwargs["timeout"])
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                status, headers = replies.pop(0)
+                if status == 301:
+                    clock["now"] += 2.5
+                return FakeResponse(status, headers)
+
+        async def fake_resolve(host, port, timeout=None):
+            dns_timeouts.append(timeout)
+            return "93.184.216.34"
+
+        with patch.object(converter, "MEDIA_REFERENCE_TIMEOUT", 4.0), \
+                patch.object(converter.time, "monotonic", side_effect=lambda: clock["now"]), \
+                patch.object(converter, "_miora_resolve_reference_host",
+                             side_effect=fake_resolve), \
+                patch.object(converter, "_miora_reference_transport", return_value=object()), \
+                patch.object(converter.httpx, "AsyncClient", FakeClient):
+            data, mime_type = asyncio.run(converter._miora_reference_bytes(
+                "https://first.example/start.png", info, ""))
+        self.assertEqual(data, PNG_BYTES)
+        self.assertEqual(mime_type, "image/png")
+        self.assertEqual(dns_timeouts, [2.5, 1.5])
+        self.assertEqual(http_timeouts, [4.0, 1.5])
+
+    def test_reference_download_deadline_expires_between_hops(self):
+        clock = {"now": 200.0}
+        calls = []
+        info = miora_media.static_image_model_info("hy-image-3.5")
+        replies = [(301, {"location": "https://second.example/final.png"})]
+
+        class FakeResponse:
+            def __init__(self, status, headers):
+                self.status_code = status
+                self.headers = headers
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, size):
+                yield PNG_BYTES
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                calls.append(("client", kwargs["timeout"]))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                status, headers = replies.pop(0)
+                clock["now"] += 4.0
+                return FakeResponse(status, headers)
+
+        async def fake_resolve(host, port, timeout=None):
+            calls.append(("dns", timeout))
+            return "93.184.216.34"
+
+        with patch.object(converter, "MEDIA_REFERENCE_TIMEOUT", 3.0), \
+                patch.object(converter.time, "monotonic", side_effect=lambda: clock["now"]), \
+                patch.object(converter, "_miora_resolve_reference_host",
+                             side_effect=fake_resolve), \
+                patch.object(converter, "_miora_reference_transport", return_value=object()), \
+                patch.object(converter.httpx, "AsyncClient", FakeClient):
+            with self.assertRaises(converter.HTTPException) as caught:
+                asyncio.run(converter._miora_reference_bytes(
+                    "https://first.example/start.png", info, ""))
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("下载超时", caught.exception.detail["error"]["message"])
+        self.assertEqual(calls, [("dns", 2.5), ("client", 3.0)])
+
+    def test_reference_chunk_read_timeout_uses_shared_deadline(self):
+        info = miora_media.static_image_model_info("hy-image-3.5")
+        started = []
+
+        class SlowResponse:
+            status_code = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, size):
+                started.append(True)
+                await asyncio.sleep(1.0)
+                yield PNG_BYTES
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                self.timeout = kwargs["timeout"]
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                return SlowResponse()
+
+        async def fake_resolve(host, port, timeout=None):
+            return "93.184.216.34"
+
+        with patch.object(converter, "MEDIA_REFERENCE_TIMEOUT", 0.1), \
+                patch.object(converter, "_miora_resolve_reference_host",
+                             side_effect=fake_resolve), \
+                patch.object(converter, "_miora_reference_transport", return_value=object()), \
+                patch.object(converter.httpx, "AsyncClient", FakeClient):
+            with self.assertRaises(converter.HTTPException) as caught:
+                asyncio.run(converter._miora_reference_bytes(
+                    "https://slow.example/ref.png", info, ""))
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("下载超时", caught.exception.detail["error"]["message"])
+        self.assertTrue(started)
+
+    def test_reference_dns_resolves_once_and_pins_connection_ip(self):
+        self.dns_map = {"ref.example": "93.184.216.34"}
+        self.download_routes[("ref.example", "/ref.png")] = (
+            lambda request: httpx.Response(200, content=PNG_BYTES))
+        result = self.client.post("/v1/images/edits", json={
+            "prompt": "edit", "images": [{"image_url": "https://ref.example/ref.png"}]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.dns_requests, [("ref.example", 443)])
+        self.assertEqual(len(self.pinned_transports), 1)
+        transport = self.pinned_transports[0]
+        self.assertIsInstance(transport, httpx.AsyncHTTPTransport)
+        self.assertIsInstance(transport._pool, httpcore.AsyncConnectionPool)
+        backend = transport._pool._network_backend
+        self.assertIsInstance(backend, converter._MioraPinnedBackend)
+        self.assertEqual((backend.host, backend.address), ("ref.example", "93.184.216.34"))
+        pinned_options = [item for item in self.async_client_options
+                          if isinstance(item.get("transport"), httpx.AsyncHTTPTransport)]
+        self.assertEqual(len(pinned_options), 1)
+        self.assertFalse(pinned_options[0]["trust_env"])
+        # The HTTP layer receives the verified IP, never the hostname.
+        async def connect():
+            with patch.object(converter.httpcore.AnyIOBackend, "connect_tcp",
+                              new=AsyncMock(return_value="stream")) as connect_mock:
+                outcome = await backend.connect_tcp("ref.example", 443)
+                self.assertEqual(outcome, "stream")
+                self.assertEqual(connect_mock.await_args.args[0], "93.184.216.34")
+                with self.assertRaises(httpcore.ConnectError):
+                    await backend.connect_tcp("other.example", 443)
+        asyncio.run(connect())
+
+    def test_reference_redirect_re_resolves_and_pins_each_hop(self):
+        self.dns_map = {"first.example": "93.184.216.34", "second.example": "8.8.8.8"}
+        self.download_routes[("first.example", "/start.png")] = (
+            lambda request: httpx.Response(302, headers={
+                "Location": "https://second.example/final.png"}))
+        self.download_routes[("second.example", "/final.png")] = (
+            lambda request: httpx.Response(200, content=PNG_BYTES))
+        result = self.client.post("/v1/images/edits", json={
+            "prompt": "edit",
+            "images": [{"image_url": "https://first.example/start.png"}]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.dns_requests, [("first.example", 443), ("second.example", 443)])
+        self.assertEqual(len(self.pinned_transports), 2)
+        backends = [item._pool._network_backend for item in self.pinned_transports]
+        self.assertEqual([(item.host, item.address) for item in backends],
+                         [("first.example", "93.184.216.34"), ("second.example", "8.8.8.8")])
+        self.assertEqual([item.url.host for item in self.download_route_requests],
+                         ["first.example", "second.example"])
+        self.assertEqual(self.miora_upload_requests[-1][0].url.host, "copilot.tencent.com")
+
+    def test_reference_data_uri_scheme_is_case_insensitive(self):
+        upper = "DATA:image/png;base64," + base64.b64encode(PNG_BYTES).decode("ascii")
+        result = self.client.post("/v1/images/edits", json={
+            "prompt": "edit", "images": [{"image_url": upper}]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(len(self.miora_upload_requests), 1)
+        self.assertEqual(self.dns_requests, [])
+
+    def test_reference_invalid_port_is_rejected_without_dns(self):
+        self.dns_requests.clear()
+        for url in ("https://ref.example:99999/ref.png", "https://ref.example:0/ref.png"):
+            result = self.client.post("/v1/images/edits", json={
+                "prompt": "edit", "images": [{"image_url": url}]})
+            self.assertEqual(result.status_code, 400, result.text)
+            self.assertIn("端口", result.json()["error"]["message"])
+        self.assertEqual(self.dns_requests, [])
 
     def test_request_shaping_legacy_vs_capability_and_defaults(self):
         self.assertEqual(media_generation.DEFAULT_IMAGE_MODEL, "hy-image-3.5")
@@ -651,6 +980,133 @@ class MioraImageTests(MioraFixture):
                                  json={"model": "hy-image-3.5-preview", "prompt": "x"})
         self.assertEqual(third.status_code, 200, third.text)
         self.assertEqual(len(self.capability_requests), 3)
+
+    def test_capability_auth_failures_are_not_cached_and_recover_after_auth(self):
+        self.assertTrue(converter._miora_capability_failure_cacheable(
+            converter.UpstreamHTTPError(503, b'{"code":503,"msg":"down"}')))
+        self.assertFalse(converter._miora_capability_failure_cacheable(
+            converter.UpstreamHTTPError(401, b'{"code":401,"msg":"auth"}')))
+        self.assertFalse(converter._miora_capability_failure_cacheable(
+            converter.UpstreamHTTPError(403, b'{"code":403,"msg":"auth"}')))
+        self.assertFalse(converter._miora_capability_failure_cacheable(
+            converter.UpstreamHTTPError(403, b'{"code":11140,"msg":"restricted"}')))
+        self.caps_queue = [(401, {"code": 401, "msg": "token expired"})]
+        first = self.client.post("/v1/images/generations",
+                                 json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(first.status_code, 401, first.text)
+        self.assertEqual(len(self.capability_requests), 1)
+        cache = converter._miora_capability_cache()
+        key = converter._miora_cache_key("cn-cli", self.entries["cn-cli"]["cm"].get_headers())
+        self.assertIsNone(cache.get_failure(key))
+        cm = self.entries["cn-cli"]["cm"]
+        self.pool.clear_cooldowns(cm)
+        second = self.client.post("/v1/images/generations",
+                                  json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(len(self.capability_requests), 2)
+        self.assertEqual(len(self.miora_submit_requests), 1)
+
+    def test_cached_capability_failure_skips_health_and_preserves_error(self):
+        converter.CONFIG["miora_capability_cache"] = miora_media.CapabilityCache()
+        self.caps_mode = "http_error"
+        with patch.object(converter, "_miora_capability_error_health",
+                          wraps=converter._miora_capability_error_health) as health:
+            first = self.client.post("/v1/images/generations",
+                                     json={"model": "hy-image-3.5-preview", "prompt": "x"})
+            self.assertEqual(first.status_code, 503, first.text)
+            second = self.client.post("/v1/images/generations",
+                                      json={"model": "hy-image-3.5-preview", "prompt": "x"})
+            self.assertEqual(second.status_code, 503, second.text)
+            self.assertEqual(health.call_count, 1)
+        self.assertEqual(len(self.capability_requests), 1)
+        self.assertEqual(second.json()["error"]["upstream_code"], "CAP_DOWN")
+        self.assertIn("capabilities unavailable", second.json()["error"]["message"])
+
+    def test_capability_single_flight_on_cold_cache(self):
+        converter.CONFIG["miora_capability_cache"] = miora_media.CapabilityCache()
+        headers = self.entries["cn-cli"]["cm"].get_headers()
+        self.capability_gate = threading.Event()
+        self.capability_started = threading.Event()
+        try:
+            with patch.object(self, "assert_miora_account", lambda request: None):
+                with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    first = pool.submit(converter._fetch_miora_capabilities,
+                                        headers, "cn-cli", "")
+                    self.assertTrue(self.capability_started.wait(2))
+                    second = pool.submit(converter._fetch_miora_capabilities,
+                                         headers, "cn-cli", "")
+                    self.capability_gate.set()
+                    results = [first.result(timeout=5), second.result(timeout=5)]
+        finally:
+            self.capability_gate = None
+            self.capability_started = None
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(len(self.capability_requests), 1)
+
+    def test_capability_rate_limit_preserves_retry_after(self):
+        converter.CONFIG["miora_capability_cache"] = miora_media.CapabilityCache()
+        self.caps_queue = [(429, {"code": 429, "msg": "rate limited", "error_code": "RATE"},
+                            {"Retry-After": "12"})]
+        first = self.client.post("/v1/images/generations",
+                                 json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(first.status_code, 429, first.text)
+        self.assertEqual(first.headers.get("retry-after"), "12")
+        error = first.json()["error"]
+        self.assertEqual(error["upstream_code"], "RATE")
+        self.assertEqual(error["retry_after_seconds"], 12)
+        # The negative cache also preserves Retry-After and the original fields.
+        second = self.client.post("/v1/images/generations",
+                                  json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(second.status_code, 429, second.text)
+        self.assertEqual(second.headers.get("retry-after"), "12")
+        self.assertEqual(second.json()["error"]["retry_after_seconds"], 12)
+        self.assertEqual(second.json()["error"]["upstream_code"], "RATE")
+        self.assertEqual(len(self.capability_requests), 1)
+
+    def test_capability_credential_refresh_failure_is_503(self):
+        cm = self.entries["cn-cli"]["cm"]
+        with patch.object(cm, "get_headers", side_effect=RuntimeError("refresh failed")):
+            pooled = self.client.post("/v1/images/generations",
+                                      json={"model": "hy-image-3.5-preview", "prompt": "x"})
+            self.assertEqual(pooled.status_code, 503, pooled.text)
+            self.assertIn("令牌刷新失败", pooled.json()["error"]["message"])
+            self.assertEqual(self.capability_requests, [])
+            with patch.dict(converter.CONFIG, {"cred": cm, "cred_pool": None}):
+                single = self.client.post("/v1/images/generations",
+                                          json={"model": "hy-image-3.5-preview", "prompt": "x"})
+                self.assertEqual(single.status_code, 503, single.text)
+                self.assertIn("令牌刷新失败", single.json()["error"]["message"])
+        self.assertEqual(self.capability_requests, [])
+
+    def test_legacy_fallback_rejects_capability_only_params(self):
+        self.caps_mode = "http_error"
+        for field, value in (("resolution", "2K"), ("aspect_ratio", "16:9"),
+                             ("background", "transparent")):
+            before_media = len(self.media_requests)
+            result = self.client.post("/v1/images/generations", json={
+                "model": "hy-image-3.5", "prompt": "x", field: value})
+            self.assertEqual(result.status_code, 400, (field, result.text))
+            self.assertIn("resolution", result.json()["error"]["message"])
+            self.assertEqual(len(self.media_requests), before_media)
+        self.assertEqual(self.miora_submit_requests, [])
+
+    def test_dynamic_catalog_fallback_rejects_capability_only_params(self):
+        self.account_catalogs({"cn-cli": [fixtures.model("shared-model")]},
+                              serves={"cn-cli": [{"id": "future-image",
+                                                  "tags": ["text-to-image"]}]})
+        before_media = len(self.media_requests)
+        for field, value in (("resolution", "2K"), ("aspect_ratio", "16:9"),
+                             ("background", "transparent")):
+            result = self.client.post("/v1/images/generations", json={
+                "model": "future-image", "prompt": "x", field: value})
+            self.assertEqual(result.status_code, 400, (field, result.text))
+            self.assertEqual(len(self.media_requests), before_media)
+        self.assertEqual(self.miora_submit_requests, [])
+        # Without capability-only params the legacy fallback remains available.
+        ok = self.client.post("/v1/images/generations", json={
+            "model": "future-image", "prompt": "x"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(len(self.media_requests), before_media + 1)
 
     def test_capability_tool_support_is_required(self):
         self.configure_capability_model("hy-image-3.5-preview", supportedTools=["text_to_image"])
@@ -910,11 +1366,35 @@ class MioraImageTests(MioraFixture):
         self.assertEqual(cancel_body, {})
 
     def test_task_poll_error_cancels_and_never_regenerates(self):
-        self.poll_queue = [(500, {"code": 500, "msg": "poll exploded"})]
+        self.poll_queue = [(500, {"code": 500, "msg": "poll exploded"})] * 3
         result = self.client.post("/v1/images/generations", json={"prompt": "x"})
         self.assertEqual(result.status_code, 500, result.text)
         self.assertEqual(result.json()["error"]["message"], "poll exploded")
         self.assertEqual(len(self.miora_submit_requests), 1)
+        self.assertEqual(len(self.miora_batch_requests), 3)
+        self.assertEqual(len(self.miora_cancel_requests), 1)
+
+    def test_task_poll_transient_errors_recover_without_cancel(self):
+        self.poll_queue = [
+            httpx.ReadTimeout("synthetic timeout"),
+            (503, {"code": 503, "msg": "busy"}),
+            {"status": "succeeded",
+             "artifacts": [{"kind": "image", "url": f"{COS}/recovered.png"}]},
+        ]
+        result = self.client.post("/v1/images/generations", json={"prompt": "x"})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(len(self.miora_batch_requests), 3)
+        self.assertEqual(self.miora_cancel_requests, [])
+        self.assertTrue(any(call.args[0] == converter.MEDIA_MIORA_POLL_RETRY_DELAY
+                            for call in self.sleep.await_args_list))
+
+    def test_task_poll_permanent_business_error_cancels_immediately(self):
+        self.poll_queue = [(200, {"code": 12345, "msg": "account blocked",
+                                  "error_code": "ACCOUNT_BLOCKED"})]
+        result = self.client.post("/v1/images/generations", json={"prompt": "x"})
+        self.assertEqual(result.status_code, 502, result.text)
+        self.assertEqual(result.json()["error"]["upstream_code"], "ACCOUNT_BLOCKED")
+        self.assertEqual(len(self.miora_batch_requests), 1)
         self.assertEqual(len(self.miora_cancel_requests), 1)
 
     def test_task_idempotency_keys_are_unique_per_request(self):
@@ -1030,6 +1510,114 @@ class MioraImageTests(MioraFixture):
         self.assertEqual(error["retry_after_seconds"], 7)
         self.assertEqual(result.headers.get("retry-after"), "7")
 
+    def test_max_n_validation_and_forwards_n_with_multiple_artifacts(self):
+        info = copy.deepcopy(miora_media.static_image_model_info("hy-image-3.5"))
+        info["max_n"] = 2
+        self.assertEqual(miora_media.validate_image_params(
+            info, "x", tool="text_to_image", n=2), {"prompt": "x", "n": 2})
+        self.assertNotIn("n", miora_media.validate_image_params(
+            info, "x", tool="text_to_image", n=1))
+        with self.assertRaises(ValueError):
+            miora_media.validate_image_params(info, "x", tool="text_to_image", n=3)
+        with self.assertRaises(ValueError):
+            miora_media.validate_image_params(
+                miora_media.static_image_model_info("hy-image-3.5"), "x",
+                tool="text_to_image", n=2)
+        with self.assertRaises(ValueError):
+            miora_media.validate_image_params(
+                miora_media.static_image_model_info("kling-image-v4"), "x",
+                tool="text_to_image", n=2)
+        self.configure_capability_model("hy-image-3.5", maxN=2)
+        self.poll_queue = [{
+            "status": "succeeded",
+            "artifacts": [
+                {"kind": "image", "url": f"{COS}/first.png"},
+                {"kind": "image", "url": f"{COS}/second.png"},
+            ],
+            "billing": {"actual_credit": 2.5},
+        }]
+        result = self.client.post("/v1/images/generations",
+                                  json={"prompt": "x", "n": 2})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.miora_submit_requests[-1][1]["params"],
+                         {"prompt": "x", "n": 2})
+        self.assertEqual(len(result.json()["data"]), 2)
+        self.assertTrue(all("b64_json" in item for item in result.json()["data"]))
+        # kling declares max_n=1 and rejects n>1.
+        rejected = self.client.post("/v1/images/generations", json={
+            "model": "kling-image-v4", "prompt": "x", "n": 2})
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertEqual(len(self.miora_submit_requests), 1)
+
+    def test_miora_http_reuses_keepalive_client_when_enabled(self):
+        calls = []
+        created = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {}
+
+            async def aiter_bytes(self, chunk_size=0):
+                yield b'{"code":0,"data":{}}'
+
+        class StreamContext:
+            async def __aenter__(self):
+                return FakeResponse()
+
+            async def __aexit__(self, *args):
+                return False
+
+        class SharedClient:
+            def stream(self, method, url, **kwargs):
+                calls.append((method, url, kwargs))
+                return StreamContext()
+
+        class Clients:
+            def __init__(self, shared):
+                self.shared = shared
+
+            def get(self, url):
+                return self.shared
+
+        class FakeAsyncClient:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                calls.append((method, url, kwargs))
+                return StreamContext()
+
+        async def run(keepalive, shared):
+            token = converter.request_resources.set(RequestResources(clients=Clients(shared)))
+            try:
+                with patch.dict(converter.CONFIG, {"upstream_keepalive": keepalive}), \
+                        patch.object(converter.httpx, "AsyncClient", FakeAsyncClient):
+                    return await converter._miora_http(
+                        "GET", "https://copilot.tencent.com/miora/v1/capabilities",
+                        {"Authorization": "Bearer x", "X-Domain": "www.codebuddy.cn"},
+                        attempt_headers=False)
+            finally:
+                converter.request_resources.reset(token)
+
+        shared = SharedClient()
+        status, raw, _ = asyncio.run(run(True, shared))
+        self.assertEqual((status, raw), (200, b'{"code":0,"data":{}}'))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(created, [])
+        created.clear()
+        calls.clear()
+        status, _, _ = asyncio.run(run(False, shared))
+        self.assertEqual(status, 200)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(created), 1)
+        self.assertFalse(created[0]["follow_redirects"])
+
     def test_scoped_context_miora_requests_carry_attempt_headers(self):
         self.enterContext(patch.dict(converter.CONFIG, {"request_context_mode": "scoped"}))
         result = self.client.post("/v1/images/generations", json={"prompt": "x"})
@@ -1105,6 +1693,79 @@ class MioraPreviewContractTests(unittest.TestCase):
                                headers=headers, json={})
         self.assertEqual(cancelled.status_code, 200, cancelled.text)
         self.assertEqual(cancelled.json()["code"], 0)
+        state = upstream.states["aurora"]
+        remaining = sum(package.remaining for package in state.packages)
+        for _ in range(2):
+            polled = httpx.post("https://copilot.tencent.com/miora/v1/tasks/batch-get",
+                                headers=headers, json={"task_ids": [cancel_id]})
+            row = polled.json()["data"]["tasks"][0]
+            self.assertEqual(row["status"], "cancelled")
+            self.assertNotIn("billing", row)
+        self.assertEqual(sum(package.remaining for package in state.packages), remaining)
+        # Succeeded tasks stay terminal and do not charge again on later polls.
+        charged = sum(package.remaining for package in state.packages)
+        for _ in range(2):
+            repeat_done = httpx.post("https://copilot.tencent.com/miora/v1/tasks/batch-get",
+                                     headers=headers, json={"task_ids": [task_id]})
+            repeated = repeat_done.json()["data"]["tasks"][0]
+            self.assertEqual(repeated["status"], "succeeded")
+            self.assertEqual(repeated["billing"], {"actual_credit": 1.5})
+        self.assertEqual(sum(package.remaining for package in state.packages), charged)
+
+    def test_preview_task_n_returns_multiple_artifacts(self):
+        from preview import sandbox
+        from preview.upstream import Upstream
+        upstream = Upstream()
+        restore = sandbox.install(upstream)
+        self.addCleanup(restore)
+        headers = {"Authorization": "Bearer preview-aurora-0"}
+        submitted = httpx.post("https://copilot.tencent.com/miora/v1/tasks", headers={
+            **headers, "Idempotency-Key": "preview-n-two"}, json={
+                "capability": "image.generate", "model": "hy-image-3.5",
+                "params": {"prompt": "two cats", "n": 2}})
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        task_id = submitted.json()["data"]["task_id"]
+        done = httpx.post("https://copilot.tencent.com/miora/v1/tasks/batch-get",
+                          headers=headers, json={"task_ids": [task_id]})
+        self.assertEqual(done.status_code, 200, done.text)
+        task = done.json()["data"]["tasks"][0]
+        self.assertEqual(task["status"], "succeeded")
+        self.assertEqual(len(task["artifacts"]), 2)
+        self.assertEqual(len({item["url"] for item in task["artifacts"]}), 2)
+
+    def test_preview_international_account_capabilities_and_task_region(self):
+        from preview import sandbox
+        from preview.upstream import Upstream
+        upstream = Upstream()
+        restore = sandbox.install(upstream)
+        self.addCleanup(restore)
+        headers = {"Authorization": "Bearer preview-dune-0"}
+        caps = httpx.get("https://www.codebuddy.ai/miora/v1/capabilities", headers=headers)
+        self.assertEqual(caps.status_code, 200, caps.text)
+        row = caps.json()["data"]["capabilities"][0]
+        self.assertEqual(row["default_model"], "hy-image-3.5-f")
+        model_ids = {model["model_id"] for model in row["models"]}
+        self.assertIn("hy-image-3.5-f", model_ids)
+        self.assertIn("hy-image-3.5-official", model_ids)
+        self.assertNotIn("hy-image-3.5", model_ids)
+        head = {"Authorization": headers["Authorization"],
+                "Idempotency-Key": "preview-intl-image"}
+        submitted = httpx.post("https://www.codebuddy.ai/miora/v1/tasks", headers=head, json={
+            "capability": "image.generate", "model": "hy-image-3.5-f",
+            "params": {"prompt": "an intl cat", "resolution": "2K"}})
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        task_id = submitted.json()["data"]["task_id"]
+        done = httpx.post("https://www.codebuddy.ai/miora/v1/tasks/batch-get",
+                          headers=headers, json={"task_ids": [task_id]})
+        self.assertEqual(done.status_code, 200, done.text)
+        task = done.json()["data"]["tasks"][0]
+        self.assertEqual(task["status"], "succeeded")
+        self.assertEqual(task["artifacts"][0]["kind"], "image")
+        rejected = httpx.post("https://www.codebuddy.ai/miora/v1/tasks", headers=headers, json={
+            "capability": "image.generate", "model": "hy-image-3.5",
+            "params": {"prompt": "domestic only"}})
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertEqual(rejected.json()["code"], 10001)
 
 
 if __name__ == "__main__":
