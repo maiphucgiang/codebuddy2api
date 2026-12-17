@@ -446,6 +446,41 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(created["model"], "upstream")
         self.assertEqual(created["public_model"], "alias")
 
+    def test_v3_database_adds_backend_with_legacy_default_and_backfill(self):
+        self.store.close()
+        db = sqlite3.connect(self.store.path)
+        db.executescript("""
+            DROP TABLE tasks;
+            CREATE TABLE tasks(
+                task_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, profile TEXT NOT NULL,
+                model TEXT, created REAL NOT NULL, updated REAL NOT NULL, status TEXT NOT NULL,
+                media_id TEXT, error TEXT, credit REAL, public_model TEXT, api_key TEXT);
+            INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status)
+                VALUES('task_v3','acct','cn-cli','upstream',1,1,'queued');
+            PRAGMA user_version=3;
+        """)
+        db.commit()
+        db.close()
+        reopened = MediaStore(self.store.root)
+        self.addCleanup(reopened.close)
+        columns = {row[1] for row in reopened._db.execute("PRAGMA table_info(tasks)").fetchall()}
+        self.assertIn("backend", columns)
+        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0],
+                         media_store.SCHEMA_VERSION)
+        self.assertEqual(reopened.get_task("task_v3")["backend"], "legacy")
+        reopened._db.execute(
+            "INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status) "
+            "VALUES('task_default','acct','cn-cli','m',1,1,'queued')")
+        reopened._db.execute(
+            "INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status,backend) "
+            "VALUES('task_null','acct','cn-cli','m',1,1,'queued',NULL)")
+        reopened._db.execute(
+            "INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status,backend) "
+            "VALUES('task_empty','acct','cn-cli','m',1,1,'queued','')")
+        reopened._db.commit()
+        for task_id in ("task_default", "task_null", "task_empty"):
+            self.assertEqual(reopened.get_task(task_id)["backend"], "legacy", task_id)
+
     def test_video_task_api_key_roundtrip_and_filter(self):
         self.store.create_task("owned", "acct", "cn-cli", "m", api_key="k_owned")
         self.store.create_task("other", "acct", "cn-cli", "m", api_key="k_other")
@@ -464,7 +499,8 @@ class StoreTests(unittest.TestCase):
         columns = {row[1] for row in reopened._db.execute("PRAGMA table_info(tasks)").fetchall()}
         self.assertIn("api_key", columns)
         self.assertIsNone(reopened.create_task("legacy", "acct", "cn-cli", "m")["api_key"])
-        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0],
+                         media_store.SCHEMA_VERSION)
 
 
 class MediaRoutingTests(fixtures.RegionRoutingTests):

@@ -139,16 +139,18 @@ curl http://127.0.0.1:8787/v1/fetch -H "Authorization: Bearer YOUR_API_KEY" \
 
 ## 媒体生成
 
-图像与视频端点，上游为 `/v2/images/*` 与 `/v2/videos/*`；每次请求按上游积分计费。
+图像端点使用上游 `/v2/images/*`；视频端点对旧模型使用 `/v2/videos/*`，对能力清单声明的新模型使用 Miora 能力任务接口 `/miora/v1/*`。每次请求按上游积分计费。
 
 - `POST /v1/images/generations`：`{"prompt", "model?", "size?", "n?"（≤4）, "quality?", "response_format?"}` → `{"created", "data": [{url | b64_json, revised_prompt?}], "usage"?}`。prompt 原样下发，支持多行（≤32000 字符）；gemini 族忽略 `n` 与 `quality`，与官方 CLI 一致。
 - `POST /v1/images/edits`：OpenAI 风格 JSON：`{"prompt", "images": [{"image_url": "https://… | data:…"}], "model?", "size?", "input_fidelity?"}`；不支持 multipart。图片引用（含视频 `image_url`）最长 20 MiB 文本，可直接传 `data:` URI。
-- `POST /v1/videos`：`{"prompt?", "image_url?", "seconds?"（整数或数字字符串）, "resolution?"（"768P"|"2K"）, "aspect_ratio?", "enable_audio?", "model?"}` → `{"id", "object": "video", "status": "queued", …}`；用 `GET /v1/videos/{id}` 轮询，`GET /v1/videos/{id}/content` 获取完成的视频。
+- `POST /v1/videos`：`{"prompt?", "image_url?", "first_frame?", "last_frame?", "reference_images?", "reference_videos?", "reference_audios?", "audio?", "enable_audio?", "seconds?"（整数或数字字符串）, "resolution?", "aspect_ratio?", "model?"}` → `{"id", "object": "video", "status": "queued", …}`；用 `GET /v1/videos/{id}` 轮询，`GET /v1/videos/{id}/content` 获取完成的视频。
+- 能力视频模型通过上游 `GET /miora/v1/capabilities` 并发动态发现（按账号/产品缓存成功结果 60 秒，失败结果负缓存 20 秒，到期后重试），即使 `/v3/config` 目录没有列出，也会出现在 `/v1/models` 和 WebUI「模型路由」；模型列表与旧静态模型路径使用更短的有界等待，能力接口不可用时不会长时间阻塞。`minimax-video-h3` 等旧静态模型在能力清单未声明时继续走 `/v2/videos/*`；旧静态模型的能力查询失败不影响旧路径。
+- 能力模型下，`image_url` 映射为首帧。`first_frame`/`last_frame` 走首尾帧模式，`reference_images`/`reference_videos`/`reference_audios` 走参考模式，两者不能混用，`last_frame` 必须同时提供首帧。参考素材接受 `http(s)` 地址或 base64 `data:` URI，图片支持 `png`/`jpg`/`jpeg`/`webp`，视频支持 `mp4`/`mov`，音频支持 `mp3`/`wav`；远程下载会单次解析、DNS 失败关闭拒绝、拒绝非公网地址并按每一跳重定向固定已验证 IP，且受模型能力限制。`prompt`、`seconds`、`resolution`、`aspect_ratio`、`audio`（或 `enable_audio`）、数量、格式与字节上限都按模型声明的能力校验；省略的字段交给上游默认值。参考素材先经 `/miora/v1/uploads` 上传（未复用时会按签名 PUT），再带 `Idempotency-Key` 向 `/miora/v1/tasks` 提交一个任务。可能已被接受的任务提交（超时、5xx 或响应解析失败）绝不重放；只有提交前的确定性失败和明确的 401/403/429 拒绝沿用换号重试规则。
 - 图片默认保存到本地。未配置资源访问地址（`media_public_base_url`，WebUI「媒体生成」页）时返回 `b64_json`，不生成公开链接；显式 `response_format=b64_json` 则不保存图片。视频始终落盘。配置地址后可返回 `url` 和视频链接；资源经 `/v1/media/{images|videos}/{id}` 公开读取，带不可变缓存头。
 - 普通密钥只能轮询和获取自己创建的视频任务，其他密钥的任务 ID 与不存在一样返回 404。公开 `/v1/media/...` 地址依赖不可猜测的资源 ID，停用或删除创建密钥不会撤销资源，直到媒体 TTL 到期。
-- 默认模型按族固定：文生图 `hunyuan-image-v3.0`、图生图 `hunyuan-image-v2.0-general-edit`、视频 `minimax-video-h3`。媒体模型统一进入 `/v1/models` 和 WebUI「模型路由」，共用别名、启停与绑定规则；媒体模型打到聊天端点会被拒绝并指引到本节。
-- 按请求选号，仅限已实测可用的媒体产品（当前为 `cn-cli`），且余额为正。静态媒体模型即使不在账号目录中也由上游裁决权限；动态模型要求目录带对应媒体标签。被明确拒绝（401/403/429）时可按 failover 配置在允许范围内换号重试一次，但上游限制码不会重放，账号限制码会禁用该账号（与聊天接口一致），5xx 与超时一律不重放以避免重复扣费。视频任务始终绑定提交账号查询。
-- 多张图片并发下载，部分失败时返回成功的条目；全部失败才返回 502 且不残留已落盘文件。视频下载仅在签名失效（403/404/410）、类型被拒或超容量时永久失败，重复查询返回同一错误；其余失败（网络、超时、408/429/5xx、本地存储错误）任务保持进行中，进行中响应带 `message` 重试提示，下次查询重试。
+- 默认模型按族固定：文生图 `hunyuan-image-v3.0`、图生图 `hunyuan-image-v2.0-general-edit`、视频（省略 `model` 时）`minimax-video-h3`。媒体模型统一进入 `/v1/models` 和 WebUI「模型路由」，共用别名、启停与绑定规则；媒体模型打到聊天端点会被拒绝并指引到本节。
+- 按请求选号，仅限已实测可用的媒体产品（当前为 `cn-cli`），且余额为正。静态媒体模型即使不在账号目录中也由上游裁决权限；动态模型要求目录带对应媒体标签；能力视频模型由账号能力清单声明即可，不要求出现在 `/v3/config` 目录中，并按模型能力校验请求的模式与输入。被明确拒绝（401/403/429）时可按 failover 配置在允许范围内换号重试一次，但上游限制码不会重放，账号限制码会禁用该账号（与聊天接口一致），5xx、超时与提交响应解析失败一律不重放以避免重复扣费。视频任务始终绑定提交账号查询；能力任务通过 `/miora/v1/tasks/batch-get` 查询，`succeeded` 映射为 `completed`，`failed`/`cancelled` 映射为 `failed`，有限且非负的 `billing.actual_credit` 作为 `usage.credit` 返回。
+- 多张图片并发下载，部分失败时返回成功的条目；全部失败才返回 502 且不残留已落盘文件。视频下载仅在签名失效（403/404/410）、类型被拒或超容量时永久失败，重复查询返回同一错误；其余失败（网络、超时、408/429/5xx、本地存储错误）任务保持进行中，进行中响应带 `message` 重试提示，下次查询重试。能力视频成品还受 512 MiB 上限约束；能力任务超过 `media_video_timeout_s`（默认 1200 秒，范围 60–86400，环境变量 `CODEBUDDY2API_MEDIA_VIDEO_TIMEOUT_S`）仍进行中时，会在绑定账号上取消并标记失败（临时失败重试一次，取消结果写入任务错误与日志）。
 
 ## 值得了解的协议行为
 

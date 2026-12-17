@@ -241,6 +241,33 @@ describe("media page", () => {
     expect(screen.getAllByText("下载暂缓，查询时重试")).toHaveLength(1);
   });
 
+  it("edits the capability video timeout in media settings", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({
+      data: {
+        revision: 3,
+        items: [
+          { key: "media_public_base_url", value: "", locked: false },
+          { key: "media_max_total_mb", value: 1024, locked: false },
+          { key: "media_ttl_hours", value: 72, locked: false },
+          { key: "media_video_timeout_s", value: 1200, locked: false },
+        ],
+      },
+    } as never);
+    const patch = vi.spyOn(api, "patch").mockResolvedValue({ data: {} } as never);
+    render(<Media />);
+    fireEvent.click(screen.getByRole("button", { name: "媒体设置" }));
+    const input = (await screen.findByLabelText("视频任务超时（秒）")) as HTMLInputElement;
+    expect(input.value).toBe("1200");
+    expect(input).toHaveProperty("min", "60");
+    expect(input).toHaveProperty("max", "86400");
+    fireEvent.change(input, { target: { value: "600" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(patch).toHaveBeenCalled());
+    expect(
+      (patch.mock.calls[0]![1] as { values: Record<string, unknown> }).values.media_video_timeout_s,
+    ).toBe(600);
+  });
+
   it("keeps model management in model routing", () => {
     render(<Media />);
     expect(screen.queryByRole("tab", { name: "模型" })).toBeNull();

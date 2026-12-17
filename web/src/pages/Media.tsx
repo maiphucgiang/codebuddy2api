@@ -245,6 +245,7 @@ function MediaSettingsDrawer({ onClose, onSaved }: { onClose: () => void; onSave
     base: string;
     limit: number;
     ttl: number;
+    videoTimeout: number;
     locked: Set<string>;
   } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -263,6 +264,7 @@ function MediaSettingsDrawer({ onClose, onSaved }: { onClose: () => void; onSave
           base: text(find("media_public_base_url")?.value ?? ""),
           limit: number(find("media_max_total_mb")?.value) ?? 1024,
           ttl: number(find("media_ttl_hours")?.value) ?? 72,
+          videoTimeout: number(find("media_video_timeout_s")?.value) ?? 1200,
           locked: new Set(
             items
               .filter((item) => item.locked === true && typeof item.key === "string")
@@ -289,6 +291,7 @@ function MediaSettingsDrawer({ onClose, onSaved }: { onClose: () => void; onSave
       values.media_public_base_url = form.base.trim().replace(/\/+$/, "");
     if (!form.locked.has("media_max_total_mb")) values.media_max_total_mb = form.limit;
     if (!form.locked.has("media_ttl_hours")) values.media_ttl_hours = form.ttl;
+    if (!form.locked.has("media_video_timeout_s")) values.media_video_timeout_s = form.videoTimeout;
     setBusy(true);
     setError(null);
     void api
@@ -364,6 +367,19 @@ function MediaSettingsDrawer({ onClose, onSaved }: { onClose: () => void; onSave
             </Select>
           </label>
           {lockedNote("media_ttl_hours")}
+          <label className={s.field}>
+            {t("media.settings.videoTimeout")}
+            <input
+              type="number"
+              min={60}
+              max={86400}
+              value={form.videoTimeout}
+              disabled={busy || form.locked.has("media_video_timeout_s")}
+              onChange={(event) => setForm({ ...form, videoTimeout: Number(event.target.value) })}
+            />
+          </label>
+          <p className={s.note}>{t("media.settings.videoTimeoutHelp")}</p>
+          {lockedNote("media_video_timeout_s")}
           <p className={s.note}>{t("media.settings.note")}</p>
           <button className={s.primary} disabled={busy || invalid !== null}>
             {t("media.settings.save")}
