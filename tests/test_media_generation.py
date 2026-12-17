@@ -59,9 +59,11 @@ class ContractTests(unittest.TestCase):
         self.assertIn("image", media_generation.model_kinds("hunyuan-image-v3.0-art"))
         self.assertEqual(media_generation.model_kinds("minimax-video-h3"), ("video",))
         self.assertEqual(media_generation.model_kinds("glm-5.1"), ())
-        self.assertEqual(media_generation.DEFAULT_IMAGE_MODEL, "hunyuan-image-v3.0")
-        self.assertEqual(media_generation.DEFAULT_IMAGE_EDIT_MODEL, "hunyuan-image-v2.0-general-edit")
+        self.assertEqual(media_generation.DEFAULT_IMAGE_MODEL, "hy-image-3.5")
+        self.assertEqual(media_generation.DEFAULT_IMAGE_EDIT_MODEL, "hy-image-3.5")
         self.assertEqual(media_generation.DEFAULT_VIDEO_MODEL, "minimax-video-h3")
+        self.assertEqual(media_generation.model_kinds("hy-image-3.5-preview"), ("image", "edit"))
+        self.assertEqual(media_generation.catalog_kinds({"tags": ["text-to-image"]}), ("image",))
         self.assertEqual(media_generation.MEDIA_PROFILES, frozenset({"cn-cli"}))
 
     def test_catalog_kinds_exact_tags(self):
@@ -523,6 +525,7 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
         self.cos_handlers = []              # (suffix, status, content?) rules, first match wins.
         self.downloads = 0
         self.video_task_status = "completed"
+        self.capabilities_response = (404, {"code": 404, "msg": "capabilities unavailable"})
         self.enterContext(patch.dict(converter.CONFIG, {
             "media_store": self.store, "media_public_base_url": "",
             "media_max_total_mb": 1024, "media_ttl_hours": 72}))
@@ -545,6 +548,9 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
 
     def handle_upstream(self, request):
         path = request.url.path
+        if path == "/miora/v1/capabilities":
+            status, payload = self.capabilities_response
+            return httpx.Response(status, json=payload)
         if request.url.host == "cos.example":
             self.downloads += 1
             for suffix, status, *payload in self.cos_handlers:
@@ -859,6 +865,9 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
         result = self.client.post("/v1/images/generations", json={"prompt": "x"})
         self.assertEqual(result.status_code, 200, result.text)
         # Dynamic media models still require their exact account-catalog entry.
+        # Dynamic media models still require their exact account-catalog entry.
+        self.capabilities_response = (200, {"code": 0, "msg": "ok",
+                                            "data": {"capabilities": []}})
         missing = self.client.post("/v1/videos", json={
             "prompt": "x", "model": "custom-video-model", "seconds": 4})
         self.assertEqual(missing.status_code, 400)
@@ -869,6 +878,7 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
                                                   "tags": ["text-to-video"]}]})
         self.assertEqual(self.client.post("/v1/videos", json={"prompt": "x", "model": "custom-video-model",
                                                               "seconds": 4}).status_code, 200)
+        self.capabilities_response = (404, {"code": 404, "msg": "capabilities unavailable"})
         # Unsynced accounts also accept static media models.
         self.account_catalogs({"cn-cli": [fixtures.model("shared-model")]})
         self.assertEqual(self.client.post("/v1/images/generations", json={"prompt": "x"}).status_code, 200)
@@ -1298,10 +1308,14 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
         models = converter.media_model_details()
         by_id = {entry["id"]: entry for entry in models}
         self.assertEqual(by_id["hunyuan-image-v3.0"]["media_kinds"], ["image"])
-        self.assertEqual(by_id["hunyuan-image-v3.0"]["media_defaults"], ["image"])
+        self.assertEqual(by_id["hunyuan-image-v3.0"]["media_defaults"], [])
         self.assertEqual(by_id["hunyuan-image-v3.0"]["media_sources"], ["static"])
-        self.assertEqual(by_id["hunyuan-image-v2.0-general-edit"]["media_defaults"], ["edit"])
+        self.assertEqual(by_id["hunyuan-image-v2.0-general-edit"]["media_defaults"], [])
         self.assertEqual(by_id["minimax-video-h3"]["media_defaults"], ["video"])
+        self.assertEqual(by_id["hy-image-3.5"]["media_defaults"], ["image", "edit"])
+        self.assertEqual(by_id["hy-image-3.5-preview"]["media_kinds"], ["image", "edit"])
+        self.assertEqual(by_id["hy-image-3.5-f"]["media_kinds"], ["image", "edit"])
+        self.assertEqual(by_id["hy-image-3.5-official"]["media_kinds"], ["image", "edit"])
         self.assertNotIn("glm-5.1", by_id)
         public = {entry["id"]: entry for entry in converter.model_policy.public_details(converter)}
         self.assertEqual(public["hy-image-3.5"]["media_kinds"], ["image", "edit"])

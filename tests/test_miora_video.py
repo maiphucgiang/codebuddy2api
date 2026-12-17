@@ -1312,7 +1312,8 @@ class PreviewMioraTests(unittest.TestCase):
         base = "https://copilot.tencent.com/miora/v1"
         caps = httpx.get(base + "/capabilities", headers=self.headers)
         self.assertEqual(caps.status_code, 200, caps.text)
-        capability = caps.json()["data"]["capabilities"][0]
+        capability = next(item for item in caps.json()["data"]["capabilities"]
+                          if item.get("key") == "video.generate")
         self.assertEqual(capability["default_model"], "custom-model-happywan")
         self.assertEqual(len(capability["models"]), 8)
         upload = httpx.post(base + "/uploads", headers=self.headers, json={

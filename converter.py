@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 import base64
+import binascii
 
 import argparse
 import asyncio
 import getpass
 import weakref
 import hashlib
+import httpcore
+import ipaddress
 import itertools
 import json
 import math
@@ -17,6 +20,7 @@ import random
 import re
 import secrets
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -29,6 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote, urljoin
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -82,7 +87,7 @@ from app.credential_io import (CredentialFileError, read_import_file, atomic_wri
                                credential_file_lock)
 from app.upstream_io import (ChatSSEAccumulator, EmptyResponseError, SSEFormatError, StreamOutputBudget,
                              UpstreamHTTPError, UpstreamResponseError, open_backend_stream,
-                             parse_retry_after, read_bounded_error)
+                             parse_retry_after, read_bounded_error, read_bounded_sync_error)
 from app.inference_resources import (AccountCapacity, InferenceResourcesMiddleware, inference_lifespan,
                                      request_resources, release_credential)
 from app.request_context import SessionIdentifierError, build_attempt_headers, current_context, session_conversation_id
@@ -113,7 +118,7 @@ from app.site_routing import (INTERNATIONAL, PROFILE_ENDPOINTS, site_for_headers
                               refresh_url_for_auth, media_url_for_headers, embedding_url_for_headers,
                               paid_embedding_url_for_headers, rerank_url_for_headers)
 from app import dsml, hy4_markup, mcp_server, server_tools, web_fetch, web_search
-from app import media_generation, media_store, embeddings, rerank, miora, miora_video
+from app import media_generation, media_store, embeddings, rerank, miora, miora_video, miora_media
 from app.inbound_limits import anthropic_path
 from app.client_profiles import (cli_user_agent, credential_headers, credential_refresh_headers,
                                  catalog_cache_key, account_key, canonical_uid, enterprise_id_of,
@@ -3080,7 +3085,7 @@ CONFIG: dict = {"api_key": "", "cred": None, "log_path": None, "ledger": None,
                 "usage_snapshots": None,  # On-disk cache of the per-account snapshots
                 "credit_price_cny": None, "credit_price_usd": None, "usd_rate": None,
                 "desensitize": False, "no_compact": False, "keep_tool_metadata": False,
-                "prompt_mode": "empty"}  # None prices use module defaults.
+                "prompt_mode": "empty", "miora_capability_cache": None}  # None prices use module defaults.
 
 CONFIG.setdefault("model_route_groups", BUILTIN_MODEL_ROUTE_GROUPS)
 CONFIG.setdefault("model_route_aliases", {
@@ -5829,6 +5834,19 @@ MEDIA_MIORA_CANCEL_TIMEOUT = 30
 MEDIA_MIORA_CANCEL_RETRY_DELAY = 0.3
 MEDIA_MIORA_VIDEO_TIMEOUT_S = 1200
 MEDIA_DOWNLOAD_TIMEOUT = 120
+MEDIA_CAPABILITY_TIMEOUT = 15
+MEDIA_REFERENCE_TIMEOUT = 30
+MEDIA_REFERENCE_DNS_TIMEOUT = 2.5
+MEDIA_MIORA_UPLOAD_TIMEOUT = 60
+MEDIA_MIORA_SUBMIT_TIMEOUT = 60
+MEDIA_MIORA_POLL_TIMEOUT = 30
+MEDIA_MIORA_CANCEL_TIMEOUT = 10
+MEDIA_MIORA_RESPONSE_LIMIT = 1024 * 1024
+MEDIA_CAPABILITY_BODY_LIMIT = 4 * 1024 * 1024
+MEDIA_REFERENCE_MAX_REDIRECTS = 3
+MEDIA_MIORA_POLL_MAX_ATTEMPTS = 3
+MEDIA_MIORA_POLL_RETRY_DELAY = 0.5
+MIORA_IMAGE_TIMEOUT = miora_media.IMAGE_TIMEOUT_SECONDS
 _MEDIA_ID = re.compile(r"(img|vid)_[0-9a-f]{32}\Z")
 _MEDIA_PUBLIC_KINDS = {"image": "images", "video": "videos"}
 
@@ -6646,10 +6664,19 @@ async def _submit_miora_video(store, payload: dict, requested_model: str, model:
 
 
 async def _media_download_bytes(url: str, rid: str, *, max_bytes: int | None = None) -> bytes:
-    """Fetch one upstream resource into memory, bounded by the configured media quota."""
-    limit = _media_max_bytes()
-    if max_bytes is not None:
-        limit = min(limit, max_bytes)
+    """Fetch one upstream resource into memory, bounded by the media quota or a caller limit."""
+    quota = _media_max_bytes()
+    if max_bytes is None:
+        limit = quota
+        too_large = "单个资源超过媒体容量上限"
+    else:
+        caller_limit = max(1, int(max_bytes))
+        if caller_limit < quota:
+            limit = caller_limit
+            too_large = f"单个资源超过大小上限（{limit} 字节）"
+        else:
+            limit = quota
+            too_large = "单个资源超过媒体容量上限"
     data = bytearray()
     async with httpx.AsyncClient(timeout=MEDIA_DOWNLOAD_TIMEOUT, follow_redirects=True) as client:
         try:
@@ -6662,7 +6689,7 @@ async def _media_download_bytes(url: str, rid: str, *, max_bytes: int | None = N
                 async for chunk in response.aiter_bytes(64 * 1024):
                     data.extend(chunk)
                     if len(data) > limit:
-                        raise MediaDownloadError("单个资源超过媒体容量上限")
+                        raise MediaDownloadError(too_large)
         except httpx.InvalidURL:  # Not an HTTPError, and a malformed URL will not fix itself.
             raise MediaDownloadError("资源地址无效") from None
         except httpx.HTTPError as error:
@@ -6833,7 +6860,7 @@ def _media_optional_text(value, field: str, limit: int = media_generation.MAX_PR
     return value
 
 
-async def _media_image_item(item: dict, model, rid: str, *, persist: bool):
+async def _media_image_item(item: dict, model, rid: str, *, persist: bool, max_bytes=None):
     """Convert one upstream item; returns (payload, error)."""
     revised = {"revised_prompt": item["revised_prompt"]} if item.get("revised_prompt") else {}
     try:
@@ -6844,7 +6871,10 @@ async def _media_image_item(item: dict, model, rid: str, *, persist: bool):
                 if _media_base_url():
                     return {"url": _media_public_url(meta), **revised}, None
             return {"b64_json": item["b64_json"], **revised}, None
-        data = await _media_download_bytes(item["url"], rid)
+        if max_bytes is None:
+            data = await _media_download_bytes(item["url"], rid)
+        else:
+            data = await _media_download_bytes(item["url"], rid, max_bytes=max_bytes)
         if persist:
             meta = await _media_save("image", data, model=model, rid=rid)
             if _media_base_url():
@@ -6854,10 +6884,12 @@ async def _media_image_item(item: dict, model, rid: str, *, persist: bool):
         return None, str(error)
 
 
-async def _media_image_reply(items: list, model, rid: str, *, persist: bool) -> list:
+async def _media_image_reply(items: list, model, rid: str, *, persist: bool,
+                             max_bytes=None) -> list:
     """Download all image items concurrently; keep every success and fail only when none survive."""
     selected = items[:media_generation.MAX_IMAGE_ITEMS]
-    results = await asyncio.gather(*(_media_image_item(item, model, rid, persist=persist)
+    results = await asyncio.gather(*(_media_image_item(item, model, rid, persist=persist,
+                                                       max_bytes=max_bytes)
                                      for item in selected), return_exceptions=True)
     out, failures, first_error = [], 0, ""
     for result in results:
@@ -6882,6 +6914,1041 @@ async def _media_image_reply(items: list, model, rid: str, *, persist: bool) -> 
     return out
 
 
+class _MioraStageFailure(Exception):
+    """Pre-submit Miora failure carrying whether another account may be tried."""
+
+    def __init__(self, surface: HTTPException, *, replayable: bool = False, status=None):
+        self.surface = surface
+        self.replayable = replayable
+        self.status = status
+        super().__init__(surface.detail if isinstance(surface.detail, dict) else surface.detail)
+
+
+class _CachedCapabilityFailure(Exception):
+    """Capability failure returned from the negative cache without re-running health logic."""
+
+    def __init__(self, error):
+        self.error = error
+        super().__init__(str(error))
+
+
+def _miora_capability_cache():
+    cache = CONFIG.get("miora_capability_cache")
+    if not isinstance(cache, miora_media.CapabilityCache):
+        cache = miora_media.CapabilityCache()
+        CONFIG["miora_capability_cache"] = cache
+    return cache
+
+
+def _miora_attempt_headers(headers: dict) -> dict:
+    context = current_context()
+    if context is None:
+        return dict(headers)
+    attempt = context.start_attempt()
+    return context.attempt_headers(headers, attempt, profile=profile_for_headers(headers))
+
+
+def _miora_cache_key(profile: str, headers: dict) -> str:
+    identity = account_key(profile, headers.get("X-User-Id"), headers.get("X-Enterprise-Id"))
+    return f"{profile}:{identity}"
+
+
+def _miora_capability_failure_cacheable(error) -> bool:
+    """Only transient or non-auth capability failures may enter the negative cache."""
+    if isinstance(error, UpstreamHTTPError):
+        if error.status in (401, 403):
+            return False
+        code, _message, _body = _upstream_diagnostic(error.raw)
+        return str(code) not in NO_FAILOVER_UPSTREAM_CODES
+    if isinstance(error, miora_media.MioraUpstreamError):
+        if str(error.code) in ("401", "403"):
+            return False
+        return str(error.upstream_code) not in NO_FAILOVER_UPSTREAM_CODES
+    return True
+
+
+def _fetch_miora_capabilities(headers: dict, profile: str, rid: str = ""):
+    """GET capabilities for one account/profile with cached failures and single-flight."""
+    cache = _miora_capability_cache()
+    key = _miora_cache_key(profile, headers)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    with cache.lock_for(key):
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        backoff = cache.get_failure(key)
+        if backoff is not None:
+            if rid:
+                _log(f"[{rid}] Miora 能力目录退避中 | {profile} | {type(backoff).__name__}")
+            raise _CachedCapabilityFailure(backoff) from None
+        try:
+            url = media_url_for_headers(headers, miora_media.CAPABILITIES_PATH)
+            outgoing = _miora_attempt_headers(headers)
+            if not any(str(name).lower() == "accept" for name in outgoing):
+                outgoing["Accept"] = "application/json"
+            with httpx.Client(timeout=MEDIA_CAPABILITY_TIMEOUT) as client:
+                with client.stream("GET", url, headers=outgoing) as response:
+                    status = response.status_code
+                    response_headers = response.headers
+                    raw = read_bounded_sync_error(response, MEDIA_CAPABILITY_BODY_LIMIT)
+            if status != 200:
+                retry_after = parse_retry_after(response_headers.get("Retry-After"))
+                raise UpstreamHTTPError(status, raw, retry_after=retry_after)
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+            except (ValueError, UnicodeError, RecursionError):
+                raise ValueError("上游 Miora 能力目录返回无法解析的 JSON") from None
+            capabilities = miora_media.parse_capabilities(payload)
+        except (httpx.HTTPError, UpstreamResponseError, miora_media.MioraUpstreamError,
+                ValueError) as error:
+            if _miora_capability_failure_cacheable(error):
+                cache.put_failure(key, error)
+                if rid:
+                    _log(f"[{rid}] Miora 能力目录失败已退避 | {profile} | {type(error).__name__}")
+            elif rid:
+                _log(f"[{rid}] Miora 能力目录失败不缓存 | {profile} | {type(error).__name__}")
+            raise
+        cache.put(key, capabilities)
+        if rid:
+            _log(f"[{rid}] Miora 能力目录已缓存 | {profile} | capabilities={len(capabilities)}")
+        return capabilities
+
+def _miora_error_fields(raw: bytes) -> dict:
+    payload = None
+    if raw:
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace"))
+        except (ValueError, UnicodeError, RecursionError):
+            payload = None
+    code, message, _body = _diagnostic_from_payload(payload) \
+        if isinstance(payload, dict) else (None, None, None)
+    upstream_code = None
+    retryable = None
+    retry_after = None
+    request_id = None
+    if isinstance(payload, dict):
+        inner = payload.get("error")
+        for node in ([inner, payload] if isinstance(inner, dict) else [payload]):
+            for key in ("error_code", "code", "errCode"):
+                value = node.get(key)
+                if value not in (None, ""):
+                    upstream_code = value
+                    break
+            if upstream_code not in (None, ""):
+                break
+        if upstream_code in (None, ""):
+            upstream_code = code
+        if type(payload.get("retryable")) is bool:
+            retryable = payload["retryable"]
+        value = payload.get("retry_after_seconds")
+        if (not isinstance(value, bool) and isinstance(value, (int, float))
+                and math.isfinite(value) and value >= 0):
+            retry_after = float(value)
+        value = payload.get("requestId") or payload.get("request_id")
+        if isinstance(value, str) and value.strip():
+            request_id = value.strip()[:128]
+    if not message:
+        if isinstance(payload, dict):
+            inner = payload.get("error")
+            if isinstance(inner, dict):
+                value = inner.get("message") or inner.get("msg")
+                if isinstance(value, str) and value.strip():
+                    message = value.strip()[:500]
+        if not message and raw:
+            message = raw.decode("utf-8", "replace").strip()[:500]
+    return {"upstream_code": upstream_code, "message": message or "",
+            "retryable": retryable, "retry_after_seconds": retry_after,
+            "request_id": request_id}
+
+
+def _miora_http_error(raw: bytes, status: int, response_headers=None, *,
+                       retry_after=None) -> HTTPException:
+    fields = _miora_error_fields(raw)
+    message = fields["message"] or f"上游 Miora 接口返回 HTTP {status}"
+    if status == 429:
+        etype = "rate_limit_error"
+    elif 400 <= status < 500:
+        etype = "invalid_request_error"
+    else:
+        etype = "upstream_error"
+    detail = {"message": message, "type": etype}
+    if fields["upstream_code"] not in (None, ""):
+        detail["upstream_code"] = fields["upstream_code"]
+        detail["code"] = fields["upstream_code"]
+    else:
+        detail["code"] = status
+    if fields["retryable"] is not None:
+        detail["retryable"] = fields["retryable"]
+    delay = fields["retry_after_seconds"]
+    if delay is None and response_headers is not None:
+        parsed = parse_retry_after(response_headers.get("Retry-After"))
+        if parsed is not None:
+            delay = float(parsed)
+    if delay is None and retry_after is not None:
+        if (not isinstance(retry_after, bool)
+                and isinstance(retry_after, (int, float))
+                and math.isfinite(retry_after) and retry_after >= 0):
+            delay = float(retry_after)
+    if delay is not None:
+        detail["retry_after_seconds"] = delay
+    if fields["request_id"]:
+        detail["request_id"] = fields["request_id"]
+    headers = None
+    if delay is not None:
+        headers = {"Retry-After": str(max(1, int(math.ceil(delay))))}
+    surface = HTTPException(status_code=status, detail={"error": detail}, headers=headers)
+    surface._miora_http_error = True
+    upstream_code = fields["upstream_code"]
+    surface._miora_business_code = bool(
+        upstream_code not in (None, "") and str(upstream_code) != str(status))
+    return surface
+
+def _miora_business_error(error: miora_media.MioraUpstreamError) -> HTTPException:
+    upstream_code = error.upstream_code
+    detail = {
+        "message": f"上游 Miora 媒体接口返回错误 {upstream_code}：{error.message}",
+        "type": "upstream_error",
+        "upstream_code": upstream_code,
+        "code": upstream_code,
+    }
+    if error.retryable is not None:
+        detail["retryable"] = error.retryable
+    headers = None
+    if error.retry_after_seconds is not None:
+        detail["retry_after_seconds"] = error.retry_after_seconds
+        headers = {"Retry-After": str(max(1, int(math.ceil(error.retry_after_seconds))))}
+    surface = HTTPException(status_code=502, detail={"error": detail}, headers=headers)
+    surface._miora_business_error = True
+    return surface
+
+
+def _miora_capability_failure_surface(error, model: str) -> HTTPException:
+    if isinstance(error, _CachedCapabilityFailure):
+        error = error.error
+    if isinstance(error, UpstreamHTTPError):
+        return _miora_http_error(error.raw, error.status, retry_after=error.retry_after)
+    if isinstance(error, miora_media.MioraUpstreamError):
+        return _miora_business_error(error)
+    if isinstance(error, ValueError):
+        message = f"无法获取模型 {model} 的上游能力目录：{error}"
+    elif isinstance(error, httpx.HTTPError):
+        message = f"无法获取模型 {model} 的上游能力目录（{type(error).__name__}）"
+    else:
+        message = f"无法获取模型 {model} 的上游能力目录"
+    return HTTPException(status_code=502, detail={"error": {
+        "message": message, "type": "upstream_error", "code": "capability_unavailable"}})
+
+def _miora_tool_error(model: str, tool: str) -> HTTPException:
+    action = "图片编辑" if tool == miora_media.TOOL_EDIT_IMAGE else "文生图"
+    return HTTPException(status_code=400, detail={"error": {
+        "message": f"模型 {model} 不支持{action}",
+        "type": "invalid_request_error", "code": "model_tool_not_supported", "param": "model"}})
+
+
+def _miora_capability_missing(model: str) -> HTTPException:
+    return HTTPException(status_code=503, detail={"error": {
+        "message": f"当前账号的上游能力目录不提供模型 {model}",
+        "type": "service_unavailable", "code": "capability_model_unavailable"}})
+
+
+def _miora_capability_error_health(cred, error) -> bool:
+    """Record auth/restriction failures; return True when the account must not try legacy."""
+    if isinstance(error, _CachedCapabilityFailure):
+        return False
+    if isinstance(error, UpstreamHTTPError):
+        code, _message, body = _upstream_diagnostic(error.raw)
+        if _media_note_restriction(cred, code, body):
+            return True
+        if str(code) in NO_FAILOVER_UPSTREAM_CODES:
+            return True
+        if error.status == 401:
+            _note_cred_status(cred, 401, raw=error.raw)
+            return True
+        return False
+    if isinstance(error, miora_media.MioraUpstreamError):
+        if _media_note_restriction(cred, error.upstream_code, None):
+            return True
+        return str(error.upstream_code) in NO_FAILOVER_UPSTREAM_CODES
+    return False
+
+
+def _miora_capability_cred_for(model: str, tool: str, tried=(), *, rid: str = ""):
+    """Lease one media account whose capabilities serve this model and tool.
+
+    Legacy static and catalog models fall back to /v2/images when capability discovery
+    fails or does not advertise them; capability-only models require an advertised tool.
+    """
+    pool = CONFIG.get("cred_pool")
+    legacy_fallback = not media_generation.is_capability_only_model(model)
+    excluded = {_cred_manager(item) for item in tried}
+    capability_errors = []
+    credential_errors = []
+    unsupported_tool = False
+    missing_model = False
+
+    def inspect(cred, headers, profile):
+        nonlocal unsupported_tool, missing_model
+        try:
+            capabilities = _fetch_miora_capabilities(headers, profile, rid)
+            error = None
+        except (httpx.HTTPError, UpstreamResponseError, miora_media.MioraUpstreamError,
+                ValueError, _CachedCapabilityFailure) as caught:
+            capabilities, error = None, caught
+        if error is not None:
+            if not isinstance(error, _CachedCapabilityFailure) and \
+                    _miora_capability_error_health(cred, error):
+                capability_errors.append(error)
+                return None, None
+            if legacy_fallback:
+                return "legacy", None
+            capability_errors.append(error)
+            return None, None
+        info = miora_media.capability_model_info(capabilities, model)
+        if info is None:
+            if legacy_fallback:
+                return "legacy", None
+            missing_model = True
+            return None, None
+        if not miora_media.model_supports_tool(info, tool):
+            unsupported_tool = True
+            return None, None
+        return "capability", info
+
+    if pool is None:
+        cm = CONFIG.get("cred")
+        if cm is None or cm in excluded:
+            raise HTTPException(status_code=503, detail={"error": {
+                "message": "未找到可用的媒体生成凭证，请先在桌面端登录 CodeBuddy",
+                "type": "auth_error"}})
+        try:
+            with cm._lock:
+                headers = cm.get_headers()
+        except Exception:
+            raise HTTPException(status_code=503, detail={"error": {
+                "message": "媒体生成账号暂时不可用（令牌刷新失败或产品不符），请稍后重试",
+                "type": "service_unavailable"}}) from None
+        profile = profile_for_headers(headers)
+        if profile not in media_generation.MEDIA_PROFILES:
+            raise HTTPException(status_code=503, detail={"error": {
+                "message": "当前凭证产品不支持媒体生成", "type": "auth_error"}})
+        identity = account_key(profile, headers.get("X-User-Id"), headers.get("X-Enterprise-Id"))
+        entry = {"profile": profile, "account_key": identity}
+        if not model_policy.route_allowed(CONFIG, entry, model):
+            raise HTTPException(status_code=503, detail={"error": {
+                "message": "当前凭证不在媒体模型路由范围内", "type": "service_unavailable",
+                "code": "no_media_account"}})
+        _apply_session_headers(headers, profile, None, current_context())
+        route, info = inspect(cm, headers, profile)
+        if route is not None:
+            return cm, headers, info, route
+        if unsupported_tool:
+            raise _miora_tool_error(model, tool)
+        if capability_errors:
+            raise _miora_capability_failure_surface(capability_errors[-1], model)
+        raise _miora_capability_missing(model)
+
+    policy = model_policy.view(CONFIG)
+    with pool._lock:
+        candidates = [entry for entry in pool._entries
+                      if entry["cm"] not in excluded
+                      and _media_account_reason(entry, model, policy=policy) is None]
+    if not candidates:
+        raise HTTPException(status_code=503, detail={"error": {
+            "message": "没有符合媒体路由条件的账号（需产品支持、路由允许且有余额）",
+            "type": "service_unavailable", "code": "no_media_account"}})
+    busy = False
+    for entry in candidates:
+        cm = entry["cm"]
+        try:
+            with cm._lock:
+                headers = cm.get_headers()
+                generation = cm._generation
+        except Exception as error:
+            pool.cooldown(cm, reason=str(error), generation=cm._generation)
+            credential_errors.append(error)
+            continue
+        profile = profile_for_headers(headers)
+        if profile not in media_generation.MEDIA_PROFILES:
+            continue
+        lease = pool._capacity.acquire(pool._capacity_key(entry),
+                                       CONFIG.get("max_inflight_per_account", 0), cm, generation)
+        if lease is None:
+            busy = True
+            continue
+        resources = request_resources.get()
+        if resources is not None:
+            resources.add(lease)
+        try:
+            _apply_session_headers(headers, profile, None, current_context())
+            route, info = inspect(lease, headers, profile)
+            if route is not None:
+                return lease, headers, info, route
+        except BaseException:
+            release_credential(lease)
+            raise
+        release_credential(lease)
+    if unsupported_tool:
+        raise _miora_tool_error(model, tool)
+    if capability_errors:
+        raise _miora_capability_failure_surface(capability_errors[-1], model)
+    if missing_model:
+        raise _miora_capability_missing(model)
+    if busy:
+        raise HTTPException(status_code=503, headers={"Retry-After": "3"}, detail={"error": {
+            "message": "媒体生成账号在途名额已满，请稍后重试", "type": "service_unavailable",
+            "code": "credential_concurrency_limit"}})
+    raise HTTPException(status_code=503, detail={"error": {
+        "message": "媒体生成账号暂时不可用（令牌刷新失败或产品不符），请稍后重试",
+        "type": "service_unavailable"}})
+
+
+async def _miora_http(method: str, url: str, headers: dict, *, body=None, content=None,
+                      timeout: float = 60, raw_limit: int = MEDIA_MIORA_RESPONSE_LIMIT,
+                      extra_headers=None, attempt_headers: bool = True):
+    outgoing = _miora_attempt_headers(headers) if attempt_headers else dict(headers)
+    if extra_headers:
+        outgoing.update(extra_headers)
+    kwargs = {"headers": outgoing}
+    if body is not None:
+        kwargs["json"] = body
+    if content is not None:
+        kwargs["content"] = content
+    resources = request_resources.get()
+    shared = None
+    if resources is not None and CONFIG.get("upstream_keepalive") and resources.clients is not None:
+        shared = resources.clients.get(url)
+    if shared is not None:
+        async with shared.stream(method, url, timeout=timeout, **kwargs) as response:
+            raw = await read_bounded_error(response, raw_limit)
+            return response.status_code, raw, response.headers
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        async with client.stream(method, url, timeout=timeout, **kwargs) as response:
+            raw = await read_bounded_error(response, raw_limit)
+            return response.status_code, raw, response.headers
+
+
+def _miora_stage_response_failure(cred, status: int, raw: bytes, response_headers, *,
+                                  allow_replay: bool = True) -> _MioraStageFailure:
+    code, _message, error_body = _upstream_diagnostic(raw)
+    if not _media_note_restriction(cred, code, error_body) and status == 401:
+        _note_cred_status(cred, 401, raw=raw)
+    surface = _miora_http_error(raw, status, response_headers)
+    code_text = "" if code in (None, "") else str(code)
+    replayable = bool(allow_replay and status in (401, 403, 429)
+                      and code_text not in NO_FAILOVER_UPSTREAM_CODES)
+    return _MioraStageFailure(surface, replayable=replayable, status=status)
+
+
+def _miora_stage_business_failure(cred, error: miora_media.MioraUpstreamError,
+                                  raw: bytes) -> _MioraStageFailure:
+    _media_note_restriction(cred, error.upstream_code,
+                            _upstream_diagnostic(raw)[2] if raw else None)
+    return _MioraStageFailure(_miora_business_error(error), replayable=False, status=502)
+
+
+def _miora_stage_transport_failure(error, *, replayable: bool) -> _MioraStageFailure:
+    if isinstance(error, httpx.TimeoutException):
+        message = "上游 Miora 接口请求超时"
+    else:
+        message = f"上游 Miora 接口请求失败（{type(error).__name__}）"
+    surface = HTTPException(status_code=502, detail={"error": {
+        "message": message, "type": "upstream_error"}})
+    return _MioraStageFailure(surface,
+                              replayable=bool(replayable and isinstance(error, REPLAYABLE_TRANSPORT)),
+                              status=502)
+
+
+def _miora_reference_mime_error(info) -> HTTPException:
+    allowed = miora_media.reference_allowed_mimes(info)
+    if set(allowed) == set(miora_media.ALLOWED_REFERENCE_MIMES):
+        message = "参考图片仅支持 PNG/JPEG/WebP"
+    else:
+        message = "参考图片格式不符合模型要求"
+    return _media_bad_request(message)
+
+
+def _miora_normalize_host(value) -> str:
+    text = str(value).strip().rstrip(".").lower()
+    try:
+        return text.encode("idna").decode("ascii")
+    except UnicodeError:
+        return text
+
+
+class _MioraPinnedBackend(httpcore.AnyIOBackend):
+    """Connect only the verified address while httpcore keeps the original host/SNI."""
+
+    def __init__(self, host: str, address: str):
+        super().__init__()
+        self.host = _miora_normalize_host(host)
+        self.address = address
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ):
+        if _miora_normalize_host(host) != self.host:
+            raise httpcore.ConnectError("unexpected host for pinned reference download")
+        return await super().connect_tcp(
+            self.address,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
+def _miora_reference_target(url: str) -> tuple[str, int]:
+    """Parse one validated reference URL into its canonical host and explicit port."""
+    try:
+        parsed = httpx.URL(url)
+        parsed_port = parsed.port
+    except httpx.InvalidURL:
+        raise _media_bad_request("参考图片地址无效") from None
+    if parsed.scheme not in ("http", "https") or parsed.userinfo:
+        raise _media_bad_request("参考图片地址无效")
+    host = web_fetch.canonical_host(url)
+    if not host or not parsed.host or _miora_normalize_host(parsed.host) != host:
+        raise _media_bad_request("参考图片地址无效")
+    port = parsed_port if parsed_port is not None else (443 if parsed.scheme == "https" else 80)
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise _media_bad_request("参考图片地址端口无效")
+    return host, port
+
+
+def _miora_reference_timeout() -> HTTPException:
+    return _media_bad_request("参考图片下载超时")
+
+
+def _miora_reference_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _miora_reference_timeout()
+    return remaining
+
+
+async def _miora_resolve_reference_host(host: str, port: int,
+                                         timeout: float | None = None) -> str:
+    """Resolve and validate every address of one hop, returning the pinned connect IP."""
+    dns_timeout = (MEDIA_REFERENCE_DNS_TIMEOUT if timeout is None
+                   else max(0.0, min(float(timeout), MEDIA_REFERENCE_DNS_TIMEOUT)))
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM),
+            timeout=dns_timeout,
+        )
+    except asyncio.TimeoutError:
+        raise _media_bad_request("参考图片域名解析超时") from None
+    except Exception:
+        raise _media_bad_request("参考图片域名解析失败") from None
+    if not isinstance(infos, (list, tuple)) or not infos:
+        raise _media_bad_request("参考图片域名解析失败")
+    addresses = []
+    for info in infos:
+        try:
+            sockaddr = info[4]
+            raw_address = sockaddr[0]
+            if not isinstance(raw_address, str):
+                raise ValueError
+            address = ipaddress.ip_address(raw_address.split("%", 1)[0])
+        except (IndexError, TypeError, ValueError):
+            raise _media_bad_request("参考图片域名解析结果无效") from None
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        if not address.is_global or address.is_multicast or address.is_reserved:
+            raise _media_bad_request("参考图片域名解析到内网地址")
+        addresses.append(str(address))
+    if not addresses:
+        raise _media_bad_request("参考图片域名解析失败")
+    return addresses[0]
+
+
+def _miora_reference_transport(host: str, address: str) -> httpx.AsyncHTTPTransport:
+    """Build an HTTP transport pinned to one validated IP with normal TLS verification."""
+    ssl_context = httpx.create_ssl_context(verify=True, trust_env=False)
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport._pool = httpcore.AsyncConnectionPool(
+        ssl_context=ssl_context,
+        network_backend=_MioraPinnedBackend(host, address),
+        max_connections=1,
+        max_keepalive_connections=0,
+        keepalive_expiry=0.0,
+        http1=True,
+        http2=False,
+        retries=0,
+    )
+    return transport
+
+
+async def _miora_reference_bytes(image_url: str, info, rid: str):
+    """Decode or download one reference image with size, SSRF and format checks."""
+    max_bytes = miora_media.reference_max_bytes(info)
+    allowed_mimes = set(miora_media.reference_allowed_mimes(info))
+    url = image_url.strip()
+    if url[:5].lower() == "data:":
+        if len(url) > max_bytes * 2 + 4096:
+            raise _media_bad_request(f"参考图片超过大小上限（{max_bytes} 字节）")
+        head, separator, encoded = url.partition(",")
+        if not separator:
+            raise _media_bad_request("参考图片 data URI 格式无效")
+        metadata = head[5:]
+        parts = metadata.split(";")
+        if not parts or parts[-1].strip().lower() != "base64":
+            raise _media_bad_request("参考图片 data URI 仅支持 base64 编码")
+        declared = parts[0].strip().lower()
+        if declared == "image/jpg":
+            declared = "image/jpeg"
+        if declared not in allowed_mimes:
+            raise _miora_reference_mime_error(info)
+        compact = "".join(encoded.split())
+        if len(compact) > max_bytes * 2 + 16:
+            raise _media_bad_request(f"参考图片超过大小上限（{max_bytes} 字节）")
+        try:
+            data = base64.b64decode(compact, validate=True)
+        except (ValueError, binascii.Error):
+            raise _media_bad_request("参考图片 data URI base64 解码失败") from None
+        if len(data) > max_bytes:
+            raise _media_bad_request(f"参考图片超过大小上限（{max_bytes} 字节）")
+        if not data:
+            raise _media_bad_request("参考图片内容为空")
+        identified = media_store.sniff(data)
+        if identified is None or identified[1] not in allowed_mimes:
+            raise _miora_reference_mime_error(info)
+        if identified[1] != declared:
+            raise _media_bad_request("参考图片 data URI 声明的类型与实际格式不一致")
+        return data, identified[1]
+
+    try:
+        current = web_fetch.validate_url(url)
+    except ValueError as error:
+        raise _media_bad_request(f"参考图片地址无效：{error}") from None
+    data = None
+    redirects = 0
+    deadline = time.monotonic() + MEDIA_REFERENCE_TIMEOUT
+    while data is None:
+        _miora_reference_remaining(deadline)
+        if not re.fullmatch(r"https?://[^\s\x00-\x1f]{1,2048}", current, re.IGNORECASE):
+            raise _media_bad_request("参考图片地址无效")
+        host, port = _miora_reference_target(current)
+        dns_budget = min(_miora_reference_remaining(deadline), MEDIA_REFERENCE_DNS_TIMEOUT)
+        try:
+            address = await _miora_resolve_reference_host(host, port, timeout=dns_budget)
+        except HTTPException:
+            if time.monotonic() >= deadline:
+                raise _miora_reference_timeout() from None
+            raise
+        remaining = _miora_reference_remaining(deadline)
+        transport = _miora_reference_transport(host, address)
+        redirect_to = None
+        async with httpx.AsyncClient(timeout=remaining,
+                                     follow_redirects=False,
+                                     transport=transport,
+                                     trust_env=False) as client:
+            try:
+                async with client.stream("GET", current, headers={
+                        "Accept": "image/png,image/jpeg,image/webp"}) as response:
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location")
+                        if not location or redirects >= MEDIA_REFERENCE_MAX_REDIRECTS:
+                            raise _media_bad_request("参考图片重定向次数过多或缺少目标地址")
+                        try:
+                            redirect_to = web_fetch.validate_url(urljoin(current, location))
+                        except ValueError as error:
+                            raise _media_bad_request(f"参考图片地址无效：{error}") from None
+                        redirects += 1
+                    elif response.status_code != 200:
+                        raise HTTPException(status_code=502, detail={"error": {
+                            "message": f"参考图片下载失败（HTTP {response.status_code}）",
+                            "type": "upstream_error"}})
+                    else:
+                        chunks = bytearray()
+                        stream = response.aiter_bytes(64 * 1024).__aiter__()
+                        while True:
+                            remaining = _miora_reference_remaining(deadline)
+                            try:
+                                chunk = await asyncio.wait_for(
+                                    stream.__anext__(), timeout=remaining)
+                            except StopAsyncIteration:
+                                break
+                            except asyncio.TimeoutError:
+                                raise _miora_reference_timeout() from None
+                            _miora_reference_remaining(deadline)
+                            chunks.extend(chunk)
+                            if len(chunks) > max_bytes:
+                                raise _media_bad_request(
+                                    f"参考图片超过大小上限（{max_bytes} 字节）")
+                        data = bytes(chunks)
+            except httpx.InvalidURL:
+                raise _media_bad_request("参考图片地址无效") from None
+            except httpx.TimeoutException:
+                raise _miora_reference_timeout() from None
+            except httpx.HTTPError as error:
+                raise HTTPException(status_code=502, detail={"error": {
+                    "message": f"参考图片下载失败：{type(error).__name__}",
+                    "type": "upstream_error"}}) from None
+        if redirect_to is not None:
+            current = redirect_to
+    if not data:
+        raise _media_bad_request("参考图片内容为空")
+    identified = media_store.sniff(data)
+    if identified is None or identified[1] not in allowed_mimes:
+        raise _miora_reference_mime_error(info)
+    return data, identified[1]
+
+async def _miora_upload_reference(headers: dict, data: bytes, mime_type: str, rid: str,
+                                  cred):
+    digest = hashlib.sha256(data).hexdigest()
+    url = media_url_for_headers(headers, miora_media.UPLOADS_PATH)
+    try:
+        status, raw, response_headers = await _miora_http(
+            "POST", url, headers,
+            body={"mime_type": mime_type, "bytes": len(data), "sha256": digest},
+            timeout=MEDIA_MIORA_UPLOAD_TIMEOUT)
+    except httpx.HTTPError as error:
+        raise _miora_stage_transport_failure(error, replayable=True) from None
+    if status != 200:
+        raise _miora_stage_response_failure(cred, status, raw, response_headers)
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+        parsed = miora_media.parse_upload_reply(payload)
+    except miora_media.MioraUpstreamError as error:
+        raise _miora_stage_business_failure(cred, error, raw) from None
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
+            "message": f"上游 Miora 上传响应无效：{error}", "type": "upstream_error"}})) from None
+    if parsed["reused"]:
+        return {"file_key": parsed["file_key"]}
+    upload = parsed["upload"]
+    if not upload or not upload.get("url"):
+        raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
+            "message": "上游 Miora 上传响应缺少上传地址", "type": "upstream_error"}}))
+    try:
+        upload_url = web_fetch.validate_url(upload["url"])
+    except ValueError:
+        raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
+            "message": "上游 Miora 返回的上传地址无效", "type": "upstream_error"}})) from None
+    method = upload["method"]
+    if method not in ("PUT", "POST"):
+        raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
+            "message": f"上游 Miora 返回了不支持的上传方法 {method}", "type": "upstream_error"}}))
+    try:
+        put_status, _put_raw, _put_headers = await _miora_http(
+            method, upload_url, upload["headers"], content=data,
+            timeout=MEDIA_MIORA_UPLOAD_TIMEOUT, attempt_headers=False)
+    except httpx.HTTPError as error:
+        raise _miora_stage_transport_failure(error, replayable=True) from None
+    if not 200 <= put_status < 300:
+        raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
+            "message": f"参考图片上传失败（HTTP {put_status}）", "type": "upstream_error"}}))
+    return {"file_key": parsed["file_key"]}
+
+
+async def _miora_submit_task(headers: dict, model: str, params: dict, rid: str, cred):
+    url = media_url_for_headers(headers, miora_media.TASKS_PATH)
+    idempotency_key = uuid.uuid4().hex
+    try:
+        status, raw, response_headers = await _miora_http(
+            "POST", url, headers,
+            body={"capability": miora_media.CAPABILITY_IMAGE, "model": model, "params": params},
+            timeout=MEDIA_MIORA_SUBMIT_TIMEOUT,
+            extra_headers={"Idempotency-Key": idempotency_key})
+    except httpx.HTTPError as error:
+        raise _miora_stage_transport_failure(error, replayable=True) from None
+    if status != 200:
+        raise _miora_stage_response_failure(cred, status, raw, response_headers)
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+        return miora_media.parse_task_submit(payload)
+    except miora_media.MioraUpstreamError as error:
+        raise _miora_stage_business_failure(cred, error, raw) from None
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
+            "message": f"上游 Miora 任务响应无效：{error}", "type": "upstream_error"}})) from None
+
+
+async def _miora_batch_get(headers: dict, task_id: str, rid: str, cred) -> dict:
+    url = media_url_for_headers(headers, miora_media.TASKS_BATCH_PATH)
+    try:
+        status, raw, response_headers = await _miora_http(
+            "POST", url, headers, body={"task_ids": [task_id]},
+            timeout=MEDIA_MIORA_POLL_TIMEOUT)
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=502, detail={"error": {
+            "message": f"查询图像任务失败：{type(error).__name__}",
+            "type": "upstream_error"}}) from None
+    if status != 200:
+        code, _message, error_body = _upstream_diagnostic(raw)
+        if not _media_note_restriction(cred, code, error_body) and status == 401:
+            _note_cred_status(cred, 401, raw=raw)
+        raise _miora_http_error(raw, status, response_headers)
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+        tasks = miora_media.parse_task_batch(payload)
+    except miora_media.MioraUpstreamError as error:
+        _media_note_restriction(cred, error.upstream_code,
+                                _upstream_diagnostic(raw)[2] if raw else None)
+        raise _miora_business_error(error) from None
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise HTTPException(status_code=502, detail={"error": {
+            "message": f"上游 Miora 任务查询响应无效：{error}",
+            "type": "upstream_error"}}) from None
+    task = next((item for item in tasks if item.get("task_id") == task_id), None)
+    if task is None:
+        raise HTTPException(status_code=502, detail={"error": {
+            "message": f"上游 Miora 任务查询未返回任务 {task_id}",
+            "type": "upstream_error"}})
+    return task
+
+
+async def _miora_cancel_image_task(headers: dict, task_id: str, rid: str) -> None:
+    path = f"{miora_media.TASKS_PATH}/{quote(task_id, safe='')}/cancel"
+    url = media_url_for_headers(headers, path)
+    try:
+        status, _raw, _headers = await _miora_http(
+            "POST", url, headers, body={}, timeout=MEDIA_MIORA_CANCEL_TIMEOUT,
+            raw_limit=64 * 1024)
+        if status != 200:
+            _log(f"[{rid}] Miora 图像任务取消失败 | HTTP {status}")
+    except Exception as error:
+        _log(f"[{rid}] Miora 图像任务取消失败 | {type(error).__name__}")
+
+
+async def _miora_try_cancel(headers: dict, task_id: str, rid: str) -> None:
+    try:
+        await asyncio.wait_for(_miora_cancel_image_task(headers, task_id, rid),
+                               timeout=MEDIA_MIORA_CANCEL_TIMEOUT + 2)
+    except (Exception, asyncio.CancelledError):
+        pass
+
+
+async def _miora_sleep(delay: float) -> None:
+    await asyncio.sleep(delay)
+
+
+def _miora_poll_error_retryable(error: HTTPException) -> bool:
+    """Retry only transient poll failures; business and auth refusals stay deterministic."""
+    if getattr(error, "_miora_business_error", False):
+        return False
+    detail = error.detail.get("error") if isinstance(error.detail, dict) else None
+    if not isinstance(detail, dict):
+        return False
+    if getattr(error, "_miora_http_error", False):
+        if getattr(error, "_miora_business_code", False):
+            return False
+    elif detail.get("upstream_code") not in (None, ""):
+        return False
+    status = error.status_code
+    return status in (408, 429) or 500 <= status <= 599
+
+
+def _miora_poll_timeout_surface() -> HTTPException:
+    return HTTPException(status_code=504, detail={"error": {
+        "message": f"图像生成任务超时（{int(MIORA_IMAGE_TIMEOUT)} 秒）",
+        "type": "upstream_error", "code": "image_task_timeout"}})
+
+
+async def _miora_poll_image_task(headers: dict, submitted: dict, rid: str, cred) -> dict:
+    task = submitted
+    task_id = submitted["task_id"]
+    deadline = time.monotonic() + MIORA_IMAGE_TIMEOUT
+    polled = False
+    try:
+        while True:
+            status = task.get("status")
+            terminal = miora_media.task_is_terminal(task)
+            if terminal and not (status == "succeeded" and not task.get("artifacts") and not polled):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                await _miora_try_cancel(headers, task_id, rid)
+                raise _miora_poll_timeout_surface()
+            await _miora_sleep(min(miora_media.poll_delay_seconds(task), remaining))
+            if time.monotonic() >= deadline:
+                await _miora_try_cancel(headers, task_id, rid)
+                raise _miora_poll_timeout_surface()
+            attempts = MEDIA_MIORA_POLL_MAX_ATTEMPTS
+            while True:
+                try:
+                    task = await _miora_batch_get(headers, task_id, rid, cred)
+                    break
+                except HTTPException as error:
+                    if not _miora_poll_error_retryable(error):
+                        await _miora_try_cancel(headers, task_id, rid)
+                        raise
+                    attempts -= 1
+                    if attempts <= 0:
+                        await _miora_try_cancel(headers, task_id, rid)
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        await _miora_try_cancel(headers, task_id, rid)
+                        raise _miora_poll_timeout_surface() from None
+                    await _miora_sleep(min(MEDIA_MIORA_POLL_RETRY_DELAY, remaining))
+                    if time.monotonic() >= deadline:
+                        await _miora_try_cancel(headers, task_id, rid)
+                        raise _miora_poll_timeout_surface()
+            polled = True
+            if not task.get("task_id"):
+                task["task_id"] = task_id
+            if task.get("credit") is None and submitted.get("credit") is not None:
+                task["credit"] = submitted["credit"]
+    except asyncio.CancelledError:
+        await _miora_try_cancel(headers, task_id, rid)
+        raise
+    return task
+
+def _miora_task_result(task: dict) -> list:
+    status = task.get("status")
+    if status == "failed":
+        message = task.get("error") or "图像生成失败"
+        detail = {"message": f"图像生成失败：{message}", "type": "upstream_error"}
+        code = task.get("error_code")
+        if code not in (None, ""):
+            detail["upstream_code"] = code
+            detail["code"] = code
+        raise HTTPException(status_code=502, detail={"error": detail})
+    if status == "cancelled":
+        message = task.get("error") or "图像任务已取消"
+        raise HTTPException(status_code=502, detail={"error": {
+            "message": message, "type": "upstream_error", "code": "task_cancelled"}})
+    artifacts = miora_media.image_artifacts(task)
+    if not artifacts:
+        raise HTTPException(status_code=502, detail={"error": {
+            "message": "上游图像任务成功但未返回图片地址", "type": "upstream_error"}})
+    if any(item.get("expired") is True for item in artifacts):
+        raise HTTPException(status_code=502, detail={"error": {
+            "message": "上游图像资源已过期，未重新生成",
+            "type": "upstream_error", "code": "artifact_expired"}})
+    return artifacts
+
+
+def _miora_task_items(artifacts: list) -> list:
+    items = []
+    for artifact in artifacts:
+        item = {"url": artifact["url"].strip()}
+        revised = artifact.get("revised_prompt") or artifact.get("revisedPrompt")
+        if isinstance(revised, str) and revised:
+            item["revised_prompt"] = revised
+        items.append(item)
+    return items
+
+
+async def _miora_image_call(kind: str, model: str, payload: dict, *, prompt: str, n,
+                            size, quality, images, input_fidelity, persist: bool, rid: str):
+    """Run one capability-aware image request with pre-submit-only failover."""
+    tool = miora_media.TOOL_TEXT_TO_IMAGE if kind == "image" else miora_media.TOOL_EDIT_IMAGE
+    allowed_fields = {
+        "model", "prompt", "size", "n", "quality", "response_format",
+        "resolution", "aspect_ratio", "background",
+    }
+    if kind == "edit":
+        allowed_fields.update({"images", "input_fidelity"})
+    tried = []
+    cred = headers = model_info = route = None
+    owned = True
+    while True:
+        if cred is None:
+            cred, headers, model_info, route = await run_in_threadpool(
+                _miora_capability_cred_for, model, tool, tuple(tried), rid=rid)
+        profile = profile_for_headers(headers)
+        observe_route(public_model=model_policy.public_name(model), upstream_model=model,
+                      profile=profile,
+                      credential=account_key(profile, headers.get("X-User-Id"),
+                                             headers.get("X-Enterprise-Id")))
+        t0 = time.time()
+        released = False
+        try:
+            if route == "legacy":
+                if any(payload.get(field) is not None
+                       for field in ("resolution", "aspect_ratio", "background")):
+                    raise _media_bad_request(
+                        f"模型 {model} 回退旧图片接口时不支持 resolution、aspect_ratio 或 background 参数")
+                if kind == "edit" and len(images) > media_generation.MAX_IMAGE_ITEMS:
+                    raise _media_bad_request(f"images 最多 {media_generation.MAX_IMAGE_ITEMS} 项")
+                try:
+                    if kind == "image":
+                        body = media_generation.image_request_body(
+                            model, prompt, size=size, n=n or 1, quality=quality)
+                    else:
+                        body = media_generation.image_request_body(
+                            model, prompt, size=size, n=1, quality=quality,
+                            images=images, input_fidelity=input_fidelity)
+                except ValueError as error:
+                    raise _media_bad_request(str(error)) from None
+                action = MEDIA_IMAGE_GENERATE if kind == "image" else MEDIA_IMAGE_EDIT
+                items, credit = await _media_call(
+                    action, body, rid, model=model, parse=media_generation.parse_image_reply,
+                    cred=cred, headers=headers)
+                data = await _media_image_reply(items, model, rid, persist=persist)
+                return data, credit
+
+            unsupported = sorted(key for key in payload if key not in allowed_fields)
+            if unsupported:
+                raise _media_bad_request(
+                    f"能力图片接口不支持字段：{', '.join(str(key) for key in unsupported)}")
+            if kind == "edit" and payload.get("input_fidelity") is not None:
+                raise _media_bad_request("能力图片接口不支持 input_fidelity")
+            resolution = _media_optional_text(payload.get("resolution"), "resolution", 32)
+            aspect_ratio = _media_optional_text(payload.get("aspect_ratio"), "aspect_ratio", 32)
+            background = _media_optional_text(payload.get("background"), "background", 32)
+            try:
+                params = miora_media.validate_image_params(
+                    model_info, prompt, tool=tool, size=size, resolution=resolution,
+                    aspect_ratio=aspect_ratio, background=background, quality=quality, n=n)
+            except ValueError as error:
+                raise _media_bad_request(str(error)) from None
+
+            references = []
+            if kind == "edit":
+                try:
+                    miora_media.validate_reference_count(model_info, len(images))
+                except ValueError as error:
+                    raise _media_bad_request(str(error)) from None
+                for image_url in images:
+                    image_bytes, mime_type = await _miora_reference_bytes(image_url, model_info, rid)
+                    reference = await _miora_upload_reference(
+                        headers, image_bytes, mime_type, rid, cred)
+                    references.append(reference)
+                if references:
+                    try:
+                        params["references"] = miora_media.reference_params(model_info, references)
+                    except ValueError as error:
+                        raise _media_bad_request(str(error)) from None
+
+            task = await _miora_submit_task(headers, model, params, rid, cred)
+            task = await _miora_poll_image_task(headers, task, rid, cred)
+            artifacts = _miora_task_result(task)
+            items = _miora_task_items(artifacts)
+            data = await _media_image_reply(
+                items, model, rid, persist=persist,
+                max_bytes=miora_media.DEFAULT_ARTIFACT_MAX_BYTES)
+            credit = task.get("credit")
+            _log(f"[{rid}] ✔ MIORA IMAGE | {profile} | {model} | {time.time() - t0:.1f}s")
+            return data, credit
+        except _MioraStageFailure as failure:
+            tried.append(cred)
+            limit = _failover_limit()
+            if not failure.replayable or limit <= 0 or len(tried) > limit:
+                raise failure.surface from None
+            _log(f"[{rid}] ↻ Miora 换号重放 {len(tried)}/{limit} | {model} | 上游 HTTP {failure.status}")
+            release_credential(cred)
+            released = True
+            try:
+                cred, headers, model_info, route = await run_in_threadpool(
+                    _miora_capability_cred_for, model, tool, tuple(tried), rid=rid)
+            except HTTPException:
+                raise failure.surface from None
+            owned = True
+        finally:
+            if owned and not released:
+                release_credential(cred)
+
 def _miora_listing_models() -> dict:
     models = {}
     for row in _miora_discover_sync():
@@ -6901,6 +7968,11 @@ def media_model_details() -> list:
                          ("video", media_generation.VIDEO_MODELS)):
         for model in models:
             static_kinds.setdefault(model, []).append(kind)
+    for model in media_generation.CAPABILITY_IMAGE_MODELS:
+        kinds = static_kinds.setdefault(model, [])
+        for kind in ("image", "edit"):
+            if kind not in kinds:
+                kinds.append(kind)
     index = _catalog_index()
     catalog_kinds_map = index.media_kinds if index is not None else {}
     capability_models = _miora_listing_models()
@@ -7368,7 +8440,7 @@ def _validated_count(value, default: int, low: int, high: int, field: str) -> tu
 async def images_generations(request: Request,
                              authorization: Optional[str] = Header(default=None),
                              x_api_key: Optional[str] = Header(default=None, alias="X-Api-Key")):
-    """Generate images through the upstream media endpoints."""
+    """Generate images through the capability task API or legacy upstream endpoints."""
     _check_auth(request)
     payload = await _media_json(request)
     requested_model = payload.get("model") or media_generation.DEFAULT_IMAGE_MODEL
@@ -7383,18 +8455,28 @@ async def images_generations(request: Request,
         raise _media_bad_request("response_format 必须是 url 或 b64_json")
     size = _media_optional_text(payload.get("size"), "size", 64)
     quality = _media_optional_text(payload.get("quality"), "quality", 64)
-    try:
-        body = media_generation.image_request_body(model, payload["prompt"], size=size, n=n, quality=quality)
-    except ValueError as error:
-        raise _media_bad_request(str(error)) from None
     rid = _request_id()
     persist = payload.get("response_format") != "b64_json"
-    if persist:
-        _media_store()  # Refuse before the billed upstream round when persistence is impossible.
-    _log(f"[{rid}] ▶ IMAGE | {model} | n={n} | chars={len(payload['prompt'])}")
-    items, credit = await _media_call(MEDIA_IMAGE_GENERATE, body, rid, model=model,
-                                      parse=media_generation.parse_image_reply)
-    data = await _media_image_reply(items, model, rid, persist=persist)
+    if media_generation.uses_miora_image_path(model):
+        if persist:
+            _media_store()  # Refuse before any upstream work when persistence is impossible.
+        _log(f"[{rid}] ▶ IMAGE | {model} | n={n} | chars={len(payload['prompt'])}")
+        data, credit = await _miora_image_call(
+            "image", model, payload, prompt=payload["prompt"], n=n, size=size,
+            quality=quality, images=None, input_fidelity=None, persist=persist, rid=rid)
+    else:
+        try:
+            body = media_generation.image_request_body(
+                model, payload["prompt"], size=size, n=n, quality=quality)
+        except ValueError as error:
+            raise _media_bad_request(str(error)) from None
+        if persist:
+            _media_store()  # Refuse before the billed upstream round when persistence is impossible.
+        _log(f"[{rid}] ▶ IMAGE | {model} | n={n} | chars={len(payload['prompt'])}")
+        items, credit = await _media_call(
+            MEDIA_IMAGE_GENERATE, body, rid, model=model,
+            parse=media_generation.parse_image_reply)
+        data = await _media_image_reply(items, model, rid, persist=persist)
     response = {"created": int(time.time()), "data": data}
     if credit is not None:
         response["usage"] = {"credit": credit}
@@ -7405,7 +8487,7 @@ async def images_generations(request: Request,
 async def images_edits(request: Request,
                        authorization: Optional[str] = Header(default=None),
                        x_api_key: Optional[str] = Header(default=None, alias="X-Api-Key")):
-    """Edit images through the upstream media endpoints; JSON body only, no multipart."""
+    """Edit images through the capability task API or legacy endpoints; JSON only, no multipart."""
     _check_auth(request)
     payload = await _media_json(request)
     requested_model = payload.get("model") or media_generation.DEFAULT_IMAGE_EDIT_MODEL
@@ -7422,26 +8504,37 @@ async def images_edits(request: Request,
         if not isinstance(url, str) or not url.strip():
             raise _media_bad_request("每个 images 项必须包含非空 image_url")
         images.append(url.strip())
-    if len(images) > media_generation.MAX_IMAGE_ITEMS:
-        raise _media_bad_request(f"images 最多 {media_generation.MAX_IMAGE_ITEMS} 项")
     if payload.get("response_format") not in (None, "url", "b64_json"):
         raise _media_bad_request("response_format 必须是 url 或 b64_json")
     size = _media_optional_text(payload.get("size"), "size", 64)
     quality = _media_optional_text(payload.get("quality"), "quality", 64)
     fidelity = _media_optional_text(payload.get("input_fidelity"), "input_fidelity", 64)
-    try:
-        body = media_generation.image_request_body(model, payload["prompt"], size=size, n=1,
-                                                   quality=quality, images=images, input_fidelity=fidelity)
-    except ValueError as error:
-        raise _media_bad_request(str(error)) from None
     rid = _request_id()
     persist = payload.get("response_format") != "b64_json"
-    if persist:
-        _media_store()  # Refuse before the billed upstream round when persistence is impossible.
-    _log(f"[{rid}] ▶ IMAGE EDIT | {model} | images={len(images)} | chars={len(payload['prompt'])}")
-    items, credit = await _media_call(MEDIA_IMAGE_EDIT, body, rid, model=model,
-                                      parse=media_generation.parse_image_reply)
-    data = await _media_image_reply(items, model, rid, persist=persist)
+    if media_generation.uses_miora_image_path(model):
+        if persist:
+            _media_store()  # Refuse before any upstream work when persistence is impossible.
+        _log(f"[{rid}] ▶ IMAGE EDIT | {model} | images={len(images)} | chars={len(payload['prompt'])}")
+        data, credit = await _miora_image_call(
+            "edit", model, payload, prompt=payload["prompt"], n=payload.get("n"),
+            size=size, quality=quality, images=images, input_fidelity=fidelity,
+            persist=persist, rid=rid)
+    else:
+        if len(images) > media_generation.MAX_IMAGE_ITEMS:
+            raise _media_bad_request(f"images 最多 {media_generation.MAX_IMAGE_ITEMS} 项")
+        try:
+            body = media_generation.image_request_body(
+                model, payload["prompt"], size=size, n=1, quality=quality,
+                images=images, input_fidelity=fidelity)
+        except ValueError as error:
+            raise _media_bad_request(str(error)) from None
+        if persist:
+            _media_store()  # Refuse before the billed upstream round when persistence is impossible.
+        _log(f"[{rid}] ▶ IMAGE EDIT | {model} | images={len(images)} | chars={len(payload['prompt'])}")
+        items, credit = await _media_call(
+            MEDIA_IMAGE_EDIT, body, rid, model=model,
+            parse=media_generation.parse_image_reply)
+        data = await _media_image_reply(items, model, rid, persist=persist)
     response = {"created": int(time.time()), "data": data}
     if credit is not None:
         response["usage"] = {"credit": credit}
