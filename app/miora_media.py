@@ -36,7 +36,7 @@ ALLOWED_REFERENCE_MIMES = ("image/png", "image/jpeg", "image/webp")
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled")
 _ASPECT_RATIO_RE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s*[:：/xX×*]\s*(\d+(?:\.\d+)?)\s*$")
-_SIZE_INPUT_RE = re.compile(r"^\s*(\d{2,5})\s*[xX×*]\s*(\d{2,5})\s*$")
+_SIZE_INPUT_RE = re.compile(r"^\s*(\d{1,5})\s*[xX×*]\s*(\d{1,5})\s*$")
 _SIZE_OUTPUT_RE = re.compile(r"^(\d+)x(\d+)$")
 _RESOLUTION_RANKS = {"1k": 1080, "1.5k": 1280, "2k": 1440, "4k": 2160}
 _EXTENSION_MIMES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",

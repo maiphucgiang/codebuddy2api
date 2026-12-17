@@ -5,7 +5,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import asyncio
 import base64
 import copy
 import hashlib
@@ -407,6 +406,7 @@ class MioraImageTests(MioraFixture):
         self.assertEqual(miora_media.normalize_size("2048*2048"), "2048x2048")
         self.assertEqual(miora_media.normalize_size("02048x02048"), "2048x2048")
         self.assertEqual(miora_media.normalize_size("8x8"), "8x8")
+        self.assertEqual(miora_media.normalize_size(" 8 x 8 "), "8x8")
         self.assertEqual(miora_media.normalize_resolution("2k", ("2K",)), "2K")
         self.assertEqual(
             miora_media.normalize_resolution("1.5k", ("1K", "1.5K", "2K")), "1.5K")
