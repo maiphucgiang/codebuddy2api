@@ -568,6 +568,17 @@ class ClientVersionSync:
             except Exception:
                 pass
 
+    def _apply_client(self, client_id, fields):
+        """Write one client's fields, refresh its catalogs and return audit details."""
+        before = self.store.effective_for_profile(client_id)
+        applied = self.store.update_client(client_id, fields)
+        self._refresh_profile_catalogs(client_id)
+        return {
+            "client": client_id,
+            "from": _versions_text(client_id, before),
+            "to": _versions_text(client_id, applied),
+        }
+
     def sync(self, client_id):
         """Fetch the latest remote config and apply only the requested client atomically."""
         if not isinstance(client_id, str) or client_id not in CLIENT_FIELDS:
@@ -579,17 +590,27 @@ class ClientVersionSync:
             if remote is None:
                 raise ClientVersionError("尚未获取远程客户端版本配置")
             target = dict(remote["clients"][client_id])
-            before = self.store.effective_for_profile(client_id)
-            self.store.update_client(client_id, target)
-            self._refresh_profile_catalogs(client_id)
+            details = self._apply_client(client_id, target)
             audit = self.config.get("audit_store")
             if audit is not None and hasattr(audit, "event"):
                 try:
-                    audit.event("admin", "client_versions.synced", {
-                        "client": client_id,
-                        "from": _versions_text(client_id, before),
-                        "to": _versions_text(client_id, target),
-                    })
+                    audit.event("admin", "client_versions.synced", details)
+                except Exception:
+                    pass
+            return self.view()
+
+    def update(self, client_id, fields):
+        """Apply manually supplied versions to one client without fetching GitHub."""
+        if not isinstance(client_id, str) or client_id not in CLIENT_FIELDS:
+            raise ClientVersionError("未知客户端")
+        if not isinstance(fields, dict):
+            raise ClientVersionError("客户端版本字段无效")
+        with self._sync_lock:
+            details = self._apply_client(client_id, fields)
+            audit = self.config.get("audit_store")
+            if audit is not None and hasattr(audit, "event"):
+                try:
+                    audit.event("admin", "client_versions.updated", details)
                 except Exception:
                     pass
             return self.view()

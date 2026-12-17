@@ -24,6 +24,7 @@ BLOCKED = tuple((method, re.compile(path)) for method, path in (
     ("DELETE", r"/admin/storage/backups/[^/]+"),
     ("POST", r"/admin/update/(install|mirror)"),
     ("POST", r"/admin/client-versions/sync"),
+    ("POST", r"/admin/client-versions/update"),
 ))
 
 

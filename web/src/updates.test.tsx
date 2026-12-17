@@ -50,33 +50,8 @@ function payload(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
-function clientVersionsPayload() {
-  return {
-    repository: "https://github.com/maiphucgiang/codebuddy2api",
-    source:
-      "https://raw.githubusercontent.com/maiphucgiang/codebuddy2api/main/client_versions.json",
-    branch: "main",
-    checked_at: null,
-    error: null,
-    local_error: null,
-    update_available: false,
-    clients: [
-      {
-        id: "cn-cli",
-        local: { cli_version: "2.191.1" },
-        defaults: { cli_version: "2.191.1" },
-        remote: null,
-        update_available: false,
-        different: false,
-        status: "unchecked",
-      },
-    ],
-  };
-}
-function mockGet(releaseData: unknown, clientData: unknown = clientVersionsPayload()) {
-  return vi.spyOn(api, "get").mockImplementation(async (path) => ({
-    data: path === "/client-versions" ? clientData : releaseData,
-  }));
+function mockGet(releaseData: unknown) {
+  return vi.spyOn(api, "get").mockImplementation(async () => ({ data: releaseData }));
 }
 function mount(path = "/dashboard/updates") {
   return render(
@@ -126,6 +101,15 @@ describe("updates page", () => {
     expect(screen.getAllByText("当前").length).toBeGreaterThan(0);
   });
 
+  it("does not fetch or render the client versions panel", async () => {
+    const get = mockGet(payload());
+    mount();
+    expect(await screen.findByText("Highlights")).toBeTruthy();
+    expect(get.mock.calls.every(([path]) => path === "/update")).toBe(true);
+    expect(screen.queryByRole("heading", { name: "客户端版本" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "检查客户端版本" })).toBeNull();
+  });
+
   it("answers every update check with a toast, also when nothing changed or it failed", async () => {
     mockGet(payload({ latest: "1.4.0", update_available: false, releases: releases.slice(1) }));
     const post = vi.spyOn(api, "post").mockResolvedValue({
@@ -171,9 +155,7 @@ describe("updates page", () => {
       deployment: "git",
       build: { commit: "05a7d74dbf6c", tag_commit: "aca8db58d53a", dirty: true, exact: false },
     });
-    vi.spyOn(api, "get").mockImplementation(async (path) => ({
-      data: path === "/client-versions" ? clientVersionsPayload() : releaseView,
-    }));
+    vi.spyOn(api, "get").mockImplementation(async () => ({ data: releaseView }));
     const { unmount } = mount();
     const warning = await screen.findByText(
       /当前提交 05a7d74dbf6c 不是 v1\.4\.0 标签的提交 aca8db58d53a，且有未提交的修改/,
@@ -205,9 +187,7 @@ describe("updates page", () => {
 
   it("confirms before installing and polls the running job", async () => {
     let releaseView: unknown = payload();
-    vi.spyOn(api, "get").mockImplementation(async (path) => ({
-      data: path === "/client-versions" ? clientVersionsPayload() : releaseView,
-    }));
+    vi.spyOn(api, "get").mockImplementation(async () => ({ data: releaseView }));
     const post = vi.spyOn(api, "post").mockResolvedValue({ data: {} });
     mount();
     fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
@@ -245,9 +225,7 @@ describe("updates page", () => {
     let releaseView: unknown = payload({
       job: { status: "restarting", step: "restart", target: "1.5.0", backup: "update-x.tar.gz" },
     });
-    vi.spyOn(api, "get").mockImplementation(async (path) => ({
-      data: path === "/client-versions" ? clientVersionsPayload() : releaseView,
-    }));
+    vi.spyOn(api, "get").mockImplementation(async () => ({ data: releaseView }));
     mount();
     expect(await screen.findByText("已替换为 v1.5.0，正在按原启动参数重启…")).toBeTruthy();
     releaseView = payload({ current: "1.5.0" });
@@ -373,7 +351,7 @@ describe("update badge", () => {
         path === "/update"
           ? payload()
           : path === "/client-versions"
-            ? clientVersionsPayload()
+            ? { update_available: false }
             : { degraded: false, archives: [], backups: [] },
     }));
     render(
@@ -382,6 +360,8 @@ describe("update badge", () => {
       </MemoryRouter>,
     );
     expect(await screen.findByRole("link", { name: "版本更新 · 有可用更新" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "系统设置" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "系统设置 · 有可用更新" })).toBeNull();
   });
 });
 

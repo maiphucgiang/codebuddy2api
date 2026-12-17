@@ -310,6 +310,7 @@ class PublicTests(unittest.TestCase):
                              ("POST", "/admin/credentials/refresh-import"), ("POST", "/admin/credentials/export"),
                              ("DELETE", "/admin/credentials/aurora.info"), ("PATCH", "/admin/settings"),
                              ("POST", "/admin/logs/clear"), ("POST", "/admin/update/install"),
+                             ("POST", "/admin/client-versions/update"),
                              ("DELETE", "/admin/media/assets/img_demo"),
                              ("POST", "/admin/media/tasks/task_demo/refresh"),
                              ("POST", "/admin/models"), ("PUT", "/admin/models/hy-image-3.5"),

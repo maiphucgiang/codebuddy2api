@@ -13,7 +13,6 @@ import {
   RefreshIcon,
   ResourceState,
 } from "../components";
-import { ClientVersionsPanel } from "../ClientVersions";
 import { Markdown } from "../markdown";
 import { MirrorCard, MirrorDrawer } from "../MirrorDrawer";
 import { UpdateProgress, type UpdateJob } from "../UpdateProgress";
@@ -433,7 +432,6 @@ export function Updates() {
                 )}
               </div>
             </Panel>
-            <ClientVersionsPanel />
             <Panel title={t("updates.releases")} hint={t("updates.releasesHint")}>
               {d.releases.length ? (
                 <div className={s.releaseLayout}>

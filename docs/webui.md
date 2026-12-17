@@ -75,6 +75,7 @@ Edit unlocked options; hot changes apply immediately, while restart-marked setti
 - "Model capability preflight" defaults to on. Disabling it affects new requests only, not metadata display, international image-run merging or existing security limits; see [model declarations](advanced.md#model-declarations-and-image-compatibility).
 - "Extra trusted management origins" (`admin_allowed_origins`) fixes sign-in behind HTTPS reverse proxies; see [Management Origin checks](advanced.md#management-origin--csrf-switch).
 - **Admin account** changes the username and password after verifying the current password, adopts the returned CSRF token, and can revoke every session including the current browser.
+- **Client versions** is a dedicated tab for the domestic/international CLI and WorkBuddy profiles. Each row has editable local version fields prefilled from the effective values, a badge (update available, up to date, different or not checked), remote versions, and **Save**/**Sync** buttons; **Check client versions** refreshes from GitHub, reusing the selected download mirror before direct, and every check, sync or save reports the result as a notice. Saving validates dot-separated numeric versions, writes only that profile to the local override, refreshes matching account catalogs and applies request headers immediately without fetching GitHub; **Sync** still applies the latest remote configuration. A newer client version flags the sidebar **Settings** entry. API: `GET /admin/client-versions`, `POST /admin/client-versions/check`, `POST /admin/client-versions/sync` (`{"client": "<id>"}`), `POST /admin/client-versions/update` (`{"client": "<id>", "values": {...}}`); see [client versions](clients.md#client-versions).
 
 ## Updates
 
@@ -99,8 +100,6 @@ The page shows downloaded bytes, the current step and overall progress live; aft
 - Rolling back to a version without one-click updates means upgrading manually afterwards.
 
 API: `GET /admin/update`, `POST /admin/update/check`, `POST /admin/update/install` (`{"tag": "v<version>"}`), `POST /admin/update/mirror` (`{"mirror": "<prefix or empty>", "custom": "<optional custom slot>"}`), `POST /admin/update/mirrors/test` (optional `{"mirror": "<prefix or empty>"}` tests one source).
-
-The same page contains a separate **Client versions** panel for the domestic/international CLI and WorkBuddy profiles. Each row shows the current and remote versions with its own badge (update available, up to date, different or not checked) and **Sync** button; **Check client versions** refreshes from GitHub, reusing the selected download mirror before direct, and each check or sync reports the result as a notice. Only one profile is written per sync, and request headers update immediately. A newer client version also flags the sidebar **Updates** entry alongside release updates. API: `GET /admin/client-versions`, `POST /admin/client-versions/check`, `POST /admin/client-versions/sync` (`{"client": "<id>"}`); see [client versions](clients.md#client-versions).
 
 ## Interface behavior
 
@@ -128,7 +127,7 @@ Data defaults to `auth/`, or `/data/auth` inside Docker. Local installs can set 
 | `control.sqlite3` | Settings, scrypt password hashes, standard-key plaintext, admin-key hashes and restrictions, model rules, sessions, cooldowns, credit/reward state, usage and catalogs |
 | `logs.sqlite3` | Request details and independent aggregate statistics |
 | `media/` + `media.sqlite3` | Generated media files and their metadata; kept for the retention period and never included in configuration backups |
-| `client_versions.local.json` | Optional local client-version override written by sync; survives releases and restarts |
+| `client_versions.local.json` | Optional local client-version override written by manual saves and sync; survives releases and restarts |
 | `.client-version-override.lock` | Cross-process lock serializing client-version override updates across workers |
 
 Auditing defaults to 30-day detail retention and a 256 MiB logical detail budget, **not a hard limit on database or directory disk usage**. Detail cleanup and eviction preserve aggregates. SQLite failure diagnostics have a separate budget, defaulting to 8192 bytes. Existing text logs are retained, not backfilled as precise statistics.

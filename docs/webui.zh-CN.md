@@ -75,6 +75,7 @@
 - 「表外模型拦截」与「模型能力预检」开关位于「模型路由」顶部栏，默认开启；关闭能力预检只影响新请求，不影响元数据展示、国际图片消息合并与既有安全限制；见[模型声明](advanced.zh-CN.md#模型声明与图片兼容)。
 - 「管理页额外信任来源」（`admin_allowed_origins`）用于修复 HTTPS 反代后的登录；见[管理 Origin 校验](advanced.zh-CN.md#管理-origin--csrf-开关)。
 - 「管理账户」先验证当前密码再修改用户名或密码，成功后采用返回的新 CSRF token；也可撤销包括当前浏览器在内的所有会话。
+- **客户端版本**是独立标签页，分别列出国内/国际 CLI 与 WorkBuddy 画像。每行提供预填当前生效值的本地版本输入框、远端版本、徽标（有更新、已是最新、有差异或未检查）以及「保存」「同步」按钮；「检查客户端版本」重新从 GitHub 获取配置，优先复用已选下载镜像并在失败时回退直连，每次检查、同步或保存都会弹出通知。保存时校验数字点分版本号，只把所选画像写入本地覆盖、刷新匹配账号目录并立即应用请求头，不请求 GitHub；「同步」仍会应用最新远端配置。有客户端新版本时，侧栏「系统设置」入口显示提醒。接口：`GET /admin/client-versions`、`POST /admin/client-versions/check`、`POST /admin/client-versions/sync`（`{"client": "<id>"}`）、`POST /admin/client-versions/update`（`{"client": "<id>", "values": {...}}`）；详见[客户端版本](clients.zh-CN.md#客户端版本)。
 
 ## 版本更新
 
@@ -99,8 +100,6 @@
 - 早于一键更新功能的版本回滚后需手动升级。
 
 接口：`GET /admin/update`、`POST /admin/update/check`、`POST /admin/update/install`（`{"tag": "v<版本>"}`）、`POST /admin/update/mirror`（`{"mirror": "<前缀或空>", "custom": "<可选，自定义栏位>"}`）、`POST /admin/update/mirrors/test`（可选 `{"mirror": "<前缀或空>"}`，只测一个源）。
-
-同一页面还提供独立的「客户端版本」面板，分别列出国内/国际 CLI 与 WorkBuddy 画像。每行显示当前与远端版本、独立徽标（有更新、已是最新、有差异或未检查）以及「同步」按钮；「检查客户端版本」重新从 GitHub 获取配置，优先复用已选下载镜像并在失败时回退直连，每次检查或同步都会弹出通知。每次同步只写入所选画像，请求头随即生效。有客户端新版本时，侧栏「版本更新」入口也会显示提醒，与发布版本更新并存。接口：`GET /admin/client-versions`、`POST /admin/client-versions/check`、`POST /admin/client-versions/sync`（`{"client": "<id>"}`）；详见[客户端版本](clients.zh-CN.md#客户端版本)。
 
 ## 界面行为
 
@@ -128,7 +127,7 @@
 | `control.sqlite3` | 网关设置、scrypt 密码哈希、普通密钥明文、管理密钥哈希与限制、模型规则、会话、冷却、积分/领取、用量与目录缓存 |
 | `logs.sqlite3` | 请求明细与独立的聚合统计 |
 | `media/` + `media.sqlite3` | 生成媒体文件与元数据；按保留时长清理，不进配置备份 |
-| `client_versions.local.json` | 客户端版本同步写入的可选本地覆盖；版本更新与重启后保留 |
+| `client_versions.local.json` | 手动保存与同步写入的可选本地覆盖；版本更新与重启后保留 |
 | `.client-version-override.lock` | 多 worker 更新客户端版本覆盖时使用的跨进程锁文件 |
 
 审计默认保留 30 天明细与 256 MiB 逻辑明细预算，**不是数据库或目录磁盘占用的硬上限**。明细清理与淘汰都保留聚合。SQLite 失败诊断有独立预算，默认 8192 字节。已有文本日志保留原样，不回填为精确统计。

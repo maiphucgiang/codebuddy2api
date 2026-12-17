@@ -1265,6 +1265,18 @@ def install_admin(app, config, gateway):
         result = await run_in_threadpool(client_versions().sync, client)
         return JSONResponse(result)
 
+    @route("POST", "/admin/client-versions/update")
+    async def client_versions_update(request):
+        body = await _body(request, 4096)
+        client = body.get("client")
+        values = body.get("values")
+        if not isinstance(client, str) or not client:
+            raise ValueError("client 必须为字符串")
+        if not isinstance(values, dict):
+            raise ValueError("values 必须为对象")
+        result = await run_in_threadpool(client_versions().update, client, values)
+        return JSONResponse(result)
+
     @route("GET", "/admin/dashboard")
     async def dashboard_get(request):
         try:

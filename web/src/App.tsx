@@ -89,7 +89,6 @@ function Shell() {
       window.removeEventListener(CLIENT_VERSIONS_UPDATE_EVENT, onClientVersions);
     };
   }, []);
-  const updateAvailable = releaseUpdateAvailable || clientUpdateAvailable;
   const [collapsed, setCollapsed] = useState(() => {
     try {
       return localStorage.getItem("codebuddy.sidebar.collapsed") === "true";
@@ -125,7 +124,9 @@ function Shell() {
         <p className={s.navLabel}>{t("app.workspace")}</p>
         <nav id="workspace-navigation" aria-label={t("app.primaryNav")}>
           {navigation.map(([path, labelKey, icon]) => {
-            const flagged = path === "/updates" && updateAvailable;
+            const flagged =
+              (path === "/updates" && releaseUpdateAvailable) ||
+              (path === "/settings" && clientUpdateAvailable);
             const label = flagged ? `${t(labelKey)} · ${t("updates.available")}` : t(labelKey);
             return (
               <NavLink
