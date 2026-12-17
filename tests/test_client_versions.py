@@ -199,6 +199,74 @@ class StoreTests(unittest.TestCase):
         self.assertIn("覆盖配置无效", str(raised.exception))
         self.assertEqual(self.override_path.read_bytes(), before)
 
+    def test_external_override_changes_are_loaded_and_preserved(self):
+        self.store.update_client("cn-cli", {"cli_version": "2.192.0"})
+        write_json(self.override_path, {"schema": 1, "clients": {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"}}})
+        self.assertIsNone(self.store.override_error)
+        self.assertEqual(self.store.effective()["clients"]["intl-work"],
+                         {"client_version": "5.13.0", "cli_version": "2.182.0"})
+        self.store.update_client("cn-work", {"client_version": "5.14.0", "cli_version": "2.186.0"})
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"},
+            "cn-work": {"client_version": "5.14.0", "cli_version": "2.186.0"},
+        })
+
+    def test_corrupt_override_recovers_after_fix_or_delete(self):
+        self.override_path.parent.mkdir(parents=True)
+        self.override_path.write_text("{bad", encoding="utf-8")
+        store = ClientVersionStore(defaults_path=self.defaults_path,
+                                   override_path=self.override_path)
+        self.assertIn("不是有效 JSON", store.override_error)
+        write_json(self.override_path, {"schema": 1, "clients": {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"}}})
+        self.assertIsNone(store.override_error)
+        self.assertEqual(store.effective()["clients"]["intl-work"],
+                         {"client_version": "5.13.0", "cli_version": "2.182.0"})
+        store.update_client("cn-cli", {"cli_version": "2.192.0"})
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"},
+            "cn-cli": {"cli_version": "2.192.0"},
+        })
+        self.override_path.write_text("{bad", encoding="utf-8")
+        self.assertIn("不是有效 JSON", store.override_error)
+        self.override_path.unlink()
+        self.assertIsNone(store.override_error)
+        self.assertEqual(store.effective(), DEFAULTS)
+        store.update_client("cn-cli", {"cli_version": "2.193.0"})
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {"cn-cli": {"cli_version": "2.193.0"}})
+
+    def test_concurrent_stores_preserve_fields_across_workers(self):
+        updates = {
+            "cn-cli": {"cli_version": "2.192.0"},
+            "intl-cli": {"cli_version": "2.193.0"},
+            "cn-work": {"client_version": "5.14.0", "cli_version": "2.186.0"},
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"},
+        }
+        barrier = threading.Barrier(len(updates))
+        errors = []
+        def run(client_id, fields):
+            store = ClientVersionStore(defaults_path=self.defaults_path,
+                                       override_path=self.override_path)
+            try:
+                barrier.wait(timeout=5)
+                store.update_client(client_id, fields)
+            except Exception as error:  # pragma: no cover - asserted below
+                errors.append(error)
+        threads = [threading.Thread(target=run, args=item) for item in updates.items()]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], updates)
+        self.assertTrue((self.override_path.parent / client_versions.LOCK_FILENAME).is_file())
+        self.assertEqual(list(self.override_path.parent.glob(".client_versions.*")), [])
+
     def test_concurrent_client_updates_are_all_preserved(self):
         updates = {
             "cn-cli": {"cli_version": "2.192.0"},
@@ -391,6 +459,32 @@ class SyncTests(unittest.TestCase):
                          {"client_version": "5.12.0", "cli_version": "2.180.0"})
         self.assertFalse(view["clients"][2]["update_available"])
         self.assertEqual(self.defaults_path.read_bytes(), defaults_before)
+
+    def test_sync_recovers_after_override_corrupted_then_fixed_or_deleted(self):
+        self.override_path.parent.mkdir(parents=True)
+        self.override_path.write_text("{bad", encoding="utf-8")
+        service = self.service()
+        self.assertIn("不是有效 JSON", service.view()["local_error"])
+        write_json(self.override_path, {"schema": 1, "clients": {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"}}})
+        remote = self.remote()
+        remote["clients"]["cn-cli"]["cli_version"] = "2.192.0"
+        view = service.sync("cn-cli")
+        self.assertIsNone(view["local_error"])
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"},
+            "cn-cli": {"cli_version": "2.192.0"},
+        })
+        self.override_path.write_text("{bad", encoding="utf-8")
+        self.assertIn("不是有效 JSON", service.view()["local_error"])
+        self.override_path.unlink()
+        self.assertIsNone(service.view()["local_error"])
+        remote = self.remote()
+        remote["clients"]["intl-cli"]["cli_version"] = "2.193.0"
+        view = service.sync("intl-cli")
+        self.assertEqual(view["clients"][1]["local"], {"cli_version": "2.193.0"})
+        self.assertIsNone(view["local_error"])
 
     def test_sync_rejects_unknown_or_invalid_remote_without_writes(self):
         service = self.service()

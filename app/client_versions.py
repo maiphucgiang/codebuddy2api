@@ -1,6 +1,7 @@
 """Tracked client versions, local overrides and GitHub sync service."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -11,6 +12,15 @@ import time
 from pathlib import Path
 
 import httpx
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows uses msvcrt.
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX uses fcntl.
+    msvcrt = None
 
 from .updates import REPOSITORY, REPOSITORY_URL
 
@@ -23,6 +33,7 @@ MAX_CONFIG_BYTES = 64 * 1024
 VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)+\Z")
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "client_versions.json"
 OVERRIDE_FILENAME = "client_versions.local.json"
+LOCK_FILENAME = ".client-version-override.lock"
 
 CLIENT_FIELDS = {
     "cn-cli": ("cli_version",),
@@ -126,6 +137,35 @@ def load_defaults(path=None):
     return read_config_file(path or DEFAULT_PATH, partial=False, label="内置客户端版本配置")
 
 
+@contextlib.contextmanager
+def _override_file_lock(path):
+    if path is None:
+        yield
+        return
+    lock_path = Path(path).parent / LOCK_FILENAME
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+b")
+    except OSError:
+        raise ClientVersionError("无法锁定本地客户端版本覆盖配置") from None
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        elif msvcrt is not None:  # pragma: no cover - Windows.
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows.
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            handle.close()
+
+
 def _merge(defaults, override):
     merged = copy.deepcopy(defaults)
     for client_id, fields in override["clients"].items():
@@ -176,29 +216,60 @@ class ClientVersionStore:
         self._override = {"schema": SCHEMA, "clients": {}}
         self._effective = copy.deepcopy(self._defaults)
         self._override_error = None
+        self._override_raw = None
+        self._override_loaded = False
         if self.override_path is not None:
             self._load_override()
+
+    def _reset_override_locked(self, *, error=None, raw=None):
+        self._override = {"schema": SCHEMA, "clients": {}}
+        self._effective = copy.deepcopy(self._defaults)
+        self._override_error = error
+        self._override_raw = raw
+        self._override_loaded = raw is not None
+
+    def _refresh_override_locked(self, *, force=False):
+        if self.override_path is None:
+            if not self._override_loaded:
+                self._reset_override_locked()
+                self._override_loaded = True
+            return
+        try:
+            with self.override_path.open("rb") as handle:
+                raw = handle.read(MAX_CONFIG_BYTES + 1)
+        except FileNotFoundError:
+            if not self._override_loaded or self._override_raw is not None:
+                self._reset_override_locked()
+            self._override_loaded = True
+            return
+        except OSError:
+            self._reset_override_locked(error="无法读取本地客户端版本覆盖配置", raw=None)
+            self._override_loaded = False
+            return
+        if not force and self._override_loaded and raw == self._override_raw:
+            return
+        self._override_loaded = True
+        self._override_raw = raw
+        try:
+            override = parse_config_bytes(raw, partial=True, label="本地客户端版本覆盖配置")
+        except ClientVersionError as error:
+            self._override = {"schema": SCHEMA, "clients": {}}
+            self._effective = copy.deepcopy(self._defaults)
+            self._override_error = str(error)
+            return
+        self._override = override
+        self._effective = _merge(self._defaults, override)
+        self._override_error = None
+
+    def _load_override(self):
+        with self._lock:
+            self._refresh_override_locked(force=True)
 
     @property
     def override_error(self):
         with self._lock:
+            self._refresh_override_locked()
             return self._override_error
-
-    def _load_override(self):
-        with self._lock:
-            if self.override_path is None or not self.override_path.exists():
-                return
-            try:
-                override = read_config_file(self.override_path, partial=True,
-                                            label="本地客户端版本覆盖配置")
-            except ClientVersionError as error:
-                self._override = {"schema": SCHEMA, "clients": {}}
-                self._effective = copy.deepcopy(self._defaults)
-                self._override_error = str(error)
-                return
-            self._override = override
-            self._effective = _merge(self._defaults, override)
-            self._override_error = None
 
     def defaults(self):
         with self._lock:
@@ -206,10 +277,12 @@ class ClientVersionStore:
 
     def effective(self):
         with self._lock:
+            self._refresh_override_locked()
             return copy.deepcopy(self._effective)
 
     def effective_for_profile(self, profile):
         with self._lock:
+            self._refresh_override_locked()
             fields = self._effective["clients"].get(profile)
             if fields is None:
                 raise ValueError("Unknown credential profile")
@@ -229,16 +302,21 @@ class ClientVersionStore:
         with self._lock:
             if self.override_path is None:
                 raise ClientVersionError("未配置本地客户端版本覆盖路径")
-            if self._override_error is not None:
-                raise ClientVersionError("本地客户端版本覆盖配置无效，请修复或删除后重试")
-            merged_override = copy.deepcopy(self._override)
-            merged_override["clients"][client_id] = dict(fields)
-            validated = validate_config(merged_override, partial=True,
-                                        label="客户端版本覆盖配置")
-            self._write_override(validated)
-            self._override = validated
-            self._effective = _merge(self._defaults, validated)
-            return self.effective_for_profile(client_id)
+            with _override_file_lock(self.override_path):
+                self._refresh_override_locked(force=True)
+                if self._override_error is not None:
+                    raise ClientVersionError("本地客户端版本覆盖配置无效，请修复或删除后重试")
+                merged_override = copy.deepcopy(self._override)
+                merged_override["clients"][client_id] = dict(fields)
+                validated = validate_config(merged_override, partial=True,
+                                            label="客户端版本覆盖配置")
+                content = self._write_override(validated)
+                self._override = validated
+                self._override_raw = content
+                self._override_loaded = True
+                self._effective = _merge(self._defaults, validated)
+                self._override_error = None
+                return dict(self._effective["clients"][client_id])
 
     def _write_override(self, payload):
         path = self.override_path
@@ -258,6 +336,7 @@ class ClientVersionStore:
                 pass
             os.replace(temp_path, path)
             temp_path = None
+            written = content.encode("utf-8")
             try:
                 directory = os.open(path.parent, os.O_RDONLY)
                 try:
@@ -273,6 +352,7 @@ class ClientVersionStore:
                 except OSError:
                     pass
             raise ClientVersionError("无法写入本地客户端版本覆盖配置") from None
+        return written
 
 
 _store_lock = threading.RLock()
