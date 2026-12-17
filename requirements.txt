@@ -181,6 +181,10 @@ python-dotenv==1.2.3 \
     # via
     #   codebuddy2api
     #   uvicorn
+python-multipart==0.0.35 \
+    --hash=sha256:1c111bf3bc0581c29af572ebc35a280f61b655d973c25e17711b2b220714c7fa \
+    --hash=sha256:86f89438d8d34a063fb1cc39473cbfdc10795ac9abdfc6be5f45f7c9374f8730
+    # via codebuddy2api
 pyyaml==6.0.3 \
     --hash=sha256:00c4bdeba853cc34e7dd471f16b4114f4162dc03e6b7afcc2128711f0eca823c \
     --hash=sha256:02893d100e99e03eda1c8fd5c441d8c60103fd175728e23e431db1b589cf5ab3 \

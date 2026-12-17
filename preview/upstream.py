@@ -7,6 +7,7 @@ Upstream state (balances, check-ins, trips, tasks) lives in memory and resets on
 """
 
 import asyncio
+import base64
 import gzip
 import hashlib
 from dataclasses import dataclass, field
@@ -21,7 +22,8 @@ import zlib
 
 import httpx
 
-from app import client_versions, embeddings as embedding_contract, media_generation, miora_media, rerank as rerank_contract
+from app import (audio, client_versions, embeddings as embedding_contract, media_generation,
+                 miora_media, rerank as rerank_contract)
 from app.site_routing import DOMAIN_PROFILES, PROFILE_DOMAINS
 from preview.miora_video import MIORA_CAPABILITIES
 from preview.seed import (ACCOUNTS, CN_MODELS, COS_HOST, DAY, INTL_MODELS, MP4_BYTES, PNG_BYTES,
@@ -152,6 +154,8 @@ class Upstream:
         self._miora_upload_tokens = {}
         self._miora_tasks = {}
         self._miora_idempotency = {}
+        self._audio_uploads = {}
+        self._async_asr_tasks = {}
         self.states = {account.key: self._state_for(account) for account in accounts}
         self.routes = {
             "/v2/plugin/auth/token/refresh": self.refresh,
@@ -179,6 +183,11 @@ class Upstream:
             "/v2/images/edits": self.images,
             "/v2/videos/generations": self.video_submit,
             "/v2/videos/tasks": self.video_tasks,
+            "/v2/audio/speech": self.audio_speech,
+            "/agenttool/v1/asr": self.asr,
+            "/v2/as/support/presigned_url": self.asr_presigned_url,
+            "/v2/async/tasks/create": self.async_task_create,
+            "/v2/async/tasks/query": self.async_task_query,
             "/miora/v1/capabilities": self.miora_capabilities,
             "/miora/v1/uploads": self.miora_upload_create,
             "/miora/v1/tasks": self.miora_task_create,
@@ -245,6 +254,8 @@ class Upstream:
         if path.endswith(".tar.gz"):
             return self.archive(request.url.host)
         if request.url.host == COS_HOST:
+            if path.startswith("/audio-uploads/"):
+                return self.audio_upload_file(request, raw, path)
             return self.media_file(request)
         # Presigned upload URLs do not carry the account Authorization header.
         if request.method == "PUT" and path.startswith("/miora/v1/uploads/"):
@@ -259,6 +270,7 @@ class Upstream:
                 self._missing.add(label)
                 sys.stderr.write(f"[preview] 未模拟的上游接口：{label}\n")
             return fail(501, f"预览环境未模拟该接口：{path}")
+        request.extensions["preview_raw"] = raw
         try:
             body = json.loads(raw) if raw else {}
         except ValueError:
@@ -540,6 +552,158 @@ class Upstream:
             return Reply(chunks=[MP4_BYTES], media="video/mp4")
         return Reply(chunks=[PNG_BYTES], media="image/png")
 
+    def audio_upload_file(self, request, raw, path):
+        token = path[len("/audio-uploads/"):].strip("/")
+        with self._lock:
+            record = self._audio_uploads.get(token)
+            if record is None:
+                return fail(404, "上传地址无效")
+            if request.method == "PUT":
+                if not raw:
+                    return fail(400, "上传内容为空")
+                record["data"] = raw
+                record["uploaded"] = True
+                return Reply(200, {})
+            if request.method == "GET":
+                if not record.get("uploaded"):
+                    return fail(404, "资源不存在")
+                return Reply(chunks=[record["data"]], media=record["mime"])
+            return fail(405, "method not allowed")
+
+    def audio_speech(self, request, body, state):
+        if body.get("model") != audio.TTS_MODEL:
+            return fail(400, "unsupported model", code=10001)
+        if body.get("stream") is not True:
+            return fail(400, "stream must be true", code=10001)
+        speech = body.get("speech")
+        if not isinstance(speech, dict):
+            return fail(400, "speech is required", code=10001)
+        text = speech.get("input")
+        if not isinstance(text, str) or not text.strip():
+            return fail(400, "speech.input is required", code=10001)
+        if len(text) > audio.TTS_MAX_INPUT_CHARS:
+            return fail(400, "speech.input is too long", code=10001)
+        if not isinstance(speech.get("voice"), str) or not speech["voice"].strip():
+            return fail(400, "speech.voice is required", code=10001)
+        response_format = speech.get("response_format")
+        if response_format not in ("pcm", "mp3"):
+            return fail(500, "response format is invalid", code=-100201)
+        if speech.get("sample_rate") != audio.TTS_SAMPLE_RATE:
+            return fail(400, "speech.sample_rate is invalid", code=10001)
+        if response_format == "pcm":
+            payload = bytes([0, 0, 128, 0, 255, 0, 128, 0]) * 240
+        else:
+            payload = b"ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00" + b"\x00" * 128
+        middle = max(1, len(payload) // 2)
+        pieces = [part for part in (payload[:middle], payload[middle:]) if part]
+        chunks = []
+        for piece in pieces:
+            encoded = base64.b64encode(piece).decode("ascii")
+            event = {"type": "speech.audio.delta", "audio": {"data": encoded}}
+            chunks.append(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode())
+        chunks.append(f"data: {json.dumps({'type': 'speech.audio.done'})}\n\n".encode())
+        chunks.append(b"data: [DONE]\n\n")
+        return Reply(chunks=chunks, delay=0.01, media="text/event-stream")
+
+    @staticmethod
+    def _multipart_audio(raw, content_type):
+        match = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', str(content_type))
+        if match is None:
+            return None
+        boundary = match.group(1) or match.group(2)
+        marker = b"--" + boundary.encode()
+        for part in raw.split(marker)[1:]:
+            if part.startswith(b"--"):
+                break
+            if part.startswith(b"\r\n"):
+                part = part[2:]
+            headers, separator, content = part.partition(b"\r\n\r\n")
+            if not separator:
+                continue
+            if b'name="audio"' in headers:
+                if content.endswith(b"\r\n"):
+                    content = content[:-2]
+                return content
+        return None
+
+    def asr(self, request, body, state):
+        raw = request.extensions.get("preview_raw")
+        if raw is None:
+            raw = request.content
+        audio_bytes = self._multipart_audio(raw, request.headers.get("content-type", ""))
+        if audio_bytes is None:
+            return fail(400, "audio file is required", code=10001)
+        if not audio_bytes:
+            return fail(400, "audio file is empty", code=10001)
+        return Reply(payload={
+            "text": "你好，这是一次语音接口连接测试。",
+            "audio_duration_ms": 2960,
+            "voice_format": "wav",
+            "response_time_ms": 120,
+        })
+
+    def asr_presigned_url(self, request, body, state):
+        keys = body.get("object_keys")
+        if (not isinstance(keys, list) or len(keys) != 1
+                or not isinstance(keys[0], str) or not keys[0].strip()):
+            return fail(400, "object_keys is invalid", code=10001)
+        key = keys[0].strip()
+        extension = key.rsplit(".", 1)[-1].lower() if "." in key else ""
+        mime = audio.AUDIO_MIME_BY_EXT.get(extension, "audio/wav")
+        token = uuid.uuid4().hex
+        self._audio_uploads[token] = {
+            "owner": state.account.key, "object_key": key, "ext": extension,
+            "mime": mime, "data": None, "uploaded": False,
+        }
+        return ok({"items": [{
+            "upload_url": f"https://{COS_HOST}/audio-uploads/{token}?upload=1",
+            "download_url": f"https://{COS_HOST}/audio-uploads/{token}",
+        }]})
+
+    def async_task_create(self, request, body, state):
+        if body.get("model") != audio.ASR_MODEL:
+            return fail(400, "unsupported model", code=10001)
+        transcription = body.get("audio_transcription")
+        if not isinstance(transcription, dict):
+            return fail(400, "audio_transcription is required", code=10001)
+        audio_url = transcription.get("audio_url")
+        if not isinstance(audio_url, str) or not audio_url.strip():
+            return fail(400, "audio_url is required", code=10001)
+        if transcription.get("channel_num") != 1:
+            return fail(400, "channel_num must be 1", code=10001)
+        speaker = transcription.get("speaker_diarization", 0)
+        if speaker not in (0, 1):
+            return fail(400, "speaker_diarization is invalid", code=10001)
+        token = audio_url.split("?", 1)[0].rsplit("/", 1)[-1]
+        record = self._audio_uploads.get(token)
+        if record is None or record["owner"] != state.account.key or not record["uploaded"]:
+            return fail(400, "audio was not uploaded", code=10001)
+        task_id = "asr-" + uuid.uuid4().hex
+        self._async_asr_tasks[task_id] = {
+            "owner": state.account.key, "at": time.time(), "status": "processing",
+            "speaker_diarization": speaker, "charged": False,
+        }
+        return ok({"task_id": task_id, "status": "processing"})
+
+    def async_task_query(self, request, body, state):
+        task_id = body.get("task_id")
+        task = self._async_asr_tasks.get(str(task_id or ""))
+        if task is None or task["owner"] != state.account.key:
+            return fail(404, "task not found")
+        if task["status"] == "processing":
+            task["status"] = "completed"
+            if not task["charged"]:
+                task["charged"] = True
+                self._charge(state, 0.04)
+        text = "你好，这是一次语音接口连接测试。\n"
+        if task.get("speaker_diarization"):
+            text = f"[0:0.000,0:2.960,0]  {text}"
+        else:
+            text = f"[0:0.000,0:2.960]  {text}"
+        return ok({"task_id": task_id, "status": "completed",
+                   "audio_transcription": {"text": text},
+                   "usage": {"credit": 0.04}})
+
     def images(self, request, body, state):
         model = str(body.get("model") or "")
         if model in media_generation.VIDEO_MODELS:
@@ -651,8 +815,12 @@ class Upstream:
             else:
                 if not task["charged"]:
                     task["charged"] = True
-                    task["credit"] = 1.5
-                    self._charge(state, 1.5)
+                    credit = task.get("credit")
+                    if credit is None:
+                        credit = 1.5
+                    task["credit"] = credit
+                    if credit:
+                        self._charge(state, credit)
                 task["status"] = "succeeded"
         view = {"task_id": task["task_id"], "status": task["status"],
                 "next_poll_after_ms": 0}
@@ -674,6 +842,48 @@ class Upstream:
         elif task["status"] == "failed":
             view["error"] = {"message": task.get("error") or "预览环境模拟的图像生成失败"}
         return view
+
+    def _miora_merge_layers_problem(self, params, state):
+        if not isinstance(params, dict):
+            return "params 无效"
+        width, height = params.get("width"), params.get("height")
+        if type(width) is not int or not 1 <= width <= 8192:
+            return "width 无效"
+        if type(height) is not int or not 1 <= height <= 8192:
+            return "height 无效"
+        background = params.get("background")
+        if background is not None and (not isinstance(background, str) or len(background) > 64):
+            return "background 无效"
+        layers = params.get("layers")
+        if not isinstance(layers, list) or not 1 <= len(layers) <= 32:
+            return "layers 无效"
+        allowed = {"media", "bbox", "z_index", "rotation", "flip_h", "flip_v", "opacity"}
+        for layer in layers:
+            if not isinstance(layer, dict) or any(key not in allowed for key in layer):
+                return "layer 无效"
+            media = layer.get("media")
+            if not isinstance(media, dict) or not isinstance(media.get("file_key"), str):
+                return "layer media 无效"
+            record = self._miora_uploads.get(media["file_key"])
+            if record is None or record["owner"] != state.account.key or not record["uploaded"]:
+                return "layer 素材不存在"
+            bbox = layer.get("bbox")
+            if (not isinstance(bbox, list) or len(bbox) != 4
+                    or any(type(value) is not int for value in bbox)):
+                return "layer bbox 无效"
+            if "z_index" in layer and type(layer["z_index"]) is not int:
+                return "layer z_index 无效"
+            if "rotation" in layer and (isinstance(layer["rotation"], bool)
+                                        or not isinstance(layer["rotation"], (int, float))):
+                return "layer rotation 无效"
+            for flag in ("flip_h", "flip_v"):
+                if flag in layer and type(layer[flag]) is not bool:
+                    return f"layer {flag} 无效"
+            if "opacity" in layer and (isinstance(layer["opacity"], bool)
+                                       or not isinstance(layer["opacity"], (int, float))
+                                       or not 0 <= layer["opacity"] <= 1):
+                return "layer opacity 无效"
+        return None
 
     def _miora_validate_params(self, params, state):
         if not isinstance(params, dict):
@@ -722,6 +932,19 @@ class Upstream:
                            or not isinstance(item.get("file_key"), str)
                            or not item["file_key"].strip() for item in references)):
                 return fail(400, "references must be an array of {file_key} objects", code=10001)
+            model_row = next((item for item in image_caps["models"] if item["model_id"] == model), None)
+            supports_watermark = bool((model_row or {}).get("capabilities", {}).get("supportsWatermark"))
+            if "output_format" in params:
+                output_format = params.get("output_format")
+                if (not isinstance(output_format, str)
+                        or output_format.strip().lower() not in ("png", "jpeg", "jpg", "webp")):
+                    return fail(400, "output_format 无效", code=10001)
+                params["output_format"] = output_format.strip().lower()
+            if "footnote" in params:
+                if not supports_watermark:
+                    return fail(400, f"模型 {model} 不支持水印控制参数 footnote", code=10001)
+                if not isinstance(params.get("footnote"), str):
+                    return fail(400, "footnote 必须是字符串", code=10001)
         elif capability == "video.generate":
             models = {item["model_id"] for item in MIORA_CAPABILITIES["models"]}
             if model not in models:
@@ -729,6 +952,10 @@ class Upstream:
             problem = self._miora_validate_params(params, state)
             if problem:
                 return fail(400, problem)
+        elif capability == miora_media.CAPABILITY_MERGE_LAYERS:
+            problem = self._miora_merge_layers_problem(params, state)
+            if problem:
+                return fail(400, problem, code=10001)
         else:
             return fail(400, "unsupported capability")
         idem = request.headers.get("idempotency-key")
@@ -740,17 +967,27 @@ class Upstream:
                 delay = 0 if task.get("kind") == "image" else 500
                 return ok({"task_id": task["task_id"], "status": task["status"],
                            "next_poll_after_ms": delay})
-        if capability == miora_media.CAPABILITY_IMAGE:
+        if capability in (miora_media.CAPABILITY_IMAGE, miora_media.CAPABILITY_MERGE_LAYERS):
             task_id = "miora-" + uuid.uuid4().hex[:24]
-            directives = dict(DIRECTIVE.findall(prompt))
-            raw_n = params.get("n")
-            count = (raw_n if type(raw_n) is int
-                     and 1 <= raw_n <= media_generation.MAX_IMAGE_ITEMS else 1)
+            if capability == miora_media.CAPABILITY_MERGE_LAYERS:
+                prompt = ""
+                directives = {}
+                count = 1
+                credit = 0.0
+                task_model = model or miora_media.CAPABILITY_MERGE_LAYERS
+            else:
+                directives = dict(DIRECTIVE.findall(prompt))
+                raw_n = params.get("n")
+                count = (raw_n if type(raw_n) is int
+                         and 1 <= raw_n <= media_generation.MAX_IMAGE_ITEMS else 1)
+                credit = None
+                task_model = model
             self._miora_tasks[task_id] = {
-                "task_id": task_id, "kind": "image", "owner": state.account.key, "model": model,
+                "task_id": task_id, "kind": "image", "owner": state.account.key, "model": task_model,
                 "prompt": prompt, "preview_fail": "fail" in directives,
                 "preview_expired": "expired" in directives,
-                "at": time.time(), "charged": False, "status": "processing", "count": count}
+                "at": time.time(), "charged": False, "status": "processing", "count": count,
+                "credit": credit}
             if idempotent_key is not None:
                 self._miora_idempotency[idempotent_key] = task_id
             return ok({"task_id": task_id, "status": "processing", "next_poll_after_ms": 0})

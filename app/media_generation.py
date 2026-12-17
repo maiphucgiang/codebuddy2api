@@ -8,8 +8,8 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-# Profiles verified against the paid media endpoints; extend only after live checks.
-MEDIA_PROFILES = frozenset({"cn-cli"})
+# All verified product profiles share the media endpoints; only their fixed endpoint differs.
+MEDIA_PROFILES = frozenset({"cn-cli", "cn-work", "intl-cli", "intl-work"})
 
 # Static families, listed model by model; account catalogs extend the validation set.
 IMAGE_TEXT_MODELS = (

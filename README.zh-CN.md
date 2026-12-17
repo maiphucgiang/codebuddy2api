@@ -48,9 +48,9 @@ Compose 默认拉取 `latest`（`CODEBUDDY2API_IMAGE=ghcr.io/maiphucgiang/codebu
 | Anthropic Messages | `http://127.0.0.1:8787` |
 | MCP（web_search + web_fetch 工具） | `http://127.0.0.1:8787/v1/mcp` |
 | REST 联网搜索 / 抓取 | `POST http://127.0.0.1:8787/v1/search` / `POST http://127.0.0.1:8787/v1/fetch` |
-| 图像 / 视频生成 | `POST http://127.0.0.1:8787/v1/images/generations` / `POST /v1/images/edits` / `POST /v1/videos` |
+| 图像 / 视频 / 语音 | `POST http://127.0.0.1:8787/v1/images/generations` / `POST /v1/images/edits` / `POST /v1/images/merge-layers` / `POST /v1/videos` / `POST /v1/audio/speech` / `POST /v1/audio/transcriptions` |
 
-- 媒体生成按上游积分计费，只路由到已实测验证的账号产品；见[媒体生成](docs/clients.zh-CN.md#媒体生成)。
+- 媒体与语音请求按上游积分计费，覆盖全部四种已实测验证的账号产品（`cn-cli`、`cn-work`、`intl-cli`、`intl-work`）；见[媒体生成](docs/clients.zh-CN.md#媒体生成)。
 
 - **API Key**：使用「密钥管理」创建的密钥，或外部配置的管理密钥；WebUI 管理 Cookie 不能调用 `/v1/*`。
 - **模型**：使用 WebUI 中的对外 ID，或查询 `GET /v1/models`。

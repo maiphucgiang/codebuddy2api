@@ -64,7 +64,8 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(media_generation.DEFAULT_VIDEO_MODEL, "minimax-video-h3")
         self.assertEqual(media_generation.model_kinds("hy-image-3.5-preview"), ("image", "edit"))
         self.assertEqual(media_generation.catalog_kinds({"tags": ["text-to-image"]}), ("image",))
-        self.assertEqual(media_generation.MEDIA_PROFILES, frozenset({"cn-cli"}))
+        self.assertEqual(media_generation.MEDIA_PROFILES,
+                         frozenset({"cn-cli", "cn-work", "intl-cli", "intl-work"}))
 
     def test_catalog_kinds_exact_tags(self):
         self.assertEqual(media_generation.catalog_kinds({"id": "x", "tags": ["text-to-image"]}), ("image",))
@@ -510,7 +511,7 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
 
     def setUp(self):
         super().setUp()
-        self.allowed_profiles = {"cn-cli"}
+        self.allowed_profiles = set(fixtures.PROFILES)
         self.media_root = _Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = MediaStore(self.media_root)
         self.addCleanup(self.store.close)
@@ -848,15 +849,17 @@ class MediaRoutingTests(fixtures.RegionRoutingTests):
     # -- selection and failover ------------------------------------------------------------
 
     def test_media_account_requires_profile_credit_and_dynamic_catalog(self):
-        # Only intl accounts exist: no whitelisted media profile.
+        # International accounts share the media endpoints on their own fixed host.
         self.configure_media(profiles=("intl-cli", "intl-work"))
+        result = self.client.post("/v1/images/generations", json={"prompt": "x"})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertIn(self.media_requests[-1].headers["x-user-id"], {"intl-cli", "intl-work"})
+        # Every profile requires a positive balance.
+        self.configure_media(profiles=fixtures.PROFILES,
+                             balances={profile: 0 for profile in fixtures.PROFILES})
         result = self.client.post("/v1/images/generations", json={"prompt": "x"})
         self.assertEqual(result.status_code, 503)
         self.assertEqual(result.json()["error"]["code"], "no_media_account")
-        # Whitelisted profile but zero balance.
-        self.configure_media(balances={"cn-cli": 0})
-        result = self.client.post("/v1/images/generations", json={"prompt": "x"})
-        self.assertEqual(result.status_code, 503)
         # Static media models defer to upstream even when a synced root table omits them.
         self.configure_media(balances={"cn-cli": 100})
         self.account_catalogs({"cn-cli": [fixtures.model("shared-model")]},
