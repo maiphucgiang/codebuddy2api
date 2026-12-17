@@ -7,11 +7,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # Allow direct exe
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import socket
 import struct
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -136,6 +138,13 @@ class ContractTests(unittest.TestCase):
         self.assertIs(miora.cached_capabilities(cache, "cn-cli:acct", now=159.0), parsed)
         self.assertIsNone(miora.cached_capabilities(cache, "cn-cli:acct", now=161.0))
         self.assertIsNone(miora.cached_capabilities(cache, "missing"))
+        miora.store_capability_failure(cache, "cn-cli:bad", "HTTP 500：busy",
+                                       now=100.0, ttl=20)
+        self.assertIsNone(miora.cached_capabilities(cache, "cn-cli:bad", now=110.0))
+        self.assertEqual(miora.cached_capability_failure(cache, "cn-cli:bad", now=110.0),
+                         "HTTP 500：busy")
+        self.assertIsNone(miora.cached_capability_failure(cache, "cn-cli:bad", now=121.0))
+        self.assertIsNone(miora.cached_capability_failure(cache, "cn-cli:acct", now=110.0))
         with self.assertRaises(media_generation.MediaUpstreamError) as caught:
             miora.parse_capabilities({"code": 10001, "msg": "无权限", "error_code": "forbidden",
                                       "retryable": True, "retry_after_seconds": 3})
@@ -212,6 +221,26 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "大小上限"):
             miora_video.validate_video_request(
                 small, req, {"first_frame": [{"format": "png", "size": 10}]})
+
+    def test_resolution_is_normalized_before_allowed_seconds_check(self):
+        parsed = miora.parse_capabilities({"data": {"capabilities": [capabilities_payload()]}})
+        happy = miora_video.video_model(parsed, "custom-model-happywan")
+        capabilities = copy.deepcopy(happy["capabilities"])
+        capabilities["allowedSecondsByResolution"] = {"720P": [5, 10]}
+        model = dict(happy, capabilities=capabilities)
+        request = miora_video.parse_video_request(
+            {"prompt": "x", "resolution": "720p", "seconds": 5}, "custom-model-happywan")
+        resolved = miora_video.validate_video_request(model, request)
+        self.assertEqual((resolved["resolution"], resolved["seconds"]), ("720P", 5))
+        request = miora_video.parse_video_request(
+            {"prompt": "x", "resolution": "720p", "seconds": 7}, "custom-model-happywan")
+        with self.assertRaisesRegex(ValueError, "resolution=720P 时 seconds"):
+            miora_video.validate_video_request(model, request)
+        # The canonical default resolution is also checked for omitted resolutions.
+        request = miora_video.parse_video_request(
+            {"prompt": "x", "seconds": 7}, "custom-model-happywan")
+        with self.assertRaisesRegex(ValueError, "resolution=720P 时 seconds"):
+            miora_video.validate_video_request(model, request)
 
     def test_task_parsing_status_mapping_and_credit(self):
         task_id = "t1"
@@ -441,7 +470,7 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
         self.assertEqual(self.capabilities_calls, 1)
         self.client.get("/v1/models")
         self.assertEqual(self.capabilities_calls, 1)  # Cached per account/profile.
-        # Capability fetch failures are not cached; legacy static models still work.
+        # Capability fetch failures use a short negative cache; legacy static models still work.
         self.capability_status = 500
         miora.clear_capabilities(converter._cm_capability_cache(self.entries["cn-cli"]["cm"]))
         legacy = self.client.post("/v1/videos", json={"prompt": "dance", "model": "minimax-video-h3"})
@@ -451,9 +480,11 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
         refused = self.client.post("/v1/videos", json={"prompt": "x", "model": "custom-model-happywan"})
         self.assertGreaterEqual(refused.status_code, 500)
         self.assertEqual(refused.json()["error"]["code"], "miora_capabilities_unavailable")
-        self.assertEqual(self.capabilities_calls, 3)
+        self.assertEqual(self.capabilities_calls, 2)  # Negative cache avoids another upstream call.
         # Recovering capabilities routes capability models through /miora/v1/tasks.
         self.capability_status = 200
+        for entry in converter._cm_capability_cache(self.entries["cn-cli"]["cm"]).values():
+            entry["expires"] = 0
         submitted = self.client.post("/v1/videos", json={"prompt": "a cat", "model": "custom-model-happywan"})
         self.assertEqual(submitted.status_code, 200, submitted.text)
         self.assertEqual(submitted.json()["model"], "custom-model-happywan")
@@ -496,6 +527,148 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
         disabled = self.client.post("/v1/videos", json={"model": "cap-alias", "prompt": "x"})
         self.assertEqual(disabled.status_code, 404)
         self.assertEqual(len(self.task_submits), before)
+
+    def test_capability_failure_negative_cache_and_recovery(self):
+        self._setup_capability_accounts("cn-cli")
+        self.capability_status = 500
+        for _ in range(2):
+            failed = self.client.post("/v1/videos", json={
+                "model": "custom-model-happywan", "prompt": "x"})
+            self.assertEqual(failed.status_code, 502, failed.text)
+            self.assertEqual(self.capabilities_calls, 1)  # Failure is negative-cached.
+        listing = self.client.get("/v1/models")
+        ids = {item["id"] for item in listing.json()["data"]}
+        self.assertNotIn("custom-model-happywan", ids)
+        self.assertIn("minimax-video-h3", ids)
+        self.assertEqual(self.capabilities_calls, 1)
+        # Legacy static models still work while capability discovery is in backoff.
+        legacy = self.client.post("/v1/videos", json={
+            "model": "minimax-video-h3", "prompt": "dance"})
+        self.assertEqual(legacy.status_code, 200, legacy.text)
+        self.assertEqual(self.capabilities_calls, 1)
+        # Once the negative-cache entry expires, discovery retries and recovers.
+        cache = converter._cm_capability_cache(self.entries["cn-cli"]["cm"])
+        for entry in cache.values():
+            entry["expires"] = 0
+        self.capability_status = 200
+        submitted = self.client.post("/v1/videos", json={
+            "model": "custom-model-happywan", "prompt": "cat"})
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        self.assertEqual(self.capabilities_calls, 2)
+        self.assertEqual(self.store.get_task(submitted.json()["id"])["backend"], "miora")
+
+    def test_sync_capability_discovery_is_concurrent_and_bounded(self):
+        self.add_account("cn2", "cn-cli")
+        self._setup_capability_accounts("cn-cli", "cn2")
+        for profile in ("cn-cli", "cn2"):
+            miora.clear_capabilities(
+                converter._cm_capability_cache(self.entries[profile]["cm"]))
+        barrier = threading.Barrier(2)
+        seen = []
+        lock = threading.Lock()
+
+        def concurrent_fetch(headers, *, timeout=0):
+            with lock:
+                seen.append(headers.get("X-User-Id"))
+            barrier.wait(timeout=2)
+            return miora.parse_capabilities({"data": {
+                "capabilities": [self.capability_payload]}})
+
+        with patch.object(miora, "fetch_capabilities_sync", side_effect=concurrent_fetch):
+            started = time.monotonic()
+            listing = self.client.get("/v1/models")
+            elapsed = time.monotonic() - started
+        self.assertEqual(listing.status_code, 200, listing.text)
+        self.assertEqual(set(seen), {"cn-cli", "cn2"})
+        self.assertLess(elapsed, 1.5)
+        ids = {item["id"] for item in listing.json()["data"]}
+        self.assertIn("custom-model-happywan", ids)
+
+    def test_async_capability_discovery_is_concurrent(self):
+        self.add_account("cn2", "cn-cli")
+        self._setup_capability_accounts("cn-cli", "cn2")
+        active = {"now": 0, "peak": 0, "calls": 0}
+
+        async def concurrent_fetch(headers, *, timeout=None):
+            active["calls"] += 1
+            active["now"] += 1
+            active["peak"] = max(active["peak"], active["now"])
+            try:
+                await asyncio.sleep(0.15)
+            finally:
+                active["now"] -= 1
+            return miora.parse_capabilities({"data": {
+                "capabilities": [self.capability_payload]}})
+
+        with patch.object(miora, "fetch_capabilities_async", side_effect=concurrent_fetch):
+            started = time.monotonic()
+            submitted = self.client.post("/v1/videos", json={
+                "model": "custom-model-happywan", "prompt": "cat"})
+            elapsed = time.monotonic() - started
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        self.assertEqual((active["calls"], active["peak"]), (2, 2))
+        self.assertLess(elapsed, 0.3)
+
+    def test_listing_and_legacy_capability_timeouts_are_bounded(self):
+        self._setup_capability_accounts("cn-cli")
+
+        def hanging_sync(headers, *, timeout=0):
+            time.sleep(0.35)
+            return {}
+
+        with patch.object(miora, "fetch_capabilities_sync", side_effect=hanging_sync), \
+                patch.object(miora, "CAPABILITIES_LISTING_TIMEOUT", 0.05):
+            started = time.monotonic()
+            listing = self.client.get("/v1/models")
+            elapsed = time.monotonic() - started
+        self.assertEqual(listing.status_code, 200, listing.text)
+        self.assertLess(elapsed, 0.25)
+        ids = {item["id"] for item in listing.json()["data"]}
+        self.assertNotIn("custom-model-happywan", ids)
+        self.assertIn("minimax-video-h3", ids)
+        miora.clear_capabilities(
+            converter._cm_capability_cache(self.entries["cn-cli"]["cm"]))
+
+        calls = {"count": 0}
+
+        async def hanging_async(headers, *, timeout=None):
+            calls["count"] += 1
+            await asyncio.sleep(1.0)
+            return {}
+
+        with patch.object(miora, "fetch_capabilities_async", side_effect=hanging_async), \
+                patch.object(miora, "CAPABILITIES_LEGACY_TIMEOUT", 0.05):
+            started = time.monotonic()
+            legacy = self.client.post("/v1/videos", json={
+                "model": "minimax-video-h3", "prompt": "dance"})
+            elapsed = time.monotonic() - started
+            self.assertEqual(legacy.status_code, 200, legacy.text)
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(calls["count"], 1)
+            # The timeout failure is negative-cached for the short legacy path as well.
+            repeat = self.client.post("/v1/videos", json={
+                "model": "minimax-video-h3", "prompt": "dance"})
+            self.assertEqual(repeat.status_code, 200, repeat.text)
+            self.assertEqual(calls["count"], 1)
+
+    def test_single_credential_mode_lists_capability_models_and_guards_chat(self):
+        self._setup_capability_accounts("cn-cli")
+        cm = self.entries["cn-cli"]["cm"]
+        with patch.dict(converter.CONFIG, {"cred_pool": None, "cred": cm}):
+            entries = converter._miora_source_entries()
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["profile"], "cn-cli")
+            self.assertEqual(entries[0]["account_key"],
+                             self.entries["cn-cli"]["account_key"])
+            listing = self.client.get("/v1/models")
+            self.assertEqual(listing.status_code, 200, listing.text)
+            ids = {item["id"] for item in listing.json()["data"]}
+            self.assertIn("custom-model-happywan", ids)
+            chat = self.client.post("/v1/chat/completions", json={
+                "model": "custom-model-happywan",
+                "messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(chat.status_code, 400)
+            self.assertEqual(chat.json()["error"]["code"], "media_model_not_chat")
 
     def test_uploads_frames_references_and_public_validation(self):
         self._setup_capability_accounts("cn-cli")

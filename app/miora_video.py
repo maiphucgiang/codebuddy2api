@@ -318,6 +318,15 @@ def validate_video_request(model_entry: dict, request: dict,
             _check_count(capabilities, resolved["reference_audios"],
                          "referenceAudiosRange", "参考音频")
 
+    if resolved.get("resolution") is not None:
+        allowed = capabilities.get("resolutions") or capabilities.get("allowedResolutions")
+        if isinstance(allowed, list) and allowed:
+            canonical = _match_choice(resolved["resolution"], allowed)
+            if canonical is None:
+                choices = " / ".join(str(item) for item in allowed)
+                raise ValueError(f"resolution 必须是 {choices} 之一")
+            resolved["resolution"] = canonical
+
     if resolved.get("seconds") is not None:
         seconds = resolved["seconds"]
         low, high = _range_bounds(capabilities, "secondsRange")
@@ -343,15 +352,6 @@ def validate_video_request(model_entry: dict, request: dict,
                 if choices and seconds not in choices:
                     raise ValueError(
                         f"resolution={effective} 时 seconds 仅支持 {'、'.join(str(item) for item in choices)}")
-
-    if resolved.get("resolution") is not None:
-        allowed = capabilities.get("resolutions") or capabilities.get("allowedResolutions")
-        if isinstance(allowed, list) and allowed:
-            canonical = _match_choice(resolved["resolution"], allowed)
-            if canonical is None:
-                choices = " / ".join(str(item) for item in allowed)
-                raise ValueError(f"resolution 必须是 {choices} 之一")
-            resolved["resolution"] = canonical
 
     if resolved.get("aspect_ratio") is not None:
         if capabilities.get("supportsAspectRatioParam") is False:

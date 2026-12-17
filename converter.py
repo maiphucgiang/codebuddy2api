@@ -5975,26 +5975,61 @@ def _miora_cached_for_entry(entry):
         _cm_capability_cache(cm), miora.cache_key(profile, identity))
 
 
-def _miora_capabilities_for_headers_sync(headers: dict, cm) -> dict:
-    profile, identity = _miora_identity(headers)
-    key = miora.cache_key(profile, identity)
-    cache = _cm_capability_cache(cm)
+def _miora_cached_capability(cache: dict, key: str):
     cached = miora.cached_capabilities(cache, key)
     if cached is not None:
         return cached
-    capabilities = miora.fetch_capabilities_sync(headers)
-    miora.store_capabilities(cache, key, capabilities)
-    return capabilities
+    failure = miora.cached_capability_failure(cache, key)
+    if failure is not None:
+        raise miora.MioraHTTPError(0, message=failure)
+    return None
 
 
-async def _miora_capabilities_for_headers(headers: dict, cm) -> dict:
+def _miora_capabilities_for_headers_sync(headers: dict, cm, *, timeout=None) -> dict:
     profile, identity = _miora_identity(headers)
     key = miora.cache_key(profile, identity)
     cache = _cm_capability_cache(cm)
-    cached = miora.cached_capabilities(cache, key)
+    cached = _miora_cached_capability(cache, key)
     if cached is not None:
         return cached
-    capabilities = await miora.fetch_capabilities_async(headers)
+    timeout = miora.CAPABILITIES_TIMEOUT if timeout is None else float(timeout)
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(miora.fetch_capabilities_sync, headers, timeout=timeout)
+    try:
+        try:
+            capabilities = future.result(timeout=timeout)
+        except TimeoutError as error:
+            future.cancel()
+            failure = miora.MioraHTTPError(0, message="能力列表请求超时")
+            miora.store_capability_failure(cache, key, _miora_error_text(failure))
+            raise failure from error
+        except Exception as error:
+            miora.store_capability_failure(cache, key, _miora_error_text(error))
+            raise
+        miora.store_capabilities(cache, key, capabilities)
+        return capabilities
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+async def _miora_capabilities_for_headers(headers: dict, cm, *, timeout=None) -> dict:
+    profile, identity = _miora_identity(headers)
+    key = miora.cache_key(profile, identity)
+    cache = _cm_capability_cache(cm)
+    cached = _miora_cached_capability(cache, key)
+    if cached is not None:
+        return cached
+    timeout = miora.CAPABILITIES_TIMEOUT if timeout is None else float(timeout)
+    try:
+        capabilities = await asyncio.wait_for(
+            miora.fetch_capabilities_async(headers, timeout=timeout), timeout=timeout)
+    except TimeoutError as error:
+        failure = miora.MioraHTTPError(0, message="能力列表请求超时")
+        miora.store_capability_failure(cache, key, _miora_error_text(failure))
+        raise failure from error
+    except Exception as error:
+        miora.store_capability_failure(cache, key, _miora_error_text(error))
+        raise
     miora.store_capabilities(cache, key, capabilities)
     return capabilities
 
@@ -6037,44 +6072,75 @@ def _miora_source_entries(model=None, *, require_eligible=False) -> list:
     cm = CONFIG.get("cred")
     if cm is None:
         return []
-    return [{"cm": cm}]
+    try:
+        with cm._lock:
+            headers = cm.get_headers()
+        profile, identity = _miora_identity(headers)
+    except Exception:
+        return [{"cm": cm}]
+    return [{"cm": cm, "profile": profile, "account_key": identity}]
 
 
-def _miora_discover_sync() -> list:
-    results = []
-    for entry in _miora_source_entries():
+def _miora_discover_sync(*, timeout=None) -> list:
+    entries = _miora_source_entries()
+    if not entries:
+        return []
+    timeout = miora.CAPABILITIES_LISTING_TIMEOUT if timeout is None else float(timeout)
+
+    def discover(entry):
         try:
             headers, profile, identity = _miora_entry_headers(entry)
             if profile not in media_generation.MEDIA_PROFILES:
-                continue
+                return None
             entry = {**entry, "profile": profile, "account_key": identity}
-            capabilities = _miora_capabilities_for_headers_sync(headers, entry["cm"])
+            capabilities = _miora_capabilities_for_headers_sync(
+                headers, entry["cm"], timeout=timeout)
         except Exception as error:
             perf_metrics.inc("miora_capability_failures")
             _log(f"[models] 视频能力列表获取失败: {type(error).__name__}")
-            continue
-        results.append({"entry": entry, "profile": profile, "identity": identity,
-                        "capabilities": capabilities})
-    return results
+            return None
+        return {"entry": entry, "profile": profile, "identity": identity,
+                "capabilities": capabilities}
+
+    executor = ThreadPoolExecutor(max_workers=min(8, len(entries)))
+    try:
+        futures = [executor.submit(discover, entry) for entry in entries]
+        results = []
+        for future in futures:
+            try:
+                row = future.result()
+            except Exception:
+                row = None
+            if row is not None:
+                results.append(row)
+        return results
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
-async def _miora_discover_async(model=None, *, require_eligible=False) -> list:
-    results = []
-    for entry in _miora_source_entries(model, require_eligible=require_eligible):
+async def _miora_discover_async(model=None, *, require_eligible=False, timeout=None) -> list:
+    entries = _miora_source_entries(model, require_eligible=require_eligible)
+    if not entries:
+        return []
+    timeout = miora.CAPABILITIES_TIMEOUT if timeout is None else float(timeout)
+
+    async def discover(entry):
         try:
             headers, profile, identity = await run_in_threadpool(_miora_entry_headers, entry)
             if profile not in media_generation.MEDIA_PROFILES:
-                continue
+                return None
             entry = {**entry, "profile": profile, "account_key": identity}
             if require_eligible and model and not model_policy.route_allowed(CONFIG, entry, model):
-                continue
-            capabilities = await _miora_capabilities_for_headers(headers, entry["cm"])
+                return None
+            capabilities = await _miora_capabilities_for_headers(
+                headers, entry["cm"], timeout=timeout)
         except Exception as error:
-            results.append({"entry": entry, "error": _miora_error_text(error)})
-            continue
-        results.append({"entry": entry, "profile": profile, "identity": identity,
-                        "capabilities": capabilities})
-    return results
+            return {"entry": entry, "error": _miora_error_text(error)}
+        return {"entry": entry, "profile": profile, "identity": identity,
+                "capabilities": capabilities}
+
+    rows = await asyncio.gather(*(discover(entry) for entry in entries))
+    return [row for row in rows if row is not None]
 
 
 def _media_account_serves(entry, model) -> bool:
@@ -7367,7 +7433,10 @@ async def create_video(request: Request,
         _media_check_model(model, "video")
     store = _media_store()
     rid = _request_id()
-    discovery = await _miora_discover_async(model, require_eligible=True)
+    legacy_video = "video" in known_kinds
+    discovery = await _miora_discover_async(
+        model, require_eligible=True,
+        timeout=miora.CAPABILITIES_LEGACY_TIMEOUT if legacy_video else None)
     successful = [row for row in discovery if row.get("error") is None]
     capability_rows = []
     for row in successful:
@@ -7377,7 +7446,6 @@ async def create_video(request: Request,
     if capability_rows:
         return await _submit_miora_video(store, payload, requested_model, model,
                                          capability_rows, principal, rid)
-    legacy_video = "video" in known_kinds
     if not legacy_video:
         if successful:
             _media_check_model(model, "video")

@@ -24,7 +24,10 @@ TASKS_PATH = MIORA_PREFIX + "/tasks"
 TASKS_BATCH_GET_PATH = MIORA_PREFIX + "/tasks/batch-get"
 
 CAPABILITIES_TTL = 60.0
+CAPABILITIES_FAILURE_TTL = 20.0
 CAPABILITIES_TIMEOUT = 20.0
+CAPABILITIES_LISTING_TIMEOUT = 5.0
+CAPABILITIES_LEGACY_TIMEOUT = 3.0
 UPLOAD_TIMEOUT = 120.0
 INPUT_DOWNLOAD_TIMEOUT = 60.0
 MAX_REFERENCE_CHARS = media_generation.MAX_IMAGE_REF_CHARS
@@ -118,15 +121,39 @@ def cached_capabilities(store, key: str, *, now=None):
         return None
     expires = entry.get("expires")
     capabilities = entry.get("capabilities")
+    if entry.get("failed") is True:
+        return None
     if not isinstance(expires, (int, float)) or expires <= (time.time() if now is None else now):
         return None
     return capabilities if isinstance(capabilities, dict) else None
+
+
+def cached_capability_failure(store, key: str, *, now=None):
+    """Return the cached failure message while a negative-cache entry is fresh."""
+    if not isinstance(store, dict):
+        return None
+    entry = store.get(key)
+    if not isinstance(entry, dict) or entry.get("failed") is not True:
+        return None
+    expires = entry.get("expires")
+    if not isinstance(expires, (int, float)) or expires <= (time.time() if now is None else now):
+        return None
+    message = entry.get("message")
+    return message if isinstance(message, str) and message else "能力列表获取失败"
 
 
 def store_capabilities(store: dict, key: str, capabilities: dict, *, now=None, ttl=None) -> None:
     ttl = CAPABILITIES_TTL if ttl is None else ttl
     store[key] = {"expires": (time.time() if now is None else now) + float(ttl),
                   "capabilities": capabilities}
+
+
+def store_capability_failure(store: dict, key: str, message: str = "", *, now=None, ttl=None) -> None:
+    """Cache one failed capability discovery for a short backoff window."""
+    ttl = CAPABILITIES_FAILURE_TTL if ttl is None else ttl
+    text = message.strip()[:500] if isinstance(message, str) and message.strip() else "能力列表获取失败"
+    store[key] = {"expires": (time.time() if now is None else now) + float(ttl),
+                  "failed": True, "message": text}
 
 
 def clear_capabilities(store, key: str | None = None) -> None:
@@ -166,7 +193,7 @@ def _parse_capability_reply(status: int, raw: bytes) -> dict:
 
 
 async def fetch_capabilities_async(headers: dict, *, timeout: float = CAPABILITIES_TIMEOUT) -> dict:
-    """Fetch and parse the account capability list; failures are never cached here."""
+    """Fetch and parse one account capability list; callers apply success and failure TTLs."""
     url = url_for_headers(headers, CAPABILITIES_PATH)
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
