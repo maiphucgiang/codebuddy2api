@@ -27,6 +27,7 @@ from app.client_versions import (
     ClientVersionError,
     ClientVersionStore,
     ClientVersionSync,
+    _segment,
     compare_versions,
     load_defaults,
     parse_config_bytes,
@@ -88,6 +89,7 @@ class ConfigValidationTests(unittest.TestCase):
 
     def test_version_values_are_bounded_ascii_dotted_strings(self):
         bad_versions = ["", "1", "v1.2.3", "1.2 3", "1.2\n", "a.b", "1..2", "1.2.3;rm",
+                        "2.beta", "2.191.rc1", "2.191.1-rc1", "1.2.3-alpha",
                         123, None, "1." + "1" * 64]
         for value in bad_versions:
             payload = copy.deepcopy(DEFAULTS)
@@ -122,6 +124,12 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertGreater(compare_versions("2.191.10", "2.191.9"), 0)
         self.assertGreater(compare_versions("5.10.0", "5.9.9"), 0)
         self.assertLess(compare_versions("5.12.5", "5.13.1"), 0)
+        self.assertEqual(_segment("abc"), (0, "abc"))
+        self.assertEqual(_segment(""), (0, ""))
+        self.assertEqual(_segment(None), (0, ""))
+        self.assertEqual(_segment("12.rc"), (12, ".rc"))
+        self.assertNotEqual(compare_versions("2.beta", "2.191.1"), 0)
+        self.assertEqual(compare_versions(None, ""), 0)
 
 
 class StoreTests(unittest.TestCase):
@@ -330,6 +338,23 @@ class SyncTests(unittest.TestCase):
                 service.check_loop()
         sleep.assert_called_once_with(client_versions.CHECK_INTERVAL)
         self.assertEqual(len(self.requests), 1)
+
+    def test_check_and_loop_record_unexpected_errors_without_exiting(self):
+        service = self.service()
+        with patch.object(service, "_fetch", side_effect=RuntimeError("broken")):
+            view = service.check(force=True)
+        self.assertEqual(view["error"], "检查客户端版本失败")
+        seen = []
+        def sleep_twice(interval):
+            seen.append(service.view()["error"])
+            if len(seen) >= 2:
+                raise StopIteration
+        with patch.object(service, "check", side_effect=[RuntimeError("unexpected"), None]) as check, \
+                patch.object(client_versions.time, "sleep", side_effect=sleep_twice):
+            with self.assertRaises(StopIteration):
+                service.check_loop()
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(len(seen), 2)
 
     def test_sync_applies_only_requested_client_and_audits(self):
         remote = self.remote()

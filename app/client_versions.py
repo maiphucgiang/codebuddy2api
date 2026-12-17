@@ -20,7 +20,7 @@ REMOTE_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/{BRANCH}/client_ve
 CHECK_INTERVAL = 6 * 3600
 REQUEST_TIMEOUT = 15
 MAX_CONFIG_BYTES = 64 * 1024
-VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9A-Za-z-]+)+\Z")
+VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)+\Z")
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "client_versions.json"
 OVERRIDE_FILENAME = "client_versions.local.json"
 
@@ -134,12 +134,20 @@ def _merge(defaults, override):
 
 
 def _segment(value):
+    if not isinstance(value, str):
+        value = "" if value is None else str(value)
     match = re.match(r"([0-9]+)(.*)\Z", value)
+    if match is None:
+        return 0, value
     return int(match.group(1)), match.group(2)
 
 
 def compare_versions(left, right):
-    """Compare dotted versions numerically; non-numeric suffixes order lexically."""
+    """Compare dotted versions numerically; malformed segments never raise."""
+    if not isinstance(left, str):
+        left = "" if left is None else str(left)
+    if not isinstance(right, str):
+        right = "" if right is None else str(right)
     a = [_segment(part) for part in left.split(".")]
     b = [_segment(part) for part in right.split(".")]
     for index in range(max(len(a), len(b))):
@@ -359,7 +367,11 @@ class ClientVersionSync:
 
     def check_loop(self):
         while True:
-            self.check()
+            try:
+                self.check()
+            except Exception:
+                with self._lock:
+                    self._error = "检查客户端版本失败"
             time.sleep(self._interval)
 
     def view(self):
