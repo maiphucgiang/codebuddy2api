@@ -13,6 +13,8 @@ from app.request_context import PATHS
 
 _GATED_PATHS = tuple(PATHS)
 _BODY_PATHS = (*_GATED_PATHS, "/v1/messages/count_tokens")
+AUDIO_MULTIPART_OVERHEAD = 1024 * 1024
+_AUDIO_TRANSCRIPTIONS_PATH = "/v1/audio/transcriptions"
 
 
 def anthropic_path(path: str) -> bool:
@@ -84,6 +86,8 @@ class InboundBodyLimitMiddleware:
             limit = 0
         if limit <= 0:
             return await self.app(scope, receive, send)
+        if scope.get("path", "") == _AUDIO_TRANSCRIPTIONS_PATH:
+            limit += AUDIO_MULTIPART_OVERHEAD
 
         body = bytearray()
         more = True

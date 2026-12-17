@@ -156,7 +156,8 @@ class MioraFixture(unittest.TestCase):
 class MioraImageTests(MioraFixture):
     def setUp(self):
         super().setUp()
-        self.allowed_profiles = {"cn-cli"}
+        self.configure(profiles=("cn-cli",))
+        self.allowed_profiles = set(fixtures.PROFILES)
         self.requests = []
         self.media_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = media_store.MediaStore(self.media_root)

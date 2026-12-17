@@ -118,7 +118,7 @@ from app.site_routing import (INTERNATIONAL, PROFILE_ENDPOINTS, site_for_headers
                               refresh_url_for_auth, media_url_for_headers, embedding_url_for_headers,
                               paid_embedding_url_for_headers, rerank_url_for_headers)
 from app import dsml, hy4_markup, mcp_server, server_tools, web_fetch, web_search
-from app import media_generation, media_store, embeddings, rerank, miora, miora_video, miora_media
+from app import media_generation, media_store, embeddings, rerank, miora, miora_video, miora_media, audio
 from app.inbound_limits import anthropic_path
 from app.client_profiles import (cli_user_agent, credential_headers, credential_refresh_headers,
                                  catalog_cache_key, account_key, canonical_uid, enterprise_id_of,
@@ -5847,6 +5847,21 @@ MEDIA_REFERENCE_MAX_REDIRECTS = 3
 MEDIA_MIORA_POLL_MAX_ATTEMPTS = 3
 MEDIA_MIORA_POLL_RETRY_DELAY = 0.5
 MIORA_IMAGE_TIMEOUT = miora_media.IMAGE_TIMEOUT_SECONDS
+AUDIO_TTS_TIMEOUT = 180
+AUDIO_ASR_SYNC_TIMEOUT = 120
+AUDIO_ASR_REQUEST_TIMEOUT = 60
+AUDIO_ASR_UPLOAD_TIMEOUT = 120
+AUDIO_ASR_POLL_REQUEST_TIMEOUT = 30
+AUDIO_ASR_POLL_INTERVAL = audio.ASR_POLL_INTERVAL
+AUDIO_ASR_POLL_TIMEOUT = audio.ASR_POLL_TIMEOUT
+AUDIO_ASR_RATE_LIMIT_DELAY = audio.ASR_RATE_LIMIT_DELAY
+AUDIO_ASR_SYNC_MAX_BYTES = audio.ASR_SYNC_MAX_BYTES
+AUDIO_MAX_UPLOAD_BYTES = audio.ASR_MAX_UPLOAD_BYTES
+AUDIO_TTS_MODEL = audio.TTS_MODEL
+AUDIO_ASR_MODEL = audio.ASR_MODEL
+AUDIO_JSON_RESPONSE_LIMIT = MEDIA_MIORA_RESPONSE_LIMIT
+AUDIO_SPEECH_RESPONSE_LIMIT = 32 * 1024 * 1024
+AUDIO_ASR_PENDING_STATUSES = frozenset({"pending", "queued", "processing", "running", "in_progress"})
 _MEDIA_ID = re.compile(r"(img|vid)_[0-9a-f]{32}\Z")
 _MEDIA_PUBLIC_KINDS = {"image": "images", "video": "videos"}
 
@@ -6198,16 +6213,18 @@ def _media_account_base_reason(entry, model, *, rule=None, policy=None, region=N
     return None
 
 
-def _media_account_reason(entry, model, *, rule=None, policy=None, region=None):
+def _media_account_reason(entry, model, *, rule=None, policy=None, region=None,
+                          require_serves=True):
     """Return the media-specific reason an account cannot serve a model, or None."""
     reason = _media_account_base_reason(entry, model, rule=rule, policy=policy, region=region)
     if reason is not None:
         return reason
-    if not _media_account_serves(entry, model):
+    if require_serves and not _media_account_serves(entry, model):
         return "账号自身目录不支持模型"
     return None
 
-def _media_cred_for(model, tried=(), *, allowed_account_keys=None):
+
+def _media_cred_for(model, tried=(), *, allowed_account_keys=None, require_serves=True):
     """Lease one account allowed to serve paid media; mirror pool health and capacity."""
     pool = CONFIG.get("cred_pool")
     if pool is None:
@@ -6238,7 +6255,8 @@ def _media_cred_for(model, tried=(), *, allowed_account_keys=None):
     with pool._lock:
         candidates = []
         for entry in pool._entries:
-            if entry["cm"] in excluded or _media_account_reason(entry, model, policy=policy) is not None:
+            if entry["cm"] in excluded or _media_account_reason(
+                    entry, model, policy=policy, require_serves=require_serves) is not None:
                 continue
             if allowed_account_keys is not None and entry.get("account_key") not in allowed_account_keys:
                 continue
@@ -7649,14 +7667,17 @@ async def _miora_upload_reference(headers: dict, data: bytes, mime_type: str, ri
     return {"file_key": parsed["file_key"]}
 
 
-async def _miora_submit_task(headers: dict, model: str, params: dict, rid: str, cred):
+async def _miora_submit_task(headers: dict, model: str | None, params: dict, rid: str, cred, *,
+                             capability: str = miora_media.CAPABILITY_IMAGE):
     url = media_url_for_headers(headers, miora_media.TASKS_PATH)
     idempotency_key = uuid.uuid4().hex
+    body = {"capability": capability}
+    if model is not None:
+        body["model"] = model
+    body["params"] = params
     try:
         status, raw, response_headers = await _miora_http(
-            "POST", url, headers,
-            body={"capability": miora_media.CAPABILITY_IMAGE, "model": model, "params": params},
-            timeout=MEDIA_MIORA_SUBMIT_TIMEOUT,
+            "POST", url, headers, body=body, timeout=MEDIA_MIORA_SUBMIT_TIMEOUT,
             extra_headers={"Idempotency-Key": idempotency_key})
     except httpx.HTTPError as error:
         raise _miora_stage_transport_failure(error, replayable=True) from None
@@ -7845,7 +7866,7 @@ async def _miora_image_call(kind: str, model: str, payload: dict, *, prompt: str
     tool = miora_media.TOOL_TEXT_TO_IMAGE if kind == "image" else miora_media.TOOL_EDIT_IMAGE
     allowed_fields = {
         "model", "prompt", "size", "n", "quality", "response_format",
-        "resolution", "aspect_ratio", "background",
+        "resolution", "aspect_ratio", "background", "output_format", "footnote",
     }
     if kind == "edit":
         allowed_fields.update({"images", "input_fidelity"})
@@ -7865,10 +7886,13 @@ async def _miora_image_call(kind: str, model: str, payload: dict, *, prompt: str
         released = False
         try:
             if route == "legacy":
+                if payload.get("footnote") is not None:
+                    raise _media_bad_request(f"模型 {model} 不支持水印控制参数 footnote")
                 if any(payload.get(field) is not None
-                       for field in ("resolution", "aspect_ratio", "background")):
+                       for field in ("resolution", "aspect_ratio", "background", "output_format")):
                     raise _media_bad_request(
-                        f"模型 {model} 回退旧图片接口时不支持 resolution、aspect_ratio 或 background 参数")
+                        f"模型 {model} 回退旧图片接口时不支持 resolution、aspect_ratio、background "
+                        f"或 output_format 参数")
                 if kind == "edit" and len(images) > media_generation.MAX_IMAGE_ITEMS:
                     raise _media_bad_request(f"images 最多 {media_generation.MAX_IMAGE_ITEMS} 项")
                 try:
@@ -7900,7 +7924,8 @@ async def _miora_image_call(kind: str, model: str, payload: dict, *, prompt: str
             try:
                 params = miora_media.validate_image_params(
                     model_info, prompt, tool=tool, size=size, resolution=resolution,
-                    aspect_ratio=aspect_ratio, background=background, quality=quality, n=n)
+                    aspect_ratio=aspect_ratio, background=background, quality=quality, n=n,
+                    output_format=payload.get("output_format"), footnote=payload.get("footnote"))
             except ValueError as error:
                 raise _media_bad_request(str(error)) from None
 
@@ -7948,6 +7973,66 @@ async def _miora_image_call(kind: str, model: str, payload: dict, *, prompt: str
         finally:
             if owned and not released:
                 release_credential(cred)
+
+async def _miora_merge_layers_call(request_fields: dict, persist: bool, rid: str):
+    """Run one merge-layers task with pre-submit-only failover and bound account polling."""
+    model = miora_media.CAPABILITY_MERGE_LAYERS
+    tried = []
+    cred = headers = None
+    owned = True
+    while True:
+        if cred is None:
+            cred, headers = await run_in_threadpool(
+                _media_cred_for, model, tuple(tried), require_serves=False)
+        profile = profile_for_headers(headers)
+        observe_route(public_model=model, upstream_model=model, profile=profile,
+                      credential=account_key(profile, headers.get("X-User-Id"),
+                                             headers.get("X-Enterprise-Id")))
+        t0 = time.time()
+        released = False
+        try:
+            file_keys = []
+            for layer in request_fields["layers"]:
+                image_bytes, mime_type = await _miora_reference_bytes(layer["image"], None, rid)
+                reference = await _miora_upload_reference(
+                    headers, image_bytes, mime_type, rid, cred)
+                file_keys.append(reference["file_key"])
+            params = miora_media.merge_layers_task_params(request_fields, file_keys)
+            task = await _miora_submit_task(
+                headers, None, params, rid, cred,
+                capability=miora_media.CAPABILITY_MERGE_LAYERS)
+            task = await _miora_poll_image_task(headers, task, rid, cred)
+            artifacts = _miora_task_result(task)
+            items = _miora_task_items(artifacts)
+            data = await _media_image_reply(
+                items, model, rid, persist=persist,
+                max_bytes=miora_media.DEFAULT_ARTIFACT_MAX_BYTES)
+            credit = task.get("credit")
+            if (isinstance(credit, bool) or not isinstance(credit, (int, float))
+                    or not math.isfinite(credit) or credit < 0):
+                credit = None
+            _log(f"[{rid}] ✔ MIORA MERGE LAYERS | {profile} | layers={len(request_fields['layers'])}"
+                 f" | {time.time() - t0:.1f}s")
+            return data, credit
+        except _MioraStageFailure as failure:
+            tried.append(cred)
+            limit = _failover_limit()
+            if not failure.replayable or limit <= 0 or len(tried) > limit:
+                raise failure.surface from None
+            _log(f"[{rid}] ↻ Miora 换号重放 {len(tried)}/{limit} | image.merge_layers"
+                 f" | 上游 HTTP {failure.status}")
+            release_credential(cred)
+            released = True
+            try:
+                cred, headers = await run_in_threadpool(
+                    _media_cred_for, model, tuple(tried), require_serves=False)
+            except HTTPException:
+                raise failure.surface from None
+            owned = True
+        finally:
+            if owned and not released:
+                release_credential(cred)
+
 
 def _miora_listing_models() -> dict:
     models = {}
@@ -8434,6 +8519,655 @@ def _validated_count(value, default: int, low: int, high: int, field: str) -> tu
     if number < low or number > high:
         return 0, f"{field} 必须在 {low} 到 {high} 之间"
     return number, ""
+
+
+class _AudioAttemptFailure(Exception):
+    """One failed audio upstream attempt with its error surface and replay verdict."""
+
+    def __init__(self, surface: HTTPException, *, replayable: bool = False,
+                 status=None, upstream_code=None):
+        self.surface = surface
+        self.replayable = replayable
+        self.status = status
+        self.upstream_code = upstream_code
+        super().__init__(str(surface.detail))
+
+
+def _audio_error_surface(status: int, raw: bytes, error=None) -> HTTPException:
+    fields = _miora_error_fields(raw)
+    message = fields["message"]
+    if not message:
+        message = (f"语音接口请求失败：{type(error).__name__}"
+                   if isinstance(error, httpx.HTTPError) else f"上游语音接口返回 HTTP {status}")
+    if status == 429:
+        etype = "rate_limit_error"
+    elif 400 <= status < 500:
+        etype = "invalid_request_error"
+    else:
+        etype = "upstream_error"
+    detail = {"message": message, "type": etype}
+    if fields["upstream_code"] not in (None, ""):
+        detail["upstream_code"] = fields["upstream_code"]
+        detail["code"] = fields["upstream_code"]
+    else:
+        detail["code"] = status
+    if fields["retryable"] is not None:
+        detail["retryable"] = fields["retryable"]
+    delay = fields["retry_after_seconds"]
+    if delay is None and isinstance(error, UpstreamHTTPError) and error.retry_after is not None:
+        delay = float(error.retry_after)
+    headers = None
+    if delay is not None:
+        detail["retry_after_seconds"] = delay
+        headers = {"Retry-After": str(max(1, int(math.ceil(delay))))}
+    surface = HTTPException(status_code=status, detail={"error": detail}, headers=headers)
+    return surface
+
+
+def _audio_business_surface(error: media_generation.MediaUpstreamError) -> HTTPException:
+    detail = {
+        "message": f"上游语音接口返回错误 {error.upstream_code}：{error.message}",
+        "type": "upstream_error",
+        "upstream_code": error.upstream_code,
+        "code": error.upstream_code,
+    }
+    if error.retryable is not None:
+        detail["retryable"] = error.retryable
+    headers = None
+    if error.retry_after_seconds is not None:
+        detail["retry_after_seconds"] = error.retry_after_seconds
+        headers = {"Retry-After": str(max(1, int(math.ceil(error.retry_after_seconds))))}
+    return HTTPException(status_code=502, detail={"error": detail}, headers=headers)
+
+
+def _audio_headers_for_attempt(headers: dict) -> dict:
+    return _miora_attempt_headers(headers)
+
+
+@asynccontextmanager
+async def _audio_http_client(url: str, timeout: float):
+    """Reuse the request keepalive client when enabled, otherwise open a local one."""
+    resources = request_resources.get()
+    shared = None
+    if resources is not None and CONFIG.get("upstream_keepalive") and resources.clients is not None:
+        shared = resources.clients.get(url)
+    if shared is not None:
+        yield shared
+    else:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            yield client
+
+
+async def _read_bounded_audio_response(response, limit: int) -> bytes:
+    """Read a successful audio response up to a byte limit without truncating it."""
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body.extend(chunk)
+        if len(body) > limit:
+            raw = {"error": {
+                "message": f"上游音频响应超过 {limit} 字节上限",
+                "type": "upstream_error",
+                "code": "audio_response_too_large",
+            }}
+            raise UpstreamResponseError(502, json.dumps(raw, ensure_ascii=False).encode("utf-8"))
+    return bytes(body)
+
+
+async def _audio_json_request(headers: dict, url: str, body: dict, rid: str, label: str,
+                              timeout: float, cred) -> bytes:
+    outgoing = _audio_headers_for_attempt(headers)
+    profile = profile_for_headers(headers)
+    credential = account_key(profile, headers.get("X-User-Id"), headers.get("X-Enterprise-Id"))
+    observe_route(public_model=label, upstream_model=body.get("model") if isinstance(body, dict) else None,
+                  profile=profile, credential=credential)
+    t0 = time.time()
+    try:
+        async with _audio_http_client(url, timeout) as client:
+            async with client.stream("POST", url, headers=outgoing, json=body,
+                                     timeout=timeout) as response:
+                status = response.status_code
+                if status != 200:
+                    raw = await read_bounded_error(response)
+                    code, message, error_body = _upstream_diagnostic(raw)
+                    observe_attempt("upstream_error", status_code=status,
+                                    upstream_code=code, upstream_msg=message)
+                    if not _media_note_restriction(cred, code, error_body) and status == 401:
+                        _note_cred_status(cred, 401, raw=raw)
+                    raise UpstreamHTTPError(
+                        status, raw, retry_after=parse_retry_after(response.headers.get("Retry-After")))
+                observe_attempt("upstream_http", status_code=status,
+                                duration_ms=(time.time() - t0) * 1000)
+                return await _read_bounded_audio_response(response, AUDIO_JSON_RESPONSE_LIMIT)
+    except (httpx.HTTPError, UpstreamResponseError):
+        raise
+
+
+async def _audio_multipart_request(headers: dict, url: str, filename: str, mime_type: str,
+                                   data: bytes, rid: str, label: str, timeout: float,
+                                   cred) -> bytes:
+    outgoing = {key: value for key, value in _audio_headers_for_attempt(headers).items()
+                if str(key).lower() != "content-type"}
+    profile = profile_for_headers(headers)
+    credential = account_key(profile, headers.get("X-User-Id"), headers.get("X-Enterprise-Id"))
+    observe_route(public_model=label, upstream_model=AUDIO_ASR_MODEL,
+                  profile=profile, credential=credential)
+    t0 = time.time()
+    try:
+        async with _audio_http_client(url, timeout) as client:
+            async with client.stream(
+                    "POST", url, headers=outgoing,
+                    files={"audio": (filename, data, mime_type)},
+                    timeout=timeout) as response:
+                status = response.status_code
+                if status != 200:
+                    raw = await read_bounded_error(response)
+                    code, message, error_body = _upstream_diagnostic(raw)
+                    observe_attempt("upstream_error", status_code=status,
+                                    upstream_code=code, upstream_msg=message)
+                    if not _media_note_restriction(cred, code, error_body) and status == 401:
+                        _note_cred_status(cred, 401, raw=raw)
+                    raise UpstreamHTTPError(
+                        status, raw, retry_after=parse_retry_after(response.headers.get("Retry-After")))
+                observe_attempt("upstream_http", status_code=status,
+                                duration_ms=(time.time() - t0) * 1000)
+                return await _read_bounded_audio_response(response, AUDIO_JSON_RESPONSE_LIMIT)
+    except (httpx.HTTPError, UpstreamResponseError):
+        raise
+
+
+def _audio_status_replayable(status: int) -> bool:
+    return status in (401, 403, 404, 429)
+
+
+def _audio_http_replayable(error) -> bool:
+    if isinstance(error, UpstreamHTTPError):
+        code = _upstream_diagnostic(error.raw)[0]
+        if str(code) in NO_FAILOVER_UPSTREAM_CODES:
+            return False
+        return _audio_status_replayable(error.status)
+    return isinstance(error, REPLAYABLE_TRANSPORT)
+
+
+def _audio_sync_replayable(error, status: int, code) -> bool:
+    if isinstance(error, UpstreamHTTPError):
+        if str(code) in NO_FAILOVER_UPSTREAM_CODES:
+            return False
+        if error.status in (401, 403, 404, 429) or 500 <= error.status <= 599:
+            return True
+        raw_text = error.raw.decode("utf-8", "replace") if error.raw else ""
+        return (error.status in (400, 404)
+                and (_parse_not_servable(error.raw, error.status) is not None
+                     or bool(_MEDIA_ROUTE_REFUSED.search(raw_text))))
+    if isinstance(error, httpx.HTTPError):
+        return True
+    return False
+
+
+def _audio_sync_business_replayable(error: media_generation.MediaUpstreamError) -> bool:
+    code = str(error.upstream_code)
+    if code in NO_FAILOVER_UPSTREAM_CODES:
+        return False
+    if code == audio.ASR_AUTO_FAILOVER_CODE:
+        return True
+    try:
+        value = int(code)
+    except (TypeError, ValueError):
+        return False
+    return 500 <= value <= 599
+
+
+async def _audio_sleep(delay: float) -> None:
+    await asyncio.sleep(delay)
+
+
+async def _audio_speech_call(body: dict, rid: str) -> bytes:
+    tried = []
+    cred = headers = None
+    owned = True
+    while True:
+        if cred is None:
+            cred, headers = await run_in_threadpool(
+                _media_cred_for, AUDIO_TTS_MODEL, tuple(tried), require_serves=False)
+        profile = profile_for_headers(headers)
+        url = media_url_for_headers(headers, "/v2/audio/speech")
+        observe_route(public_model=AUDIO_TTS_MODEL, upstream_model=AUDIO_TTS_MODEL,
+                      profile=profile,
+                      credential=account_key(profile, headers.get("X-User-Id"),
+                                             headers.get("X-Enterprise-Id")))
+        t0 = time.time()
+        released = False
+        try:
+            async with _backend_stream(url, headers, body, timeout=AUDIO_TTS_TIMEOUT,
+                                       rid=rid, model_name=AUDIO_TTS_MODEL) as response:
+                if response.status_code != 200:
+                    raw = await read_bounded_error(response)
+                    code, message, error_body = _upstream_diagnostic(raw)
+                    observe_attempt("upstream_error", status_code=response.status_code,
+                                    upstream_code=code, upstream_msg=message)
+                    if not _media_note_restriction(cred, code, error_body) and response.status_code == 401:
+                        _note_cred_status(cred, 401, raw=raw)
+                    raise UpstreamHTTPError(
+                        response.status_code, raw,
+                        retry_after=parse_retry_after(response.headers.get("Retry-After")))
+                raw = await _read_bounded_audio_response(response, AUDIO_SPEECH_RESPONSE_LIMIT)
+            try:
+                audio_bytes = audio.parse_speech_sse(raw)
+            except (ValueError, UnicodeError, RecursionError) as error:
+                observe_failure("bad_audio_response")
+                raise HTTPException(status_code=502, detail={"error": {
+                    "message": str(error) or "上游语音合成响应无效", "type": "upstream_error"}}) from None
+            _log(f"[{rid}] ✔ AUDIO SPEECH | {profile} | bytes={len(audio_bytes)}"
+                 f" | {time.time() - t0:.1f}s")
+            return audio_bytes
+        except (httpx.HTTPError, UpstreamResponseError) as error:
+            status, raw = _upstream_failure(error, AUDIO_TTS_MODEL, t0, rid)
+            surface = _audio_error_surface(status, raw, error)
+            tried.append(cred)
+            limit = _failover_limit()
+            if not _media_replayable(error) or limit <= 0 or len(tried) > limit:
+                raise surface from None
+            _log(f"[{rid}] ↻ 语音合成换号重放 {len(tried)}/{limit} | 上游 HTTP {status}")
+            release_credential(cred)
+            released = True
+            try:
+                cred, headers = await run_in_threadpool(
+                    _media_cred_for, AUDIO_TTS_MODEL, tuple(tried), require_serves=False)
+            except HTTPException:
+                raise surface from None
+        finally:
+            if owned and not released:
+                release_credential(cred)
+
+
+async def _audio_upload_audio(upload_url: str, data: bytes, mime_type: str, rid: str) -> None:
+    t0 = time.time()
+    try:
+        async with httpx.AsyncClient(timeout=AUDIO_ASR_UPLOAD_TIMEOUT,
+                                     follow_redirects=False) as client:
+            async with client.stream("PUT", upload_url, headers={"Content-Type": mime_type},
+                                     content=data) as response:
+                status = response.status_code
+                if not 200 <= status < 300:
+                    await read_bounded_error(response)
+                    observe_attempt("upstream_error", status_code=status)
+                    surface = HTTPException(status_code=502, detail={"error": {
+                        "message": f"音频上传失败（HTTP {status}）", "type": "upstream_error"}})
+                    raise _AudioAttemptFailure(
+                        surface, replayable=_audio_status_replayable(status), status=status)
+                observe_attempt("upstream_http", status_code=status,
+                                duration_ms=(time.time() - t0) * 1000)
+    except httpx.HTTPError as error:
+        status, raw = _upstream_failure(error, "audio-asr-upload", t0, rid)
+        surface = _audio_error_surface(status, raw, error)
+        raise _AudioAttemptFailure(
+            surface, replayable=isinstance(error, REPLAYABLE_TRANSPORT), status=status) from None
+
+
+async def _asr_sync_call(data: bytes, filename: str, mime_type: str, rid: str):
+    tried = []
+    last_failure = None
+    while True:
+        try:
+            cred, headers = await run_in_threadpool(
+                _media_cred_for, AUDIO_ASR_MODEL, tuple(tried), require_serves=False)
+        except HTTPException:
+            if last_failure is not None:
+                return None, last_failure
+            raise
+        profile = profile_for_headers(headers)
+        url = media_url_for_headers(headers, "/agenttool/v1/asr")
+        t0 = time.time()
+        text = None
+        failure = None
+        try:
+            raw = await _audio_multipart_request(
+                headers, url, filename, mime_type, data, rid, AUDIO_ASR_MODEL,
+                AUDIO_ASR_SYNC_TIMEOUT, cred)
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+                text = audio.strip_asr_timestamps(audio.parse_asr_reply(payload))
+            except media_generation.MediaUpstreamError as error:
+                observe_failure("media_upstream_refused")
+                _media_note_restriction(cred, error.upstream_code, _upstream_diagnostic(raw)[2])
+                surface = _audio_business_surface(error)
+                failure = _AudioAttemptFailure(
+                    surface,
+                    replayable=_audio_sync_business_replayable(error),
+                    status=502, upstream_code=error.upstream_code)
+            except (ValueError, UnicodeError, RecursionError) as error:
+                observe_failure("bad_audio_response")
+                surface = HTTPException(status_code=502, detail={"error": {
+                    "message": str(error) or "上游语音识别响应无效", "type": "upstream_error"}})
+                failure = _AudioAttemptFailure(surface, replayable=False, status=502)
+        except (httpx.HTTPError, UpstreamResponseError) as error:
+            status, raw = _upstream_failure(error, AUDIO_ASR_MODEL, t0, rid)
+            surface = _audio_error_surface(status, raw, error)
+            code = _miora_error_fields(raw)["upstream_code"]
+            failure = _AudioAttemptFailure(
+                surface, replayable=_audio_sync_replayable(error, status, code),
+                status=status, upstream_code=code)
+        finally:
+            release_credential(cred)
+        if failure is None:
+            _log(f"[{rid}] ✔ AUDIO ASR SYNC | {profile} | bytes={len(data)}"
+                 f" | {time.time() - t0:.1f}s")
+            return text, None
+        last_failure = failure
+        tried.append(cred)
+        limit = _failover_limit()
+        if failure.replayable and limit > 0 and len(tried) <= limit:
+            _log(f"[{rid}] ↻ 语音识别换号重试 {len(tried)}/{limit} | 上游 HTTP {failure.status}")
+            continue
+        return None, last_failure
+
+
+def _audio_poll_timeout_surface() -> HTTPException:
+    return HTTPException(status_code=504, detail={"error": {
+        "message": f"语音识别任务超时（{int(AUDIO_ASR_POLL_TIMEOUT)} 秒）",
+        "type": "upstream_error", "code": "audio_task_timeout"}})
+
+
+async def _asr_poll_task(cred, headers: dict, task_id: str, rid: str) -> str:
+    deadline = time.monotonic() + AUDIO_ASR_POLL_TIMEOUT
+    url = media_url_for_headers(headers, "/v2/async/tasks/query")
+    while True:
+        if time.monotonic() >= deadline:
+            raise _audio_poll_timeout_surface()
+        t0 = time.time()
+        try:
+            raw = await _audio_json_request(
+                headers, url, {"task_id": task_id}, rid, AUDIO_ASR_MODEL,
+                AUDIO_ASR_POLL_REQUEST_TIMEOUT, cred)
+        except (httpx.HTTPError, UpstreamResponseError) as error:
+            if isinstance(error, UpstreamHTTPError) and error.status == 429:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _audio_poll_timeout_surface() from None
+                _log(f"[{rid}] ↻ 语音任务查询限流退避 {min(AUDIO_ASR_RATE_LIMIT_DELAY, remaining):.1f}s")
+                await _audio_sleep(min(AUDIO_ASR_RATE_LIMIT_DELAY, remaining))
+                continue
+            if ((isinstance(error, UpstreamHTTPError)
+                 and (error.status == 408 or 500 <= error.status <= 599))
+                    or (isinstance(error, httpx.HTTPError) and not isinstance(error, UpstreamHTTPError))):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _audio_poll_timeout_surface() from None
+                _log(f"[{rid}] ↻ 语音任务查询暂缓重试 | {type(error).__name__}")
+                await _audio_sleep(min(AUDIO_ASR_POLL_INTERVAL, remaining))
+                continue
+            status, raw = _upstream_failure(error, AUDIO_ASR_MODEL, t0, rid)
+            raise _audio_error_surface(status, raw, error) from None
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace"))
+            parsed = audio.parse_async_task_query(payload)
+        except media_generation.MediaUpstreamError as error:
+            if str(error.upstream_code) == audio.ASR_RATE_LIMIT_CODE:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _audio_poll_timeout_surface() from None
+                _log(f"[{rid}] ↻ 语音任务查询限流退避 {min(AUDIO_ASR_RATE_LIMIT_DELAY, remaining):.1f}s")
+                await _audio_sleep(min(AUDIO_ASR_RATE_LIMIT_DELAY, remaining))
+                continue
+            _media_note_restriction(cred, error.upstream_code, _upstream_diagnostic(raw)[2])
+            raise _audio_business_surface(error) from None
+        except (ValueError, UnicodeError, RecursionError) as error:
+            observe_failure("bad_audio_response")
+            raise HTTPException(status_code=502, detail={"error": {
+                "message": str(error) or "上游语音识别响应无效",
+                "type": "upstream_error"}}) from None
+        status = parsed["status"]
+        if status in ("completed", "succeeded"):
+            text = parsed.get("text")
+            if not isinstance(text, str):
+                raise HTTPException(status_code=502, detail={"error": {
+                    "message": "上游语音识别任务缺少文本", "type": "upstream_error"}})
+            return audio.strip_asr_timestamps(text)
+        if status in ("failed", "cancelled", "canceled"):
+            message = parsed.get("error") or (
+                "语音识别任务已取消" if status in ("cancelled", "canceled") else "语音识别失败")
+            detail = {"message": message, "type": "upstream_error"}
+            code = parsed.get("upstream_code")
+            if code not in (None, ""):
+                detail["upstream_code"] = code
+                detail["code"] = code
+            raise HTTPException(status_code=502, detail={"error": detail})
+        if status not in AUDIO_ASR_PENDING_STATUSES:
+            shown = status or "空"
+            raise HTTPException(status_code=502, detail={"error": {
+                "message": f"上游语音识别任务状态异常：{shown}",
+                "type": "upstream_error", "code": "audio_task_status_invalid"}})
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _audio_poll_timeout_surface()
+        await _audio_sleep(min(AUDIO_ASR_POLL_INTERVAL, remaining))
+
+
+async def _asr_async_call(data: bytes, extension: str, mime_type: str, rid: str) -> str:
+    tried = []
+    last_failure = None
+    while True:
+        try:
+            cred, headers = await run_in_threadpool(
+                _media_cred_for, AUDIO_ASR_MODEL, tuple(tried), require_serves=False)
+        except HTTPException:
+            if last_failure is not None:
+                raise last_failure.surface from None
+            raise
+        profile = profile_for_headers(headers)
+        credential = account_key(profile, headers.get("X-User-Id"), headers.get("X-Enterprise-Id"))
+        t0 = time.time()
+        failure = None
+        task_id = None
+        stage = "presign"
+        try:
+            object_key = f"uploads/{uuid.uuid4().hex}.{extension}"
+            raw = await _audio_json_request(
+                headers, media_url_for_headers(headers, "/v2/as/support/presigned_url"),
+                {"object_keys": [object_key]}, rid, AUDIO_ASR_MODEL,
+                AUDIO_ASR_REQUEST_TIMEOUT, cred)
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+                upload_url, download_url = audio.parse_presigned_reply(payload)
+            except media_generation.MediaUpstreamError as error:
+                observe_failure("media_upstream_refused")
+                _media_note_restriction(cred, error.upstream_code, _upstream_diagnostic(raw)[2])
+                raise _AudioAttemptFailure(
+                    _audio_business_surface(error), replayable=False, status=502,
+                    upstream_code=error.upstream_code) from None
+            except (ValueError, UnicodeError, RecursionError) as error:
+                observe_failure("bad_audio_response")
+                surface = HTTPException(status_code=502, detail={"error": {
+                    "message": str(error) or "上游预签名响应无效", "type": "upstream_error"}})
+                raise _AudioAttemptFailure(surface, replayable=False, status=502) from None
+            try:
+                upload_url = web_fetch.validate_url(upload_url)
+                download_url = web_fetch.validate_url(download_url)
+            except ValueError:
+                raise _AudioAttemptFailure(
+                    _miora_upstream_error("上游预签名地址无效", status=502),
+                    replayable=False, status=502) from None
+            stage = "upload"
+            await _audio_upload_audio(upload_url, data, mime_type, rid)
+            stage = "create"
+            raw = await _audio_json_request(
+                headers, media_url_for_headers(headers, "/v2/async/tasks/create"),
+                {"model": AUDIO_ASR_MODEL, "audio_transcription": {
+                    "audio_url": download_url, "channel_num": 1, "speaker_diarization": 0}},
+                rid, AUDIO_ASR_MODEL, AUDIO_ASR_REQUEST_TIMEOUT, cred)
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+                task_id = audio.parse_async_task_create(payload)
+            except media_generation.MediaUpstreamError as error:
+                observe_failure("media_upstream_refused")
+                _media_note_restriction(cred, error.upstream_code, _upstream_diagnostic(raw)[2])
+                raise _AudioAttemptFailure(
+                    _audio_business_surface(error), replayable=False, status=502,
+                    upstream_code=error.upstream_code) from None
+            except (ValueError, UnicodeError, RecursionError) as error:
+                observe_failure("bad_audio_response")
+                surface = HTTPException(status_code=502, detail={"error": {
+                    "message": str(error) or "上游异步语音任务响应无效", "type": "upstream_error"}})
+                raise _AudioAttemptFailure(surface, replayable=False, status=502) from None
+        except _AudioAttemptFailure as caught:
+            failure = caught
+        except (httpx.HTTPError, UpstreamResponseError) as error:
+            status, raw = _upstream_failure(error, AUDIO_ASR_MODEL, t0, rid)
+            surface = _audio_error_surface(status, raw, error)
+            code = _miora_error_fields(raw)["upstream_code"]
+            failure = _AudioAttemptFailure(
+                surface, replayable=_audio_http_replayable(error),
+                status=status, upstream_code=code)
+        finally:
+            release_credential(cred)
+        if failure is not None:
+            last_failure = failure
+            tried.append(cred)
+            limit = _failover_limit()
+            if failure.replayable and limit > 0 and len(tried) <= limit:
+                _log(f"[{rid}] ↻ 异步语音换号重试 {len(tried)}/{limit} | 阶段 {stage}"
+                     f" | 上游 HTTP {failure.status}")
+                continue
+            raise failure.surface from None
+        _log(f"[{rid}] ▶ AUDIO ASR ASYNC | {profile} | task={task_id}")
+        bound_cred, bound_headers = await run_in_threadpool(_media_bound_cred, credential)
+        return await _asr_poll_task(bound_cred, bound_headers, task_id, rid)
+
+
+@app.post("/v1/audio/speech")
+async def audio_speech(request: Request,
+                       authorization: Optional[str] = Header(default=None),
+                       x_api_key: Optional[str] = Header(default=None, alias="X-Api-Key")):
+    """Synthesize speech through the upstream streaming TTS endpoint."""
+    _check_auth(request)
+    payload = await _media_json(request)
+    try:
+        parsed = audio.parse_speech_request(payload)
+    except ValueError as error:
+        raise _media_bad_request(str(error)) from None
+    rid = _request_id()
+    body = audio.speech_request_body(parsed)
+    _log(f"[{rid}] ▶ AUDIO SPEECH | model={parsed['model']} | format={parsed['format']}"
+         f" | chars={len(parsed['input'])}")
+    audio_bytes = await _audio_speech_call(body, rid)
+    if parsed["format"] == "wav":
+        try:
+            audio_bytes = audio.wrap_wav(audio_bytes)
+        except ValueError as error:
+            raise HTTPException(status_code=502, detail={"error": {
+                "message": str(error), "type": "upstream_error"}}) from None
+    return Response(content=audio_bytes, media_type=audio.speech_media_type(parsed["format"]))
+
+
+async def _close_audio_form_uploads(form):
+    """Close every uploaded temporary file held by a parsed multipart form."""
+    for _, value in form.multi_items():
+        if isinstance(value, str):
+            continue
+        close = getattr(value, "close", None)
+        if close is not None:
+            await close()
+
+
+@app.post("/v1/audio/transcriptions")
+async def audio_transcriptions(request: Request,
+                               authorization: Optional[str] = Header(default=None),
+                               x_api_key: Optional[str] = Header(default=None, alias="X-Api-Key")):
+    """Transcribe an uploaded audio file through sync ASR with an async fallback."""
+    _check_auth(request)
+    try:
+        form = await request.form(max_part_size=AUDIO_MAX_UPLOAD_BYTES)
+    except Exception as error:
+        raise _media_bad_request(f"无法解析 multipart 表单：{type(error).__name__}") from None
+    try:
+        allowed_fields = {"file", "model", "response_format"}
+        unsupported = sorted(str(key) for key in form.keys() if key not in allowed_fields)
+        if unsupported:
+            raise _media_bad_request(f"语音转写接口不支持字段：{'、'.join(unsupported)}")
+        try:
+            files = form.getlist("file")
+        except AttributeError:
+            value = form.get("file")
+            files = [] if value is None else [value]
+        if len(files) != 1:
+            raise _media_bad_request("file 必须且只能上传一个音频文件")
+        upload = files[0]
+        if isinstance(upload, str) or not hasattr(upload, "read") or not hasattr(upload, "filename"):
+            raise _media_bad_request("file 必须是上传的音频文件")
+        filename = getattr(upload, "filename", None)
+        content_type = getattr(upload, "content_type", None)
+        try:
+            extension, mime_type, safe_name = audio.parse_audio_upload(filename, content_type)
+        except ValueError as error:
+            raise _media_bad_request(str(error)) from None
+        data = await upload.read(AUDIO_MAX_UPLOAD_BYTES + 1)
+        if not data:
+            raise _media_bad_request("音频文件不能为空")
+        if len(data) > AUDIO_MAX_UPLOAD_BYTES:
+            raise _media_bad_request("音频文件超过 64 MiB 上限")
+        raw_model = form.get("model")
+        if raw_model is not None:
+            if (not isinstance(raw_model, str) or not raw_model.strip()
+                    or len(raw_model) > 128
+                    or any(ord(char) < 32 or ord(char) == 127 for char in raw_model)):
+                raise _media_bad_request("model 必须是不超过 128 字符的非空字符串")
+        raw_format = form.get("response_format")
+        if raw_format is None:
+            response_format = "json"
+        elif isinstance(raw_format, str) and raw_format.strip().lower() in ("json", "text"):
+            response_format = raw_format.strip().lower()
+        else:
+            raise _media_bad_request(
+                "response_format 仅支持 json 或 text；上游只返回纯文本，不支持 verbose_json、srt、vtt")
+    finally:
+        await _close_audio_form_uploads(form)
+    rid = _request_id()
+    use_sync = len(data) <= AUDIO_ASR_SYNC_MAX_BYTES
+    _log(f"[{rid}] ▶ AUDIO TRANSCRIPTIONS | bytes={len(data)} | format={response_format}"
+         f" | mode={'sync' if use_sync else 'async'}")
+    if use_sync:
+        text, sync_failure = await _asr_sync_call(data, safe_name, mime_type, rid)
+        if text is None:
+            try:
+                text = await _asr_async_call(data, extension, mime_type, rid)
+            except HTTPException as error:
+                detail = error.detail.get("error") if isinstance(error.detail, dict) else {}
+                if (sync_failure is not None and error.status_code == 503
+                        and isinstance(detail, dict) and detail.get("code") == "no_media_account"):
+                    raise sync_failure.surface from None
+                raise
+    else:
+        text = await _asr_async_call(data, extension, mime_type, rid)
+    if response_format == "text":
+        return Response(content=text, media_type="text/plain")
+    return JSONResponse({"text": text})
+
+
+@app.post("/v1/images/merge-layers")
+async def images_merge_layers(request: Request,
+                              authorization: Optional[str] = Header(default=None),
+                              x_api_key: Optional[str] = Header(default=None, alias="X-Api-Key")):
+    """Merge uploaded image layers through the Miora capability task API."""
+    _check_auth(request)
+    payload = await _media_json(request)
+    try:
+        request_fields = miora_media.validate_merge_layers_params(payload)
+    except ValueError as error:
+        raise _media_bad_request(str(error)) from None
+    response_format = payload.get("response_format")
+    if response_format not in (None, "url", "b64_json"):
+        raise _media_bad_request("response_format 必须是 url 或 b64_json")
+    persist = response_format != "b64_json"
+    if persist:
+        _media_store()
+    rid = _request_id()
+    _log(f"[{rid}] ▶ IMAGE MERGE LAYERS | layers={len(request_fields['layers'])}"
+         f" | {request_fields['width']}x{request_fields['height']}")
+    data, credit = await _miora_merge_layers_call(request_fields, persist, rid)
+    response = {"created": int(time.time()), "data": data}
+    if (not isinstance(credit, bool) and isinstance(credit, (int, float))
+            and math.isfinite(credit) and credit >= 0):
+        response["usage"] = {"credit": credit}
+    return response
 
 
 @app.post("/v1/images/generations")

@@ -38,7 +38,7 @@ Everything below the gateway is simulated; everything in it is the real code. Re
 | Balances | Credit packages with different expiries; requests consume them, check-ins, trips, tasks and trial credits add to them |
 | Models | Per-region catalogs with rates, capabilities and limits |
 | Inference | Chat Completions, Responses and Anthropic Messages stream a simulated reply that quotes your message, with reasoning where the model supports it |
-| Media | Seeded images and videos plus simulated generation; public WebUI media and model mutations are browser-local and reset on reload |
+| Media | Seeded images and videos plus simulated image/video/merge-layers tasks, speech synthesis and sync/async transcription; public WebUI media and model mutations are browser-local and reset on reload |
 | Automation | Check-in, Buddy travel (a trip takes three minutes), growth tasks, trial credits and the international active check-in |
 | Sign-in | Adding an account signs in a new synthetic account by itself after four seconds; the official login link it shows never needs to be opened |
 | Search, fetch and MCP | `/v1/search`, `/v1/fetch` and the MCP `web_search` / `web_fetch` tools return simulated results on `example.com` |

@@ -20,6 +20,7 @@ TASKS_PATH = MIORA_PREFIX + "/tasks"
 TASKS_BATCH_PATH = TASKS_PATH + "/batch-get"
 CAPABILITY_IMAGE = "image.generate"
 CAPABILITY_VIDEO = "video.generate"
+CAPABILITY_MERGE_LAYERS = "image.merge_layers"
 TOOL_TEXT_TO_IMAGE = "text_to_image"
 TOOL_EDIT_IMAGE = "edit_image"
 
@@ -815,7 +816,8 @@ def reference_params(info, references) -> list:
 
 def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution=None,
                           aspect_ratio=None, background=None, quality=None,
-                          references=None, n=None) -> dict:
+                          references=None, n=None, output_format=None,
+                          footnote=None) -> dict:
     """Shape and validate one Miora ``image.generate`` params object."""
     model_id = (info or {}).get("model_id") or "当前模型"
     if not model_supports_tool(info, tool):
@@ -917,10 +919,125 @@ def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution
     if n is not None and n > 1:
         params["n"] = n
 
+    if output_format is not None:
+        if not isinstance(output_format, str):
+            raise ValueError("output_format 必须是字符串")
+        normalized = output_format.strip().lower()
+        if normalized not in ("png", "jpeg", "jpg", "webp"):
+            raise ValueError("output_format 仅支持 png、jpeg、jpg、webp")
+        params["output_format"] = normalized
+
+    if footnote is not None:
+        if not info.get("supports_watermark"):
+            raise ValueError(f"模型 {model_id} 不支持水印控制参数 footnote")
+        if type(footnote) is bool:
+            text = "true" if footnote else "false"
+        elif isinstance(footnote, str):
+            text = footnote.strip()
+            if not text or len(text) > 32 or media_generation.has_control_chars(text):
+                raise ValueError("footnote 必须是不超过 32 字符的非空字符串")
+        else:
+            raise ValueError("footnote 必须是字符串或布尔值")
+        params["footnote"] = text
+
     if references is not None:
         references = reference_params(info, references)
         if references:
             params["references"] = references
+    return params
+
+
+def validate_merge_layers_params(payload: dict) -> dict:
+    """Validate one public merge-layers request and return normalized layer fields."""
+    if not isinstance(payload, dict):
+        raise ValueError("请求体必须是 JSON 对象")
+    allowed_fields = {"width", "height", "background", "layers", "response_format"}
+    unsupported = sorted(str(key) for key in payload if key not in allowed_fields)
+    if unsupported:
+        raise ValueError(f"图层合并接口不支持字段：{'、'.join(unsupported)}")
+
+    def dimension(value, field):
+        if type(value) is not int or not 1 <= value <= 8192:
+            raise ValueError(f"{field} 必须是 1 到 8192 的整数")
+        return value
+
+    width = dimension(payload.get("width"), "width")
+    height = dimension(payload.get("height"), "height")
+    background = payload.get("background")
+    if background is not None:
+        if (not isinstance(background, str) or not background.strip()
+                or len(background) > 64 or media_generation.has_control_chars(background)):
+            raise ValueError("background 必须是不超过 64 字符的非空字符串")
+        background = background.strip()
+    raw_layers = payload.get("layers")
+    if not isinstance(raw_layers, list) or not 1 <= len(raw_layers) <= 32:
+        raise ValueError("layers 必须是 1 到 32 项的数组")
+    allowed_layer_fields = {"image", "bbox", "z_index", "rotation", "flip_h", "flip_v", "opacity"}
+    layers = []
+    for index, raw in enumerate(raw_layers, 1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"layers[{index}] 必须是对象")
+        unknown = sorted(str(key) for key in raw if key not in allowed_layer_fields)
+        if unknown:
+            raise ValueError(f"layers[{index}] 不支持字段：{'、'.join(unknown)}")
+        image = raw.get("image")
+        if (not isinstance(image, str) or not image.strip()
+                or len(image) > media_generation.MAX_IMAGE_REF_CHARS
+                or any(ord(char) < 32 or ord(char) == 127 for char in image)):
+            raise ValueError(f"layers[{index}].image 必须是非空的图片地址或 data URI")
+        bbox = raw.get("bbox")
+        if (not isinstance(bbox, list) or len(bbox) != 4
+                or any(type(value) is not int for value in bbox)):
+            raise ValueError(f"layers[{index}].bbox 必须是 4 个整数的数组")
+        layer = {"image": image.strip(), "bbox": list(bbox)}
+        z_index = raw.get("z_index")
+        if z_index is not None:
+            if type(z_index) is not int:
+                raise ValueError(f"layers[{index}].z_index 必须是整数")
+            layer["z_index"] = z_index
+        rotation = raw.get("rotation")
+        if rotation is not None:
+            if (isinstance(rotation, bool) or not isinstance(rotation, (int, float))
+                    or not math.isfinite(rotation)):
+                raise ValueError(f"layers[{index}].rotation 必须是有限数字")
+            layer["rotation"] = rotation
+        for field in ("flip_h", "flip_v"):
+            value = raw.get(field)
+            if value is not None:
+                if type(value) is not bool:
+                    raise ValueError(f"layers[{index}].{field} 必须是布尔值")
+                layer[field] = value
+        opacity = raw.get("opacity")
+        if opacity is not None:
+            if (isinstance(opacity, bool) or not isinstance(opacity, (int, float))
+                    or not math.isfinite(opacity) or not 0 <= opacity <= 1):
+                raise ValueError(f"layers[{index}].opacity 必须是 0 到 1 的数字")
+            layer["opacity"] = opacity
+        layers.append(layer)
+    params = {"width": width, "height": height}
+    if background is not None:
+        params["background"] = background
+    params["layers"] = layers
+    return params
+
+
+def merge_layers_task_params(request: dict, file_keys: list) -> dict:
+    """Build Miora ``image.merge_layers`` params from validated layers and uploaded keys."""
+    if not isinstance(file_keys, list) or len(file_keys) != len(request.get("layers") or []):
+        raise ValueError("图层上传结果数量不匹配")
+    layers = []
+    for layer, key in zip(request["layers"], file_keys):
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("图层上传缺少 file_key")
+        shaped = {"media": {"file_key": key.strip()}, "bbox": list(layer["bbox"])}
+        for field in ("z_index", "rotation", "flip_h", "flip_v", "opacity"):
+            if field in layer:
+                shaped[field] = layer[field]
+        layers.append(shaped)
+    params = {"width": request["width"], "height": request["height"]}
+    if "background" in request:
+        params["background"] = request["background"]
+    params["layers"] = layers
     return params
 
 
