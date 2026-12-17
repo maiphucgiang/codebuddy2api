@@ -26,6 +26,7 @@ function renderWith(row: Credential) {
   vi.mocked(useResource).mockReturnValue({
     data: [row],
     reload: vi.fn(),
+    setData: vi.fn(),
     loading: false,
     refreshing: false,
     error: null,

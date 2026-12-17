@@ -167,6 +167,7 @@ describe("scoped credential buttons", () => {
     vi.mocked(useResource).mockReturnValue({
       data: [{ id: "one", name: "one.info", enabled: true, profile: "cn-cli", health: "ready" }],
       reload: vi.fn(),
+      setData: vi.fn(),
       loading: false,
       refreshing: false,
       error: null,
@@ -208,6 +209,7 @@ describe("scoped credential buttons", () => {
         { id: "one", name: "one.info", enabled: false, profile: "cn-cli", health: "circuit_open" },
       ],
       reload: vi.fn(),
+      setData: vi.fn(),
       loading: false,
       refreshing: false,
       error: null,
@@ -255,6 +257,7 @@ describe("scoped credential buttons", () => {
         },
       ],
       reload: vi.fn(),
+      setData: vi.fn(),
       loading: false,
       refreshing: false,
       error: null,

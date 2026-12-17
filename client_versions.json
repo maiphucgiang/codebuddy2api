@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "clients": {
+    "cn-cli": {"cli_version": "2.191.1"},
+    "intl-cli": {"cli_version": "2.191.1"},
+    "cn-work": {"client_version": "5.13.1", "cli_version": "2.185.0"},
+    "intl-work": {"client_version": "5.12.5", "cli_version": "2.181.0"}
+  }
+}

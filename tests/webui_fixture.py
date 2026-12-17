@@ -21,6 +21,7 @@ from app.control_store import ControlStore
 from app.media_store import MediaStore
 from app.gateway_management import Management
 from app.runtime_management import install, close
+from app import client_versions
 from app.settings import apply_persisted_settings
 from app.updates import Updater
 
@@ -81,6 +82,10 @@ def main():
         gateway.CONFIG["updater"] = Updater(gateway.CONFIG, root=Path(gateway.__file__).resolve().parent,
                                             data_dir=root, version=gateway.APP_VERSION)
         gateway.CONFIG["backups"] = gateway.CONFIG["updater"].backups
+        gateway.CONFIG["client_versions"] = client_versions.ClientVersionSync(
+            gateway.CONFIG,
+            store=client_versions.configure(override_path=root / client_versions.OVERRIDE_FILENAME),
+            version=gateway.APP_VERSION)
         gateway.open_backend_stream = fake_backend
         gateway.trial_rewards.claim_trial = fake_trial
         socket.socket.connect = forbid_connect

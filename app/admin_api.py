@@ -28,6 +28,7 @@ from .credential_io import CredentialFileError, MAX_CREDENTIAL_BYTES, _valid_nam
 from .settings import SCHEMA, resolve_settings, validate_settings
 from .site_routing import PROFILE_DOMAINS
 from .backups import BackupError
+from .client_versions import ClientVersionError
 from .updates import UpdateError
 
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024
@@ -127,6 +128,12 @@ def install_admin(app, config, gateway):
         found = config.get("backups")
         if found is None:
             raise BackupError("备份服务未启用")
+        return found
+
+    def client_versions():
+        found = config.get("client_versions")
+        if found is None:
+            raise ClientVersionError("客户端版本服务未启用")
         return found
 
     def known_models():
@@ -263,7 +270,7 @@ def install_admin(app, config, gateway):
                     return error_response(exc.status, exc.message)
                 except ConflictError:
                     return error_response(409, "配置已更新，请刷新后重试")
-                except (UpdateError, BackupError) as exc:
+                except (UpdateError, BackupError, ClientVersionError) as exc:
                     # 422, not 409: the WebUI rewrites every 409 into a generic save conflict.
                     return error_response(422, str(exc))
                 except HTTPException as exc:
@@ -1240,6 +1247,23 @@ def install_admin(app, config, gateway):
         result = await run_in_threadpool(updater().install, tag)
         event("update.started", {"to": tag})
         return JSONResponse(result, status_code=202)
+
+    @route("GET", "/admin/client-versions")
+    async def client_versions_get(request):
+        return JSONResponse(client_versions().view())
+
+    @route("POST", "/admin/client-versions/check")
+    async def client_versions_check(request):
+        return JSONResponse(await run_in_threadpool(client_versions().check, True))
+
+    @route("POST", "/admin/client-versions/sync")
+    async def client_versions_sync(request):
+        body = await _body(request, 4096)
+        client = body.get("client")
+        if not isinstance(client, str) or not client:
+            raise ValueError("client 必须为字符串")
+        result = await run_in_threadpool(client_versions().sync, client)
+        return JSONResponse(result)
 
     @route("GET", "/admin/dashboard")
     async def dashboard_get(request):

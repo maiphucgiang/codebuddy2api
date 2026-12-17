@@ -28,6 +28,7 @@ ENV CODEBUDDY_AUTH_DIR=/data/auth
 COPY requirements.txt .
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements.txt
 COPY VERSION ./
+COPY client_versions.json ./
 COPY converter.py ./
 COPY app/ ./app/
 COPY --from=webui / ./web/dist/

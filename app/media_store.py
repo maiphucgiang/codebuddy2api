@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 DB_NAME = "media.sqlite3"
-SCHEMA_VERSION = 3              # v3 records the API key that owns each video task.
+SCHEMA_VERSION = 4              # v4 records the backend that owns each video task.
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
 INCOMING_DIR = ".incoming"
@@ -76,13 +76,16 @@ def _row_to_asset(row) -> dict:
 
 
 _TASK_COLUMNS = ("task_id,account_key,profile,model,created,updated,status,media_id,error,credit,"
-                 "public_model,api_key")
+                 "public_model,api_key,backend")
 
 
 def _row_to_task(row) -> dict:
     keys = ("task_id", "account_key", "profile", "model", "created", "updated",
-            "status", "media_id", "error", "credit", "public_model", "api_key")
-    return dict(zip(keys, row))
+            "status", "media_id", "error", "credit", "public_model", "api_key", "backend")
+    task = dict(zip(keys, row))
+    if not task.get("backend"):
+        task["backend"] = "legacy"
+    return task
 
 
 class MediaStore:
@@ -112,7 +115,8 @@ class MediaStore:
             CREATE TABLE IF NOT EXISTS tasks(
                 task_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, profile TEXT NOT NULL,
                 model TEXT, created REAL NOT NULL, updated REAL NOT NULL, status TEXT NOT NULL,
-                media_id TEXT, error TEXT, credit REAL, public_model TEXT, api_key TEXT);
+                media_id TEXT, error TEXT, credit REAL, public_model TEXT, api_key TEXT,
+                backend TEXT DEFAULT 'legacy');
             CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created);
         """)
 
@@ -131,6 +135,11 @@ class MediaStore:
             self._db.execute("ALTER TABLE tasks ADD COLUMN public_model TEXT")
         if "api_key" not in columns:
             self._db.execute("ALTER TABLE tasks ADD COLUMN api_key TEXT")
+        if "backend" not in columns:
+            self._db.execute(
+                "ALTER TABLE tasks ADD COLUMN backend TEXT DEFAULT 'legacy'")
+        self._db.execute(
+            "UPDATE tasks SET backend='legacy' WHERE backend IS NULL OR backend=''")
         self._db.execute("CREATE INDEX IF NOT EXISTS tasks_api_key ON tasks(api_key, created)")
         self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self._db.commit()
@@ -327,14 +336,15 @@ class MediaStore:
     # -- video tasks --------------------------------------------------------------------
 
     def create_task(self, task_id: str, account_key: str, profile: str, model,
-                    public_model=None, *, api_key=None) -> dict | None:
+                    public_model=None, *, api_key=None, backend="legacy") -> dict | None:
         with self._lock:
             now = time.time()
             self._db.execute(
                 "INSERT OR IGNORE INTO tasks(task_id,account_key,profile,model,created,updated,"
-                "status,media_id,error,credit,public_model,api_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "status,media_id,error,credit,public_model,api_key,backend) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, account_key, profile, model, now, now, "queued", None, None, None,
-                 public_model or model, api_key))
+                 public_model or model, api_key, backend))
             self._db.commit()
             return self.get_task(task_id)
     def get_task(self, task_id: str):

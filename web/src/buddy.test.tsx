@@ -151,6 +151,7 @@ it("opens confirmation only from a scoped manual travel result", async () => {
     refreshing: false,
     error: null,
     reload: vi.fn(),
+    setData: vi.fn(),
   });
   const post = vi.spyOn(api, "post").mockResolvedValue({
     data: {
@@ -199,6 +200,7 @@ it("shows partial completion when checkin succeeds but Buddy prerequisites block
     refreshing: false,
     error: null,
     reload: vi.fn(),
+    setData: vi.fn(),
   });
   vi.spyOn(api, "post").mockResolvedValue({
     data: {

@@ -64,7 +64,7 @@ The **Media** page shows locally stored generation results: usage against the ca
 
 - **Library** lists assets newest first with model, size and remaining retention; a card opens the preview drawer with metadata, download and a confirmation dialog. **Video tasks** refresh in-flight tasks on their bound account and link finished videos back to the library. Model catalogs and routing are managed under **Model routing**.
 - Images are stored locally by default; without an asset base URL they return base64 without a public link. Explicit `response_format=b64_json` skips image persistence. Videos are always stored locally, and links appear once the base URL is set.
-- **Media settings** (`media_public_base_url`, `media_max_total_mb`, `media_ttl_hours`) set the public link prefix, capacity (64–1048576 MB) and retention (1–8760 hours). Retention is derived from each asset's creation time and the current setting, so shrinking it expires existing assets immediately; the oldest are evicted on the next write or scheduled cleanup. Assets are also served publicly at `/v1/media/…` with immutable caching; see [Media generation](clients.md#media-generation).
+- **Media settings** (`media_public_base_url`, `media_max_total_mb`, `media_ttl_hours`, `media_video_timeout_s`) set the public link prefix, capacity (64–1048576 MB), retention (1–8760 hours) and capability video task timeout (60–86400 s, default 1200). Retention is derived from each asset's creation time and the current setting, so shrinking it expires existing assets immediately; the oldest are evicted on the next write or scheduled cleanup. Assets are also served publicly at `/v1/media/…` with immutable caching; see [Media generation](clients.md#media-generation).
 - Standard keys see only video tasks they created; other keys' task IDs return 404 before upstream polling. Public asset URLs rely on unguessable IDs and are not revoked when a key is disabled or deleted; they expire under the media TTL.
 
 ## Settings
@@ -100,6 +100,8 @@ The page shows downloaded bytes, the current step and overall progress live; aft
 
 API: `GET /admin/update`, `POST /admin/update/check`, `POST /admin/update/install` (`{"tag": "v<version>"}`), `POST /admin/update/mirror` (`{"mirror": "<prefix or empty>", "custom": "<optional custom slot>"}`), `POST /admin/update/mirrors/test` (optional `{"mirror": "<prefix or empty>"}` tests one source).
 
+The same page contains a separate **Client versions** panel for the domestic/international CLI and WorkBuddy profiles. Each row shows the current and remote versions with its own badge (update available, up to date, different or not checked) and **Sync** button; **Check client versions** refreshes from GitHub, reusing the selected download mirror before direct, and each check or sync reports the result as a notice. Only one profile is written per sync, and request headers update immediately. A newer client version also flags the sidebar **Updates** entry alongside release updates. API: `GET /admin/client-versions`, `POST /admin/client-versions/check`, `POST /admin/client-versions/sync` (`{"client": "<id>"}`); see [client versions](clients.md#client-versions).
+
 ## Interface behavior
 
 The sidebar remembers its icon-only mode. Drawers lock background scrolling, close on backdrop clicks or Esc, and restore focus; saves, imports and deletions prevent accidental dismissal while pending. Details use labeled fields and status groups with folded raw diagnostics. Glass surfaces fall back to solid colors when transparency is reduced or blur is unsupported.
@@ -126,6 +128,8 @@ Data defaults to `auth/`, or `/data/auth` inside Docker. Local installs can set 
 | `control.sqlite3` | Settings, scrypt password hashes, standard-key plaintext, admin-key hashes and restrictions, model rules, sessions, cooldowns, credit/reward state, usage and catalogs |
 | `logs.sqlite3` | Request details and independent aggregate statistics |
 | `media/` + `media.sqlite3` | Generated media files and their metadata; kept for the retention period and never included in configuration backups |
+| `client_versions.local.json` | Optional local client-version override written by sync; survives releases and restarts |
+| `.client-version-override.lock` | Cross-process lock serializing client-version override updates across workers |
 
 Auditing defaults to 30-day detail retention and a 256 MiB logical detail budget, **not a hard limit on database or directory disk usage**. Detail cleanup and eviction preserve aggregates. SQLite failure diagnostics have a separate budget, defaulting to 8192 bytes. Existing text logs are retained, not backfilled as precise statistics.
 

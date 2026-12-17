@@ -69,6 +69,18 @@ const settingsItems = (locked: boolean) => [
     min: 1,
     max: 8760,
   },
+  {
+    key: "media_video_timeout_s",
+    label: "视频任务超时（秒）",
+    type: "integer",
+    value: 1200,
+    stored: null,
+    source: "default",
+    mode: "hot",
+    locked: false,
+    min: 60,
+    max: 86400,
+  },
 ];
 
 async function mockMedia(page: Page, options: { configured?: boolean; locked?: boolean } = {}) {

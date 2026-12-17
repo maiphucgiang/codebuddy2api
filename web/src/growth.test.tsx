@@ -58,6 +58,7 @@ function fixture() {
   vi.mocked(useResource).mockReturnValue({
     data: rows,
     reload,
+    setData: vi.fn(),
     loading: false,
     refreshing: false,
     error: null,
@@ -284,6 +285,7 @@ it("reflects the master switch from the reloaded credential row", async () => {
   vi.mocked(useResource).mockReturnValue({
     data: [...rows],
     reload: vi.fn(),
+    setData: vi.fn(),
     loading: false,
     refreshing: false,
     error: null,

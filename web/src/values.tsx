@@ -313,6 +313,7 @@ const eventActions: Record<string, MessageKey> = {
   "update.started": "logs.action.update_started",
   "update.installed": "logs.action.update_installed",
   "update.failed": "logs.action.update_failed",
+  "client_versions.synced": "logs.action.client_versions_synced",
   "buddy.departure_failed": "logs.action.buddy_departure_failed",
   "buddy.failed": "logs.action.buddy_failed",
   "buddy.reconciled": "logs.action.buddy_reconciled",

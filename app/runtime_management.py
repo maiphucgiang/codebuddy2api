@@ -11,6 +11,7 @@ from .admin_api import install_admin
 from .api_keys import KeyStore
 from .audit_store import AuditStore
 from .backups import Backups
+from . import client_versions as client_versions_module
 from .control_store import ControlStore
 from .gateway_management import Management, install_pages
 from .inference_auth import InferenceAuthMiddleware
@@ -128,6 +129,9 @@ def initialize(gateway, args, argv=None, *, parser=None, dotenv_keys=()):
     config["backups"] = Backups(config, data_dir=root, version=gateway.APP_VERSION)
     config["updater"] = Updater(config, root=Path(gateway.__file__).resolve().parent,
                                 data_dir=root, version=gateway.APP_VERSION, backups=config["backups"])
+    store = client_versions_module.configure(override_path=root / client_versions_module.OVERRIDE_FILENAME)
+    config["client_versions"] = client_versions_module.ClientVersionSync(
+        config, store=store, version=gateway.APP_VERSION)
     return config["management"]
 
 

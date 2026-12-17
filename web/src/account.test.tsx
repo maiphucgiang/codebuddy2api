@@ -26,6 +26,7 @@ beforeEach(() => {
     refreshing: false,
     error: null,
     reload: vi.fn(),
+    setData: vi.fn(),
   });
   useSession.setState({ status: "authenticated", csrf: "old-csrf", bootstrap: true, error: null });
   vi.spyOn(api, "get").mockImplementation((path) => {

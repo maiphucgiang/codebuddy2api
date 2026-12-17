@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import converter
-from app import runtime_management
+from app import client_profiles, client_versions, runtime_management
 from app.control_store import ControlStore
 from app.settings import resolve_settings
 
@@ -88,6 +88,15 @@ class EnvironmentConfigTests(unittest.TestCase):
                     {'CODEBUDDY2API_PORT': '0'}, {'CODEBUDDY2API_PORT': '65536'}, {'CODEBUDDY2API_PORT': 'bad'}):
             with self.subTest(env=env), self.assertRaises(ValueError):
                 self.start(env)
+
+    def test_client_versions_override_lives_in_data_directory(self):
+        self.addCleanup(client_versions.configure)
+        _, _, config = self.start()
+        service = config["client_versions"]
+        self.assertEqual(service.store.override_path, self.auth / "client_versions.local.json")
+        service.store.update_client("cn-cli", {"cli_version": "2.192.0"})
+        self.assertTrue((self.auth / "client_versions.local.json").is_file())
+        self.assertEqual(client_profiles.identity_headers("cn-cli")["X-IDE-Version"], "2.192.0")
 
     def test_environment_public_binding_without_key_starts_with_blank_key_unset(self):
         server, _, config = self.start({'CODEBUDDY2API_BIND': '0.0.0.0', 'CODEBUDDY2API_KEY': ''})
@@ -163,6 +172,25 @@ class EnvironmentConfigTests(unittest.TestCase):
         self.assertEqual(items['model_capability_guard']['source'], 'cli')
         with self.assertRaises(SystemExit):
             self.start({'CODEBUDDY2API_MODEL_CAPABILITY_GUARD': 'invalid'})
+
+    def test_media_video_timeout_default_environment_and_bounds(self):
+        key = 'media_video_timeout_s'
+        env = 'CODEBUDDY2API_MEDIA_VIDEO_TIMEOUT_S'
+        _, items, config = self.start()
+        self.assertEqual(config[key], 1200)
+        self.assertEqual((items[key]['type'], items[key]['mode'], items[key]['locked']),
+                         ('integer', 'hot', False))
+        self.assertEqual((items[key]['min'], items[key]['max']), (60, 86400))
+        _, items, config = self.start({env: '600'})
+        self.assertEqual(config[key], 600)
+        self.assertEqual(items[key]['source'], 'environment')
+        self.assertTrue(items[key]['locked'])
+        _, items, config = self.start(saved={key: 900})
+        self.assertEqual(config[key], 900)
+        self.assertEqual(items[key]['source'], 'management')
+        for value in ('59', '86401', 'invalid'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.start({env: value})
 
     def test_stream_mode_precedence_validation_and_hot_schema(self):
         _, items, config = self.start(saved={'stream_mode': 'realtime'})

@@ -196,6 +196,12 @@ export function useResource<T>(
   });
   const [revision, setRevision] = useState(0);
   const reload = useCallback(() => setRevision((v) => v + 1), []);
+  const setData = useCallback(
+    (data: T) => {
+      setState({ path, data, loading: false, refreshing: false, error: null });
+    },
+    [path],
+  );
   useEffect(() => {
     const controller = new AbortController();
     const cachedForPath = options?.cache ? resourceCache.get(path) : undefined;
@@ -244,6 +250,7 @@ export function useResource<T>(
     refreshing: state.path === path ? state.refreshing : true,
     error: state.path === path ? state.error : null,
     reload,
+    setData,
   };
 }
 export type ModelRoute = {

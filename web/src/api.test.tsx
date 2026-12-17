@@ -82,6 +82,14 @@ describe("API and session state", () => {
     expect(useSession.getState().status).toBe("anonymous");
     expect(useSession.getState().csrf).toBeNull();
   });
+  it("allows resources to replace their data without another fetch", async () => {
+    api.defaults.adapter = (config) => Promise.resolve(response({ count: 1 }, config));
+    const { result } = renderHook(() => useResource("/dashboard", object));
+    await waitFor(() => expect(result.current.data).toEqual({ count: 1 }));
+    act(() => result.current.setData({ count: 2 }));
+    expect(result.current.data).toEqual({ count: 2 });
+    expect(result.current.error).toBeNull();
+  });
   it("exposes failed resource requests and allows retry", async () => {
     let failure = true;
     api.defaults.adapter = (config) =>

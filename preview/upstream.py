@@ -8,6 +8,7 @@ Upstream state (balances, check-ins, trips, tasks) lives in memory and resets on
 
 import asyncio
 import gzip
+import hashlib
 from dataclasses import dataclass, field
 import itertools
 import json
@@ -20,8 +21,9 @@ import zlib
 
 import httpx
 
-from app import embeddings as embedding_contract, media_generation, miora_media, rerank as rerank_contract
+from app import client_versions, embeddings as embedding_contract, media_generation, miora_media, rerank as rerank_contract
 from app.site_routing import DOMAIN_PROFILES, PROFILE_DOMAINS
+from preview.miora_video import MIORA_CAPABILITIES
 from preview.seed import (ACCOUNTS, CN_MODELS, COS_HOST, DAY, INTL_MODELS, MP4_BYTES, PNG_BYTES,
                           SEED_VIDEO_TASK_ID, Account)
 DIRECTIVE = re.compile(r"\[preview:(\w+)(?:=([\w.-]+))?\]")
@@ -146,8 +148,9 @@ class Upstream:
         self._video_tasks = {SEED_VIDEO_TASK_ID: {
             "owner": "aurora", "model": "hunyuan-video-art",
             "at": time.time() - VIDEO_SECONDS - 1, "charged": False, "url": None}}
-        self._miora_tasks = {}
         self._miora_uploads = {}
+        self._miora_upload_tokens = {}
+        self._miora_tasks = {}
         self._miora_idempotency = {}
         self.states = {account.key: self._state_for(account) for account in accounts}
         self.routes = {
@@ -174,12 +177,12 @@ class Upstream:
             "/agenttool/v1/webfetch": self.webfetch,
             "/v2/images/generations": self.images,
             "/v2/images/edits": self.images,
-            "/miora/v1/capabilities": self.miora_capabilities,
-            "/miora/v1/uploads": self.miora_uploads,
-            "/miora/v1/tasks": self.miora_tasks,
-            "/miora/v1/tasks/batch-get": self.miora_tasks_batch,
             "/v2/videos/generations": self.video_submit,
             "/v2/videos/tasks": self.video_tasks,
+            "/miora/v1/capabilities": self.miora_capabilities,
+            "/miora/v1/uploads": self.miora_upload_create,
+            "/miora/v1/tasks": self.miora_task_create,
+            "/miora/v1/tasks/batch-get": self.miora_task_batch_get,
             "/activity/growth/buddy/info": self.buddy_info,
             "/activity/growth/buddy/travel/status": self.travel_status,
             "/activity/growth/buddy/travel/config": self.travel_config,
@@ -196,8 +199,7 @@ class Upstream:
             (re.compile(r"/activity/growth/tasks/([\w.-]+)/claim"), self.growth_claim),
             (re.compile(r"/console/as/conversations/([\w-]+)/session"), self.conversation_session),
             (re.compile(r"/console/as/conversations/([\w-]+)"), self.conversation_status),
-            (re.compile(r"/miora/v1/tasks/([\w.-]+)/cancel"), self.miora_cancel),
-            (re.compile(r"/miora/uploads/([\w.-]+)"), self.miora_upload_put),
+            (re.compile(r"/miora/v1/tasks/([^/]+)/cancel"), self.miora_task_cancel),
         )
 
     def _state_for(self, account: Account) -> State:
@@ -237,10 +239,16 @@ class Upstream:
                 return fail(400, "gzip 请求体无法解压")
         if request.url.host == "api.github.com":
             return self.releases()
+        if (request.url.host == "raw.githubusercontent.com"
+                and path == "/maiphucgiang/codebuddy2api/main/client_versions.json"):
+            return Reply(200, client_versions.load_defaults())
         if path.endswith(".tar.gz"):
             return self.archive(request.url.host)
         if request.url.host == COS_HOST:
             return self.media_file(request)
+        # Presigned upload URLs do not carry the account Authorization header.
+        if request.method == "PUT" and path.startswith("/miora/v1/uploads/"):
+            return self.miora_upload_put(request, raw)
         handler, arguments = self.routes.get(path), ()
         if handler is None:
             handler, arguments = next(((h, m.groups()) for pattern, h in self.patterns
@@ -256,8 +264,7 @@ class Upstream:
         except ValueError:
             body = {}
         with self._lock:
-            if handler in (self.refresh, self.login_state, self.login_token, self.login_account,
-                           self.miora_upload_put):
+            if handler in (self.refresh, self.login_state, self.login_token, self.login_account):
                 return handler(request, body, *arguments)
             state = self._state(request)
             if state is None or state.account.revoked:
@@ -545,148 +552,6 @@ class Upstream:
                   "revised_prompt": f"预览图像：{prompt}"} for _ in range(count)]
         return ok({"data": items, "usage": {"credit": None}})
 
-    @staticmethod
-    def _miora_region(state) -> str:
-        return "intl" if str(getattr(state.account, "profile", "")).startswith("intl") else "cn"
-
-    def miora_capabilities(self, request, body, state):
-        if request.method != "GET":
-            return fail(405, "method not allowed")
-        return ok({"capabilities": [
-            miora_media.static_image_capability_payload(self._miora_region(state))]})
-
-    def miora_uploads(self, request, body, state):
-        if request.method != "POST":
-            return fail(405, "method not allowed")
-        mime_type = str(body.get("mime_type") or "")
-        if mime_type not in miora_media.ALLOWED_REFERENCE_MIMES:
-            return fail(400, "unsupported reference image type", code=10001)
-        digest = body.get("sha256")
-        if not isinstance(digest, str) or not digest.strip():
-            return fail(400, "sha256 is required", code=10001)
-        digest = digest.strip().lower()
-        file_key = "fk_" + digest[:20]
-        existing = self._miora_uploads.get(file_key)
-        if existing is not None and existing.get("uploaded"):
-            return ok({"file_key": file_key, "reused": True})
-        self._miora_uploads[file_key] = {"sha256": digest, "uploaded": False}
-        upload_url = f"https://{request.url.host}/miora/uploads/{file_key}"
-        return ok({"file_key": file_key, "reused": False,
-                   "upload": {"url": upload_url, "method": "PUT",
-                              "headers": {"X-Preview-Upload": "1"}}})
-
-    def miora_upload_put(self, request, body, file_key):
-        if request.method != "PUT":
-            return fail(405, "method not allowed")
-        item = self._miora_uploads.get(file_key)
-        if item is not None:
-            item["uploaded"] = True
-        return ok({"uploaded": True})
-
-    def miora_tasks(self, request, body, state):
-        if request.method != "POST":
-            return fail(405, "method not allowed")
-        if body.get("capability") != miora_media.CAPABILITY_IMAGE:
-            return fail(400, "unsupported capability", code=10001)
-        model = str(body.get("model") or "")
-        capability = miora_media.static_image_capability_payload(self._miora_region(state))
-        models = {item["model_id"] for item in capability["models"]}
-        if model not in models:
-            return fail(400, "model route not found", code=10001)
-        params = body.get("params") if isinstance(body.get("params"), dict) else {}
-        prompt = params.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip():
-            return fail(400, "prompt is required", code=10001)
-        references = params.get("references")
-        if references is not None and (
-                not isinstance(references, list)
-                or any(not isinstance(item, dict)
-                       or not isinstance(item.get("file_key"), str)
-                       or not item["file_key"].strip() for item in references)):
-            return fail(400, "references must be an array of {file_key} objects", code=10001)
-        key = request.headers.get("idempotency-key") or ""
-        idempotent_key = (state.account.key, key) if key else None
-        if idempotent_key is not None and idempotent_key in self._miora_idempotency:
-            task_id = self._miora_idempotency[idempotent_key]
-            return ok({"task_id": task_id, "status": "processing", "next_poll_after_ms": 0})
-        task_id = "miora-" + uuid.uuid4().hex[:24]
-        directives = dict(DIRECTIVE.findall(prompt))
-        raw_n = params.get("n")
-        count = (raw_n if type(raw_n) is int
-                 and 1 <= raw_n <= media_generation.MAX_IMAGE_ITEMS else 1)
-        self._miora_tasks[task_id] = {
-            "owner": state.account.key, "model": model, "prompt": prompt,
-            "preview_fail": "fail" in directives, "preview_expired": "expired" in directives,
-            "at": time.time(), "charged": False, "status": "processing", "count": count}
-        if idempotent_key is not None:
-            self._miora_idempotency[idempotent_key] = task_id
-        return ok({"task_id": task_id, "status": "processing", "next_poll_after_ms": 0})
-
-    def _miora_terminal_row(self, task_id: str, task: dict):
-        status = task.get("status")
-        if status == "failed":
-            return {"task_id": task_id, "status": "failed",
-                    "error": {"message": task.get("error") or "预览环境模拟的图像生成失败"}}
-        if status == "cancelled":
-            return {"task_id": task_id, "status": "cancelled"}
-        if status == "succeeded":
-            artifacts = []
-            for index in range(task.get("count") or 1):
-                suffix = "" if index == 0 else f"-{index + 1}"
-                artifact = {
-                    "kind": "image",
-                    "url": f"https://{COS_HOST}/images/{task_id}{suffix}.png",
-                    "mime_type": "image/png",
-                }
-                if task.get("preview_expired"):
-                    artifact["expired"] = True
-                artifacts.append(artifact)
-            row = {"task_id": task_id, "status": "succeeded",
-                   "next_poll_after_ms": 0, "artifacts": artifacts}
-            if task.get("credit") is not None:
-                row["billing"] = {"actual_credit": task["credit"]}
-            return row
-        return None
-
-    def miora_tasks_batch(self, request, body, state):
-        if request.method != "POST":
-            return fail(405, "method not allowed")
-        task_ids = body.get("task_ids")
-        if not isinstance(task_ids, list):
-            return fail(400, "task_ids must be an array", code=10001)
-        rows = []
-        for raw_task_id in task_ids:
-            task_id = str(raw_task_id)
-            task = self._miora_tasks.get(task_id)
-            if task is None or task["owner"] != state.account.key:
-                continue
-            row = self._miora_terminal_row(task_id, task)
-            if row is not None:
-                rows.append(row)
-                continue
-            if task["preview_fail"]:
-                task["status"] = "failed"
-                task["error"] = "预览环境模拟的图像生成失败"
-                rows.append(self._miora_terminal_row(task_id, task))
-                continue
-            if not task["charged"]:
-                task["charged"] = True
-                task["credit"] = 1.5
-                self._charge(state, 1.5)
-            task["status"] = "succeeded"
-            rows.append(self._miora_terminal_row(task_id, task))
-        return ok({"tasks": rows})
-
-    def miora_cancel(self, request, body, state, task_id):
-        if request.method != "POST":
-            return fail(405, "method not allowed")
-        task = self._miora_tasks.get(task_id)
-        if task is None or task["owner"] != state.account.key:
-            return fail(404, "task not found")
-        if task["status"] not in ("succeeded", "failed", "cancelled"):
-            task["status"] = "cancelled"
-        return ok({})
-
     def video_submit(self, request, body, state):
         model = str(body.get("model") or "")
         if model not in media_generation.VIDEO_MODELS:
@@ -708,6 +573,214 @@ class Upstream:
             task["url"] = f"https://{COS_HOST}/videos/{task_id}.mp4"
             self._charge(state, 5.0)
         return ok({"status": "completed", "data": [{"url": task["url"]}], "usage": {"credit": 5.0}})
+
+    @staticmethod
+    def _miora_region(state) -> str:
+        return "intl" if str(getattr(state.account, "profile", "")).startswith("intl") else "cn"
+
+    def miora_capabilities(self, request, body, state):
+        if request.method != "GET":
+            return fail(405, "method not allowed")
+        return ok({"capabilities": [
+            miora_media.static_image_capability_payload(self._miora_region(state)),
+            MIORA_CAPABILITIES]})
+
+    def miora_upload_create(self, request, body, state):
+        mime_type = body.get("mime_type")
+        size = body.get("bytes")
+        digest = body.get("sha256")
+        if (not isinstance(mime_type, str) or not mime_type.strip()
+                or isinstance(size, bool) or not isinstance(size, int) or size <= 0
+                or not isinstance(digest, str) or not digest.strip()):
+            return fail(400, "上传参数无效")
+        for record in self._miora_uploads.values():
+            if (record["uploaded"] and record["owner"] == state.account.key
+                    and record["mime_type"] == mime_type and record["sha256"] == digest
+                    and record["bytes"] == size):
+                return ok({"file_key": record["file_key"], "reused": True})
+        file_key = f"fk_{uuid.uuid4().hex}"
+        token = uuid.uuid4().hex
+        self._miora_uploads[file_key] = {
+            "file_key": file_key, "owner": state.account.key, "mime_type": mime_type,
+            "bytes": size, "sha256": digest, "uploaded": False, "raw": None,
+        }
+        self._miora_upload_tokens[token] = file_key
+        return ok({"file_key": file_key, "reused": False, "upload": {
+            "url": f"https://{request.url.host}/miora/v1/uploads/{token}",
+            "method": "PUT", "headers": {"Content-Type": mime_type}}})
+
+    def miora_upload_put(self, request, raw):
+        token = request.url.path.rsplit("/", 1)[-1]
+        with self._lock:
+            file_key = self._miora_upload_tokens.get(token)
+            record = self._miora_uploads.get(file_key)
+            if record is None:
+                return fail(404, "上传地址无效")
+            if len(raw) != record["bytes"]:
+                return fail(400, "上传大小与声明不一致")
+            if hashlib.sha256(raw).hexdigest() != record["sha256"]:
+                return fail(400, "上传内容校验失败")
+            record["uploaded"] = True
+            record["raw"] = raw
+        return Reply(200, {})
+
+    def _miora_task_view(self, task, state):
+        if (task.get("kind") or "video") == "image":
+            return self._miora_image_task_view(task, state)
+        if task["status"] == "processing" and time.time() - task["at"] >= VIDEO_SECONDS:
+            task["status"] = "succeeded"
+        view = {"task_id": task["task_id"], "status": task["status"],
+                "next_poll_after_ms": 500}
+        if task["status"] == "succeeded":
+            if not task["charged"]:
+                task["charged"] = True
+                task["url"] = f"https://{COS_HOST}/videos/{task['task_id']}.mp4"
+                self._charge(state, 5.0)
+            view.update(artifacts=[{"kind": "video", "url": task["url"],
+                                    "mime_type": "video/mp4", "expired": False}],
+                        billing={"actual_credit": 5.0})
+        elif task["status"] == "failed":
+            view["error"] = task.get("error") or "预览视频生成失败"
+        return view
+
+    def _miora_image_task_view(self, task, state):
+        if task["status"] == "processing":
+            if task.get("preview_fail"):
+                task["status"] = "failed"
+                task["error"] = "预览环境模拟的图像生成失败"
+            else:
+                if not task["charged"]:
+                    task["charged"] = True
+                    task["credit"] = 1.5
+                    self._charge(state, 1.5)
+                task["status"] = "succeeded"
+        view = {"task_id": task["task_id"], "status": task["status"],
+                "next_poll_after_ms": 0}
+        if task["status"] == "succeeded":
+            artifacts = []
+            for index in range(task.get("count") or 1):
+                suffix = "" if index == 0 else f"-{index + 1}"
+                artifact = {
+                    "kind": "image",
+                    "url": f"https://{COS_HOST}/images/{task['task_id']}{suffix}.png",
+                    "mime_type": "image/png",
+                }
+                if task.get("preview_expired"):
+                    artifact["expired"] = True
+                artifacts.append(artifact)
+            view["artifacts"] = artifacts
+            if task.get("credit") is not None:
+                view["billing"] = {"actual_credit": task["credit"]}
+        elif task["status"] == "failed":
+            view["error"] = {"message": task.get("error") or "预览环境模拟的图像生成失败"}
+        return view
+
+    def _miora_validate_params(self, params, state):
+        if not isinstance(params, dict):
+            return "params 无效"
+        for media_field in ("first_frame", "last_frame"):
+            value = params.get(media_field)
+            if value is None:
+                continue
+            if not isinstance(value, dict) or not isinstance(value.get("file_key"), str):
+                return f"{media_field} 无效"
+            record = self._miora_uploads.get(value["file_key"])
+            if (record is None or record["owner"] != state.account.key or not record["uploaded"]):
+                return f"{media_field} 素材不存在"
+        for media_field in ("reference_images", "reference_videos", "reference_audios"):
+            values = params.get(media_field)
+            if values is None:
+                continue
+            if not isinstance(values, list):
+                return f"{media_field} 无效"
+            for value in values:
+                if not isinstance(value, dict) or not isinstance(value.get("file_key"), str):
+                    return f"{media_field} 无效"
+                record = self._miora_uploads.get(value["file_key"])
+                if (record is None or record["owner"] != state.account.key or not record["uploaded"]):
+                    return f"{media_field} 素材不存在"
+        return None
+
+    def miora_task_create(self, request, body, state):
+        capability = body.get("capability")
+        model = str(body.get("model") or "")
+        params = body.get("params")
+        if capability == miora_media.CAPABILITY_IMAGE:
+            image_caps = miora_media.static_image_capability_payload(self._miora_region(state))
+            models = {item["model_id"] for item in image_caps["models"]}
+            if model not in models:
+                return fail(400, "model route not found", code=10001)
+            if not isinstance(params, dict):
+                params = {}
+            prompt = params.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return fail(400, "prompt is required", code=10001)
+            references = params.get("references")
+            if references is not None and (
+                    not isinstance(references, list)
+                    or any(not isinstance(item, dict)
+                           or not isinstance(item.get("file_key"), str)
+                           or not item["file_key"].strip() for item in references)):
+                return fail(400, "references must be an array of {file_key} objects", code=10001)
+        elif capability == "video.generate":
+            models = {item["model_id"] for item in MIORA_CAPABILITIES["models"]}
+            if model not in models:
+                return fail(400, "route config not found")
+            problem = self._miora_validate_params(params, state)
+            if problem:
+                return fail(400, problem)
+        else:
+            return fail(400, "unsupported capability")
+        idem = request.headers.get("idempotency-key")
+        idempotent_key = (state.account.key, idem) if idem else None
+        if idempotent_key is not None:
+            existing = self._miora_idempotency.get(idempotent_key)
+            task = self._miora_tasks.get(existing)
+            if task is not None:
+                delay = 0 if task.get("kind") == "image" else 500
+                return ok({"task_id": task["task_id"], "status": task["status"],
+                           "next_poll_after_ms": delay})
+        if capability == miora_media.CAPABILITY_IMAGE:
+            task_id = "miora-" + uuid.uuid4().hex[:24]
+            directives = dict(DIRECTIVE.findall(prompt))
+            raw_n = params.get("n")
+            count = (raw_n if type(raw_n) is int
+                     and 1 <= raw_n <= media_generation.MAX_IMAGE_ITEMS else 1)
+            self._miora_tasks[task_id] = {
+                "task_id": task_id, "kind": "image", "owner": state.account.key, "model": model,
+                "prompt": prompt, "preview_fail": "fail" in directives,
+                "preview_expired": "expired" in directives,
+                "at": time.time(), "charged": False, "status": "processing", "count": count}
+            if idempotent_key is not None:
+                self._miora_idempotency[idempotent_key] = task_id
+            return ok({"task_id": task_id, "status": "processing", "next_poll_after_ms": 0})
+        task_id = f"miora-{uuid.uuid4().hex}"
+        self._miora_tasks[task_id] = {
+            "task_id": task_id, "kind": "video", "owner": state.account.key, "model": model,
+            "params": params, "at": time.time(), "status": "processing",
+            "charged": False, "url": None}
+        if idempotent_key is not None:
+            self._miora_idempotency[idempotent_key] = task_id
+        return ok({"task_id": task_id, "status": "processing", "next_poll_after_ms": 500})
+
+    def miora_task_batch_get(self, request, body, state):
+        task_ids = body.get("task_ids")
+        if not isinstance(task_ids, list):
+            return fail(400, "task_ids 无效")
+        tasks = []
+        for task_id in task_ids:
+            task = self._miora_tasks.get(str(task_id))
+            if task is not None and task["owner"] == state.account.key:
+                tasks.append(self._miora_task_view(task, state))
+        return ok({"tasks": tasks})
+
+    def miora_task_cancel(self, request, body, state, task_id):
+        task = self._miora_tasks.get(task_id)
+        if task is None or task["owner"] != state.account.key:
+            return fail(404, "task not found")
+        if task["status"] not in ("succeeded", "failed", "cancelled"):
+            task["status"] = "cancelled"
+        return ok({"task_id": task_id, "status": task["status"]})
 
     # -- growth center ------------------------------------------------------------------
 
