@@ -9,6 +9,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import ipaddress
 import json
 import socket
 import struct
@@ -124,6 +125,128 @@ def capabilities_payload():
 
 
 class ContractTests(unittest.TestCase):
+    def test_public_ip_rejects_multicast_and_reserved(self):
+        for raw in ("224.0.0.1", "ff02::1", "64:ff9b::127.0.0.1"):
+            with self.assertRaisesRegex(ValueError, "媒体引用地址不能指向内网"):
+                miora._public_ip(ipaddress.ip_address(raw))
+        for raw in ("224.0.0.1", "ff02::1"):
+            with patch.object(miora.socket, "getaddrinfo", return_value=[
+                    (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (raw, 443, 0, 0))]):
+                with self.assertRaisesRegex(ValueError, "媒体引用地址不能指向内网"):
+                    asyncio.run(miora._check_resolved_host("https://media.example.com/a.png"))
+
+    def test_download_shared_deadline_reduces_each_hop_budget(self):
+        clock = {"now": 100.0}
+        captured_dns, captured_http = [], []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"content-length": str(len(PNG_BYTES))}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, size):
+                yield PNG_BYTES
+
+        replies = [
+            (301, {"location": "https://second.example.com/b.png"}),
+            (200, {"content-length": str(len(PNG_BYTES))}),
+        ]
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                captured_http.append(kwargs.get("timeout"))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                status, headers = replies.pop(0)
+                if status == 301:
+                    clock["now"] += 2.5  # Consume part of the shared deadline on hop 1.
+                response = FakeResponse()
+                response.status_code = status
+                response.headers = headers
+                return response
+
+        async def fake_check(url, *, timeout=None):
+            captured_dns.append(timeout)
+            return "93.184.216.34"
+
+        with patch.object(miora.time, "monotonic", side_effect=lambda: clock["now"]), \
+                patch.object(miora, "_check_resolved_host", side_effect=fake_check), \
+                patch.object(miora.httpx, "AsyncClient", FakeClient):
+            parsed = asyncio.run(miora.download_media_url(
+                "https://first.example.com/a.png", "image", max_bytes=1024, timeout=4.0))
+        self.assertEqual(parsed["format"], "png")
+        self.assertEqual(captured_dns, [2.5, 1.5])
+        self.assertEqual(captured_http, [4.0, 1.5])
+
+    def test_download_shared_deadline_expires_between_hops_and_while_reading(self):
+        clock = {"now": 10.0}
+        calls = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"content-length": str(len(PNG_BYTES))}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, size):
+                clock["now"] += 6.0  # Exceed the shared deadline while producing a chunk.
+                yield PNG_BYTES
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                calls.append(("client", kwargs.get("timeout")))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                response = FakeResponse()
+                if "first" in url:
+                    response.status_code = 301
+                    response.headers = {"location": "https://second.example.com/b.png"}
+                    clock["now"] += 4.0  # Consume the entire timeout on hop 1.
+                return response
+
+        async def fake_check(url, *, timeout=None):
+            calls.append(("dns", timeout))
+            return "93.184.216.34"
+
+        with patch.object(miora.time, "monotonic", side_effect=lambda: clock["now"]), \
+                patch.object(miora, "_check_resolved_host", side_effect=fake_check), \
+                patch.object(miora.httpx, "AsyncClient", FakeClient):
+            with self.assertRaisesRegex(ValueError, "媒体引用下载超时"):
+                asyncio.run(miora.download_media_url(
+                    "https://first.example.com/a.png", "image", max_bytes=1024, timeout=3.0))
+        self.assertEqual([kind for kind, _ in calls], ["dns", "client"])
+        self.assertEqual(calls[0][1], 2.5)  # min(remaining, DNS_TIMEOUT)
+
+        clock["now"] = 20.0
+        calls.clear()
+        with patch.object(miora.time, "monotonic", side_effect=lambda: clock["now"]), \
+                patch.object(miora, "_check_resolved_host", side_effect=fake_check), \
+                patch.object(miora.httpx, "AsyncClient", FakeClient):
+            with self.assertRaisesRegex(ValueError, "媒体引用下载超时"):
+                asyncio.run(miora.download_media_url(
+                    "https://chunk.example.com/a.png", "image", max_bytes=1024, timeout=5.0))
+
     def test_download_redirect_resolves_and_pins_each_hop(self):
         resolved = []
         requested = []

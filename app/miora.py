@@ -383,7 +383,7 @@ def _normalize_host(host) -> str:
 def _public_ip(ip) -> str:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    if not ip.is_global:
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
         raise ValueError("媒体引用地址不能指向内网")
     return str(ip)
 
@@ -421,7 +421,7 @@ def _validated_reference_url(url: str) -> str:
     return text
 
 
-async def _resolve_public_host(host: str, port: int) -> str:
+async def _resolve_public_host(host: str, port: int, timeout: float | None = None) -> str:
     """Resolve a hostname once, require every address to be public and return the pinned IP."""
     try:
         literal = ipaddress.ip_address(host)
@@ -429,10 +429,11 @@ async def _resolve_public_host(host: str, port: int) -> str:
         literal = None
     if literal is not None:
         return _public_ip(literal)
+    dns_timeout = DNS_TIMEOUT if timeout is None else max(0.0, min(float(timeout), DNS_TIMEOUT))
     try:
         infos = await asyncio.wait_for(
             asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM),
-            timeout=DNS_TIMEOUT)
+            timeout=dns_timeout)
     except Exception:
         raise ValueError("媒体引用域名解析失败") from None
     if not isinstance(infos, (list, tuple)) or not infos:
@@ -450,13 +451,13 @@ async def _resolve_public_host(host: str, port: int) -> str:
     return addresses[0]
 
 
-async def _check_resolved_host(url: str) -> str:
+async def _check_resolved_host(url: str, timeout: float | None = None) -> str:
     """Resolve one reference host fail-closed and return the pinned public IP."""
     host = web_fetch.canonical_host(url)
     if not host:
         raise ValueError("媒体引用地址无效")
     port = _reference_port(url)
-    return await _resolve_public_host(host, port)
+    return await _resolve_public_host(host, port, timeout=timeout)
 
 
 class PinnedNetworkBackend(httpcore.AnyIOBackend):
@@ -504,22 +505,38 @@ def _pinned_transport(host: str, address: str) -> httpx.AsyncHTTPTransport:
     return _PinnedAsyncTransport(pool)
 
 
+def _download_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("媒体引用下载超时")
+    return remaining
+
+
 async def download_media_url(url: str, kind: str, *, max_bytes: int,
                              timeout: float = INPUT_DOWNLOAD_TIMEOUT) -> dict:
     """Download one user-supplied media URL with SSRF checks and per-hop DNS pinning."""
     if kind not in ALLOWED_FORMATS:
         raise ValueError("媒体引用类型无效")
+    deadline = time.monotonic() + float(timeout)
     current = url
     for _ in range(4):
+        _download_remaining(deadline)  # Shared deadline across every redirect hop.
         current = _validated_reference_url(current)
         host = web_fetch.canonical_host(current)
         if not host:
             raise ValueError("媒体引用地址无效")
-        pinned_address = await _check_resolved_host(current)
+        dns_budget = min(_download_remaining(deadline), DNS_TIMEOUT)
+        try:
+            pinned_address = await _check_resolved_host(current, timeout=dns_budget)
+        except ValueError:
+            if time.monotonic() >= deadline:
+                raise ValueError("媒体引用下载超时") from None
+            raise
+        remaining = _download_remaining(deadline)
         transport = _pinned_transport(host, pinned_address)
         redirect_to = None
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
+            async with httpx.AsyncClient(timeout=remaining, follow_redirects=False,
                                          trust_env=False, transport=transport) as client:
                 async with client.stream("GET", current) as response:
                     if response.status_code in (301, 302, 303, 307, 308):
@@ -534,7 +551,16 @@ async def download_media_url(url: str, kind: str, *, max_bytes: int,
                         if declared_length and declared_length.isdigit() and int(declared_length) > max_bytes:
                             raise ValueError(f"媒体引用超过大小上限（{max_bytes} 字节）")
                         data = bytearray()
-                        async for chunk in response.aiter_bytes(64 * 1024):
+                        chunks = response.aiter_bytes(64 * 1024).__aiter__()
+                        while True:
+                            remaining = _download_remaining(deadline)
+                            try:
+                                chunk = await asyncio.wait_for(chunks.__anext__(), timeout=remaining)
+                            except StopAsyncIteration:
+                                break
+                            except TimeoutError:
+                                raise ValueError("媒体引用下载超时") from None
+                            _download_remaining(deadline)
                             data.extend(chunk)
                             if len(data) > max_bytes:
                                 raise ValueError(f"媒体引用超过大小上限（{max_bytes} 字节）")
@@ -543,6 +569,8 @@ async def download_media_url(url: str, kind: str, *, max_bytes: int,
             raise
         except httpx.InvalidURL:
             raise ValueError("媒体引用地址无效") from None
+        except httpx.TimeoutException:
+            raise ValueError("媒体引用下载超时") from None
         except httpx.HTTPError as error:
             raise ValueError(f"媒体引用下载失败：{type(error).__name__}") from None
         if redirect_to is not None:
