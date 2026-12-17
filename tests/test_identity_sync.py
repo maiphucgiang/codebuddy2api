@@ -175,7 +175,7 @@ class IdentitySyncTests(unittest.TestCase):
         old = client_profiles.catalog_cache_key("cn-cli")
         new = client_profiles.catalog_cache_key("cn-cli", a.summary()["account_key"])
         self.assertTrue(new.startswith(old + ":account:"))
-        store = client_versions.configure(override_path=self.root / "client_versions.json")
+        store = client_versions.configure(override_path=self.root / "client_versions.local.json")
         self.addCleanup(client_versions.configure)
         store.update_client("cn-cli", {"cli_version": "9.9.9"})
         self.assertNotEqual(new, client_profiles.catalog_cache_key("cn-cli", a.summary()["account_key"]))

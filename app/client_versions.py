@@ -22,7 +22,7 @@ REQUEST_TIMEOUT = 15
 MAX_CONFIG_BYTES = 64 * 1024
 VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9A-Za-z-]+)+\Z")
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "client_versions.json"
-OVERRIDE_FILENAME = "client_versions.json"
+OVERRIDE_FILENAME = "client_versions.local.json"
 
 CLIENT_FIELDS = {
     "cn-cli": ("cli_version",),

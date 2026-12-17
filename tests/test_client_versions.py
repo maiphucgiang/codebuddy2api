@@ -57,6 +57,9 @@ def write_json(path, value):
 class ConfigValidationTests(unittest.TestCase):
     def test_tracked_defaults_keep_current_versions(self):
         self.assertTrue(DEFAULT_PATH.is_file())
+        self.assertEqual(client_versions.OVERRIDE_FILENAME, "client_versions.local.json")
+        self.assertEqual(DEFAULT_PATH.name, "client_versions.json")
+        self.assertNotEqual(client_versions.OVERRIDE_FILENAME, DEFAULT_PATH.name)
         self.assertEqual(load_defaults(), DEFAULTS)
         self.assertEqual(tuple(DEFAULTS["clients"]), CLIENT_IDS)
 
@@ -125,7 +128,7 @@ class StoreTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.defaults_path = write_json(self.root / "client_versions.json", DEFAULTS)
-        self.override_path = self.root / "data" / "client_versions.json"
+        self.override_path = self.root / "data" / "client_versions.local.json"
         self.store = ClientVersionStore(defaults_path=self.defaults_path,
                                         override_path=self.override_path)
 
@@ -220,7 +223,7 @@ class SyncTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.defaults_path = write_json(self.root / "defaults.json", DEFAULTS)
-        self.override_path = self.root / "data" / "client_versions.json"
+        self.override_path = self.root / "data" / "client_versions.local.json"
         self.now = 1000.0
         self.requests = []
         self.status = 200
@@ -428,7 +431,7 @@ class AdminClientVersionTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.defaults_path = write_json(self.root / "defaults.json", DEFAULTS)
-        self.override_path = self.root / "auth" / "client_versions.json"
+        self.override_path = self.root / "auth" / "client_versions.local.json"
         self.store = client_versions.configure(defaults_path=self.defaults_path,
                                                override_path=self.override_path)
         self.addCleanup(client_versions.configure)

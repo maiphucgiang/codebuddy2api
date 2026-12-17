@@ -128,7 +128,7 @@ Data defaults to `auth/`, or `/data/auth` inside Docker. Local installs can set 
 | `control.sqlite3` | Settings, scrypt password hashes, standard-key plaintext, admin-key hashes and restrictions, model rules, sessions, cooldowns, credit/reward state, usage and catalogs |
 | `logs.sqlite3` | Request details and independent aggregate statistics |
 | `media/` + `media.sqlite3` | Generated media files and their metadata; kept for the retention period and never included in configuration backups |
-| `client_versions.json` | Optional local client-version override written by sync; survives releases and restarts |
+| `client_versions.local.json` | Optional local client-version override written by sync; survives releases and restarts |
 
 Auditing defaults to 30-day detail retention and a 256 MiB logical detail budget, **not a hard limit on database or directory disk usage**. Detail cleanup and eviction preserve aggregates. SQLite failure diagnostics have a separate budget, defaulting to 8192 bytes. Existing text logs are retained, not backfilled as precise statistics.
 

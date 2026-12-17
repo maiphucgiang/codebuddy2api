@@ -93,9 +93,9 @@ class EnvironmentConfigTests(unittest.TestCase):
         self.addCleanup(client_versions.configure)
         _, _, config = self.start()
         service = config["client_versions"]
-        self.assertEqual(service.store.override_path, self.auth / "client_versions.json")
+        self.assertEqual(service.store.override_path, self.auth / "client_versions.local.json")
         service.store.update_client("cn-cli", {"cli_version": "2.192.0"})
-        self.assertTrue((self.auth / "client_versions.json").is_file())
+        self.assertTrue((self.auth / "client_versions.local.json").is_file())
         self.assertEqual(client_profiles.identity_headers("cn-cli")["X-IDE-Version"], "2.192.0")
 
     def test_environment_public_binding_without_key_starts_with_blank_key_unset(self):
