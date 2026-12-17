@@ -425,6 +425,7 @@ class SyncTests(unittest.TestCase):
                          "CLI/3.0.0 CodeBuddy/3.0.0")
         oauth = OAuthManager(user_agent=client_profiles.cli_user_agent)
         self.assertEqual(oauth._headers()["User-Agent"], "CLI/3.0.0 CodeBuddy/3.0.0")
+        self.assertEqual(oauth._headers("intl-cli")["User-Agent"], "CLI/2.191.1 CodeBuddy/2.191.1")
 
 
 class AdminClientVersionTests(unittest.TestCase):

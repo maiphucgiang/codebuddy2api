@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # Allow direct execution.
 
-from app import auth_oauth
+from app import auth_oauth, client_profiles, client_versions
 from app.auth_oauth import (
     OAuthManager, build_auth_file, merge_existing_accounts, validate_cred_data,
     _norm_ts, _normalize_origin, _token_issuer_origin,
@@ -168,6 +168,7 @@ class _FakeClient:
     """Route synthetic HTTP requests by URL and record method/path calls."""
     routes = {}
     calls = []
+    header_log = []
 
     def __enter__(self):
         return self
@@ -177,6 +178,7 @@ class _FakeClient:
 
     def post(self, url, headers=None, json=None):
         type(self).calls.append(("POST", url))
+        type(self).header_log.append(("POST", url, dict(headers or {})))
         for k, v in type(self).routes.items():
             if k in url:
                 return _Resp(v() if callable(v) else v)
@@ -185,6 +187,7 @@ class _FakeClient:
     def get(self, url, headers=None):
         type(self).calls.append(("GET", url))
         type(self).last_headers = headers
+        type(self).header_log.append(("GET", url, dict(headers or {})))
         for k, v in type(self).routes.items():
             if k in url:
                 return _Resp(v() if callable(v) else v)
@@ -194,6 +197,7 @@ class _FakeClient:
 def _manager(routes, **kw):
     _FakeClient.routes = routes
     _FakeClient.calls = []
+    _FakeClient.header_log = []
     return OAuthManager(http_factory=_FakeClient, **kw)
 
 
@@ -253,6 +257,62 @@ def test_oauth_international_states_keep_their_own_host():
         assert manager.poll(started["login_id"]) == result
         assert len(_FakeClient.calls) == count
     print("test_oauth_international_states_keep_their_own_host passed")
+
+
+def test_oauth_user_agent_uses_site_profile_and_tracks_versions():
+    routes = {
+        "/auth/state": {"code": 0, "data": {"state": "s"}},
+        "/auth/token": {"code": 0, "data": {
+            "accessToken": "at", "refreshToken": "rt", "domain": "www.codebuddy.cn", "expiresIn": 7200}},
+        "/login/account": {"code": 0, "data": {"uid": "u1"}},
+    }
+    default = _manager(routes)
+    default.start("intl")
+    assert _FakeClient.header_log[-1][2]["User-Agent"] == auth_oauth.DEFAULT_UA
+    string_ua = _manager(routes, user_agent="custom-ua")
+    string_ua.start("intl-codebuddy")
+    assert _FakeClient.header_log[-1][2]["User-Agent"] == "custom-ua"
+    no_arg = _manager(routes, user_agent=lambda: "no-arg-ua")
+    no_arg.start("cn")
+    assert _FakeClient.header_log[-1][2]["User-Agent"] == "no-arg-ua"
+    custom = _manager(routes, user_agent=lambda profile: f"custom-{profile}")
+    custom.start("intl")
+    assert _FakeClient.header_log[-1][2]["User-Agent"] == "custom-intl-cli"
+    assert converter._OAUTH._ua is client_profiles.cli_user_agent
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        defaults = client_versions.load_defaults()
+        defaults_path = root / "client_versions.json"
+        defaults_path.write_text(json.dumps(defaults), encoding="utf-8")
+        store = client_versions.configure(defaults_path=defaults_path,
+                                          override_path=root / client_versions.OVERRIDE_FILENAME)
+        try:
+            cn_version = defaults["clients"]["cn-cli"]["cli_version"]
+            intl_version = defaults["clients"]["intl-cli"]["cli_version"]
+            manager = _manager(routes, user_agent=client_profiles.cli_user_agent)
+            cn = manager.start("cn")
+            assert _FakeClient.header_log[-1][2]["User-Agent"] == f"CLI/{cn_version} CodeBuddy/{cn_version}"
+            store.update_client("cn-cli", {"cli_version": "9.8.7"})
+            assert manager.poll(cn["login_id"])["done"]
+            assert len(_FakeClient.header_log) == 3
+            assert all(item[2]["User-Agent"] == "CLI/9.8.7 CodeBuddy/9.8.7"
+                       for item in _FakeClient.header_log[-2:])
+            intl = manager.start("intl")
+            assert _FakeClient.header_log[-1][2]["User-Agent"] == f"CLI/{intl_version} CodeBuddy/{intl_version}"
+            codebuddy = manager.start("intl-codebuddy")
+            assert _FakeClient.header_log[-1][2]["User-Agent"] == f"CLI/{intl_version} CodeBuddy/{intl_version}"
+            store.update_client("intl-cli", {"cli_version": "8.7.6"})
+            for started in (intl, codebuddy):
+                before = len(_FakeClient.header_log)
+                assert manager.poll(started["login_id"])["done"]
+                recent = _FakeClient.header_log[before:]
+                assert len(recent) == 2
+                assert all(headers["User-Agent"] == "CLI/8.7.6 CodeBuddy/8.7.6"
+                           for _, _, headers in recent)
+        finally:
+            client_versions.configure()
+    print("✅ test_oauth_user_agent_uses_site_profile_and_tracks_versions")
 
 
 def test_oauth_edge_cases():
@@ -397,6 +457,7 @@ if __name__ == "__main__":
     test_oauth_full_flow()
     test_oauth_international_states_keep_their_own_host()
     test_oauth_edge_cases()
+    test_oauth_user_agent_uses_site_profile_and_tracks_versions()
     test_keepalive_refresh()
     test_oauth_endpoint_import()
     print("\n全部通过 ✅")

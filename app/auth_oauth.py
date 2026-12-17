@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import inspect
 import json
 import re
 import threading
@@ -26,6 +27,11 @@ SITE_HOSTS = {
     "cn": "https://www.codebuddy.cn",
     "intl": "https://www.workbuddy.ai",
     "intl-codebuddy": "https://www.codebuddy.ai",
+}
+SITE_PROFILES = {
+    "cn": "cn-cli",
+    "intl": "intl-cli",
+    "intl-codebuddy": "intl-cli",
 }
 
 # Require an allowlisted credential domain or JWT issuer.
@@ -331,8 +337,22 @@ class OAuthManager:
     def _client(self):
         return self._http_factory() if self._http_factory else httpx.Client(timeout=REQUEST_TIMEOUT_S)
 
-    def _headers(self) -> dict:
-        agent = self._ua() if callable(self._ua) else self._ua
+    def _user_agent(self, profile: str = "cn-cli") -> str:
+        if not callable(self._ua):
+            return self._ua
+        try:
+            parameters = inspect.signature(self._ua).parameters.values()
+        except (TypeError, ValueError):
+            return self._ua(profile)
+        if any(parameter.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                  inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                  inspect.Parameter.VAR_POSITIONAL)
+               for parameter in parameters):
+            return self._ua(profile)
+        return self._ua()
+
+    def _headers(self, profile: str = "cn-cli") -> dict:
+        agent = self._user_agent(profile)
         return {"User-Agent": agent, "Accept": "application/json",
                 "Content-Type": "application/json"}
 
@@ -352,9 +372,10 @@ class OAuthManager:
             raise ValueError(f"未知站点（仅支持 {' / '.join(SITE_HOSTS)}）")
         # CodeBuddy requires uppercase CLI; retain compatible parameters for other sites.
         platform = "CLI" if site == "intl-codebuddy" else "workbuddy"
+        profile = SITE_PROFILES[site]
         with self._client() as c:
             r = c.post(f"{host}{PLUGIN_PREFIX}/auth/state?platform={platform}",
-                       headers=self._headers(), json={})
+                       headers=self._headers(profile), json={})
             resp = r.json()
         data = resp.get("data") or {} if isinstance(resp, dict) else {}
         state = data.get("state")
@@ -367,7 +388,7 @@ class OAuthManager:
         with self._lock:
             self._purge()
             self._states[login_id] = {
-                "state": state, "host": host,
+                "state": state, "host": host, "site": site, "profile": profile,
                 "expires_at": time.time() + self._timeout_s,
                 "done": False, "result": None, "error": None,
             }
@@ -388,10 +409,11 @@ class OAuthManager:
             s["error"] = "登录超时，请重新发起"
             return {"done": True, "error": s["error"]}
 
+        profile = s.get("profile") or SITE_PROFILES.get(s.get("site"), "cn-cli")
         url = f"{s['host']}{PLUGIN_PREFIX}/auth/token?state={s['state']}"
         with self._client() as c:
             try:
-                resp = c.get(url, headers=self._headers()).json()
+                resp = c.get(url, headers=self._headers(profile)).json()
             except Exception:
                 return {"done": False}     # Retry transient upstream failures on the next poll.
             data = resp.get("data") or {} if isinstance(resp, dict) else {}
@@ -404,7 +426,7 @@ class OAuthManager:
             acc_headers = {"Authorization": f"Bearer {token}"}
             if data.get("domain"):
                 acc_headers["X-Domain"] = str(data["domain"])
-            acc_headers.update(self._headers())
+            acc_headers.update(self._headers(profile))
             acc_resp = c.get(f"{s['host']}{PLUGIN_PREFIX}/login/account?state={s['state']}",
                              headers=acc_headers).json()
         acc = acc_resp.get("data") or {} if isinstance(acc_resp, dict) else {}
