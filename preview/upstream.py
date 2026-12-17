@@ -20,7 +20,7 @@ import zlib
 
 import httpx
 
-from app import embeddings as embedding_contract, media_generation, rerank as rerank_contract
+from app import client_versions, embeddings as embedding_contract, media_generation, rerank as rerank_contract
 from app.site_routing import DOMAIN_PROFILES, PROFILE_DOMAINS
 from preview.seed import (ACCOUNTS, CN_MODELS, COS_HOST, DAY, INTL_MODELS, MP4_BYTES, PNG_BYTES,
                           SEED_VIDEO_TASK_ID, Account)
@@ -228,6 +228,9 @@ class Upstream:
                 return fail(400, "gzip 请求体无法解压")
         if request.url.host == "api.github.com":
             return self.releases()
+        if (request.url.host == "raw.githubusercontent.com"
+                and path == "/maiphucgiang/codebuddy2api/main/client_versions.json"):
+            return Reply(200, client_versions.load_defaults())
         if path.endswith(".tar.gz"):
             return self.archive(request.url.host)
         if request.url.host == COS_HOST:

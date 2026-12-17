@@ -319,7 +319,7 @@ def merge_existing_accounts(cred: dict, existing) -> dict:
 class OAuthManager:
     """Manage in-memory OAuth authorization sessions with lazy expiry cleanup."""
 
-    def __init__(self, user_agent: str = DEFAULT_UA, timeout_s: int = OAUTH_TIMEOUT_S,
+    def __init__(self, user_agent=DEFAULT_UA, timeout_s: int = OAUTH_TIMEOUT_S,
                  retention_s: int = RESULT_RETENTION_S, http_factory=None):
         self._lock = threading.Lock()
         self._states: dict[str, dict] = {}   # login_id -> {state, host, expires_at, done, ...}
@@ -332,7 +332,8 @@ class OAuthManager:
         return self._http_factory() if self._http_factory else httpx.Client(timeout=REQUEST_TIMEOUT_S)
 
     def _headers(self) -> dict:
-        return {"User-Agent": self._ua, "Accept": "application/json",
+        agent = self._ua() if callable(self._ua) else self._ua
+        return {"User-Agent": agent, "Accept": "application/json",
                 "Content-Type": "application/json"}
 
     def _purge(self):

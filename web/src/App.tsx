@@ -58,10 +58,18 @@ function Shell() {
   const [busy, setBusy] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   useEffect(() => {
-    // Cached server-side; the gateway checks releases in the background.
+    // Cached server-side; the gateway checks releases and client versions in the background.
     void api
       .get<unknown>("/update")
-      .then((response) => setUpdateAvailable(object(response.data).update_available === true))
+      .then((response) => {
+        if (object(response.data).update_available === true) setUpdateAvailable(true);
+      })
+      .catch(() => undefined);
+    void api
+      .get<unknown>("/client-versions")
+      .then((response) => {
+        if (object(response.data).update_available === true) setUpdateAvailable(true);
+      })
       .catch(() => undefined);
   }, []);
   const [collapsed, setCollapsed] = useState(() => {

@@ -35,6 +35,12 @@ Standard keys can be named, revealed, copied, rotated, enabled or disabled, and 
 
 OpenAI responses use `error.type` and `error.code`; Anthropic uses `authentication_error`, `permission_error` or `rate_limit_error`. With no keys at all, `OPEN_NOAUTH=false` returns `api_key_required`; explicitly enabled anonymous mode accepts missing or placeholder tokens and also exposes billing.
 
+## Client versions
+
+Identity headers use the tracked `client_versions.json` at the repository root. It contains four independent profiles: `cn-cli` and `intl-cli` use `cli_version`; `cn-work` and `intl-work` use `client_version` plus `cli_version`. A local override in the data directory (`auth/client_versions.json`, or `/data/auth/client_versions.json` in Docker) may contain a subset of clients or fields, is written atomically, and survives releases and restarts; syncing never modifies the tracked file.
+
+The WebUI **Updates** page and `GET /admin/client-versions` compare each profile with `https://raw.githubusercontent.com/maiphucgiang/codebuddy2api/main/client_versions.json`, fetched at startup, every 6 hours and on demand. Version fields are compared numerically. A newer remote field sets `update_available` (used for badges and notifications); an older or changed remote value is reported as `different`. **Sync** fetches the latest main configuration and applies only that profile to the local override, taking effect immediately for request headers, User-Agent and catalog cache keys without a restart. API: `GET /admin/client-versions`, `POST /admin/client-versions/check`, `POST /admin/client-versions/sync` (`{"client": "cn-cli"}`).
+
 ## Codex CLI
 
 Merge this into `~/.codex/config.toml`; do not overwrite existing configuration. A ready-to-copy variant is kept at [`examples/codex-codebuddy.example.toml`](../examples/codex-codebuddy.example.toml):

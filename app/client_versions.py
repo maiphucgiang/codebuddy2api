@@ -1,0 +1,437 @@
+"""Tracked client versions, local overrides and GitHub sync service."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import httpx
+
+from .updates import REPOSITORY, REPOSITORY_URL
+
+SCHEMA = 1
+BRANCH = "main"
+REMOTE_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/{BRANCH}/client_versions.json"
+CHECK_INTERVAL = 6 * 3600
+REQUEST_TIMEOUT = 15
+MAX_CONFIG_BYTES = 64 * 1024
+VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9A-Za-z-]+)+\Z")
+DEFAULT_PATH = Path(__file__).resolve().parents[1] / "client_versions.json"
+OVERRIDE_FILENAME = "client_versions.json"
+
+CLIENT_FIELDS = {
+    "cn-cli": ("cli_version",),
+    "intl-cli": ("cli_version",),
+    "cn-work": ("client_version", "cli_version"),
+    "intl-work": ("client_version", "cli_version"),
+}
+CLIENT_IDS = tuple(CLIENT_FIELDS)
+
+
+class ClientVersionError(ValueError):
+    """A user-facing client version configuration or sync failure."""
+
+
+def _json_pairs(items):
+    value = {}
+    for key, item in items:
+        if key in value:
+            raise ValueError("duplicate key")
+        value[key] = item
+    return value
+
+
+def _reject_constant(_):
+    raise ValueError("invalid constant")
+
+
+def _validate_version(value, client_id, field, label):
+    if (not isinstance(value, str) or len(value) > 64
+            or not VERSION_RE.fullmatch(value)):
+        raise ClientVersionError(f"{label}中客户端 {client_id} 的 {field} 版本号格式无效")
+
+
+def validate_config(payload, *, partial=False, label="客户端版本配置"):
+    """Validate a strict version config; partial overrides may omit clients and fields."""
+    if not isinstance(payload, dict):
+        raise ClientVersionError(f"{label}必须是 JSON 对象")
+    unknown = set(payload) - {"schema", "clients"}
+    if unknown:
+        raise ClientVersionError(f"{label}包含未知字段")
+    schema = payload.get("schema")
+    if type(schema) is not int or schema != SCHEMA:
+        raise ClientVersionError(f"{label}的 schema 必须为 {SCHEMA}")
+    clients = payload.get("clients")
+    if not isinstance(clients, dict):
+        raise ClientVersionError(f"{label}缺少 clients 对象")
+    unknown_clients = set(clients) - set(CLIENT_IDS)
+    if unknown_clients:
+        raise ClientVersionError(f"{label}包含未知客户端")
+    if not partial:
+        missing_clients = [client for client in CLIENT_IDS if client not in clients]
+        if missing_clients:
+            raise ClientVersionError(f"{label}缺少客户端 {', '.join(missing_clients)}")
+    normalized = {"schema": SCHEMA, "clients": {}}
+    for client_id in CLIENT_IDS:
+        if client_id not in clients:
+            continue
+        fields = clients[client_id]
+        if not isinstance(fields, dict):
+            raise ClientVersionError(f"{label}中客户端 {client_id} 必须是 JSON 对象")
+        allowed = CLIENT_FIELDS[client_id]
+        unknown_fields = set(fields) - set(allowed)
+        if unknown_fields:
+            raise ClientVersionError(f"{label}中客户端 {client_id} 包含未知字段")
+        if partial and not fields:
+            raise ClientVersionError(f"{label}中客户端 {client_id} 缺少版本字段")
+        if not partial:
+            for field in allowed:
+                if field not in fields:
+                    raise ClientVersionError(f"{label}中客户端 {client_id} 缺少 {field}")
+        normalized["clients"][client_id] = {}
+        for field in allowed:
+            if field in fields:
+                _validate_version(fields[field], client_id, field, label)
+                normalized["clients"][client_id][field] = fields[field]
+    return normalized
+
+
+def parse_config_bytes(raw, *, partial=False, label="客户端版本配置"):
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ClientVersionError(f"{label}超过大小限制")
+    try:
+        text = bytes(raw).decode("utf-8")
+        payload = json.loads(text, object_pairs_hook=_json_pairs, parse_constant=_reject_constant)
+    except (UnicodeError, ValueError, RecursionError):
+        raise ClientVersionError(f"{label}不是有效 JSON") from None
+    return validate_config(payload, partial=partial, label=label)
+
+
+def read_config_file(path, *, partial=False, label="客户端版本配置"):
+    try:
+        with Path(path).open("rb") as handle:
+            raw = handle.read(MAX_CONFIG_BYTES + 1)
+    except OSError:
+        raise ClientVersionError(f"无法读取{label}") from None
+    return parse_config_bytes(raw, partial=partial, label=label)
+
+
+def load_defaults(path=None):
+    """Read and validate the tracked defaults without consulting any override."""
+    return read_config_file(path or DEFAULT_PATH, partial=False, label="内置客户端版本配置")
+
+
+def _merge(defaults, override):
+    merged = copy.deepcopy(defaults)
+    for client_id, fields in override["clients"].items():
+        merged["clients"][client_id].update(fields)
+    return merged
+
+
+def _segment(value):
+    match = re.match(r"([0-9]+)(.*)\Z", value)
+    return int(match.group(1)), match.group(2)
+
+
+def compare_versions(left, right):
+    """Compare dotted versions numerically; non-numeric suffixes order lexically."""
+    a = [_segment(part) for part in left.split(".")]
+    b = [_segment(part) for part in right.split(".")]
+    for index in range(max(len(a), len(b))):
+        x = a[index] if index < len(a) else (0, "")
+        y = b[index] if index < len(b) else (0, "")
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
+def _versions_text(client_id, fields):
+    if client_id.endswith("-cli"):
+        return fields["cli_version"]
+    return f"{fields['client_version']}:{fields['cli_version']}"
+
+
+class ClientVersionStore:
+    """Effective versions from tracked defaults plus an optional local override file."""
+
+    def __init__(self, defaults_path=None, override_path=None):
+        self.defaults_path = Path(defaults_path) if defaults_path is not None else DEFAULT_PATH
+        self.override_path = Path(override_path) if override_path is not None else None
+        self._lock = threading.RLock()
+        self._defaults = read_config_file(self.defaults_path, partial=False,
+                                          label="内置客户端版本配置")
+        self._override = {"schema": SCHEMA, "clients": {}}
+        self._effective = copy.deepcopy(self._defaults)
+        self._override_error = None
+        if self.override_path is not None:
+            self._load_override()
+
+    @property
+    def override_error(self):
+        with self._lock:
+            return self._override_error
+
+    def _load_override(self):
+        with self._lock:
+            if self.override_path is None or not self.override_path.exists():
+                return
+            try:
+                override = read_config_file(self.override_path, partial=True,
+                                            label="本地客户端版本覆盖配置")
+            except ClientVersionError as error:
+                self._override = {"schema": SCHEMA, "clients": {}}
+                self._effective = copy.deepcopy(self._defaults)
+                self._override_error = str(error)
+                return
+            self._override = override
+            self._effective = _merge(self._defaults, override)
+            self._override_error = None
+
+    def defaults(self):
+        with self._lock:
+            return copy.deepcopy(self._defaults)
+
+    def effective(self):
+        with self._lock:
+            return copy.deepcopy(self._effective)
+
+    def effective_for_profile(self, profile):
+        with self._lock:
+            fields = self._effective["clients"].get(profile)
+            if fields is None:
+                raise ValueError("Unknown credential profile")
+            return dict(fields)
+
+    def update_client(self, client_id, fields):
+        """Replace one client's fields in the local override, preserving other clients."""
+        if client_id not in CLIENT_FIELDS:
+            raise ClientVersionError("未知客户端")
+        if not isinstance(fields, dict):
+            raise ClientVersionError("客户端版本字段无效")
+        allowed = set(CLIENT_FIELDS[client_id])
+        if set(fields) != allowed:
+            raise ClientVersionError(f"客户端 {client_id} 的版本字段不完整")
+        candidate = {"schema": SCHEMA, "clients": {client_id: dict(fields)}}
+        validate_config(candidate, partial=True, label="客户端版本配置")
+        with self._lock:
+            if self.override_path is None:
+                raise ClientVersionError("未配置本地客户端版本覆盖路径")
+            if self._override_error is not None:
+                raise ClientVersionError("本地客户端版本覆盖配置无效，请修复或删除后重试")
+            merged_override = copy.deepcopy(self._override)
+            merged_override["clients"][client_id] = dict(fields)
+            validated = validate_config(merged_override, partial=True,
+                                        label="客户端版本覆盖配置")
+            self._write_override(validated)
+            self._override = validated
+            self._effective = _merge(self._defaults, validated)
+            return self.effective_for_profile(client_id)
+
+    def _write_override(self, payload):
+        path = self.override_path
+        temp_path = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = json.dumps(payload, ensure_ascii=True, indent=2) + "\n"
+            fd, temp_path = tempfile.mkstemp(prefix=".client_versions.", suffix=".tmp",
+                                             dir=str(path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.chmod(temp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(temp_path, path)
+            temp_path = None
+            try:
+                directory = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError:
+                pass
+        except OSError:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+            raise ClientVersionError("无法写入本地客户端版本覆盖配置") from None
+
+
+_store_lock = threading.RLock()
+_store = None
+
+
+def configure(*, defaults_path=None, override_path=None):
+    """Install the process-wide store used by client_profiles."""
+    global _store
+    store = ClientVersionStore(defaults_path=defaults_path, override_path=override_path)
+    with _store_lock:
+        _store = store
+    return store
+
+
+def current_store():
+    global _store
+    with _store_lock:
+        if _store is None:
+            _store = ClientVersionStore()
+        return _store
+
+
+def effective_for_profile(profile):
+    return current_store().effective_for_profile(profile)
+
+
+class ClientVersionSync:
+    """Fetch the main-branch version config, compare clients and apply one client."""
+
+    def __init__(self, config=None, *, store=None, transport=None, remote_url=REMOTE_URL,
+                 clock=time.time, interval=CHECK_INTERVAL, version=""):
+        self.config = config if isinstance(config, dict) else {}
+        self.store = store or current_store()
+        self.remote_url = remote_url
+        self._transport = transport
+        self._clock = clock
+        self._interval = interval
+        self._version = version
+        self._lock = threading.RLock()
+        self._check_lock = threading.Lock()
+        self._remote = None
+        self._checked_at = None
+        self._error = None
+
+    def _client(self):
+        headers = {"User-Agent": f"codebuddy2api/{self._version or 'client-versions'}",
+                   "Accept": "application/json"}
+        return httpx.Client(transport=self._transport, timeout=REQUEST_TIMEOUT,
+                            follow_redirects=True, headers=headers)
+
+    def _fetch(self):
+        try:
+            with self._client() as client, client.stream("GET", self.remote_url) as response:
+                response.raise_for_status()
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    data.extend(chunk)
+                    if len(data) > MAX_CONFIG_BYTES:
+                        raise ClientVersionError("远程客户端版本配置超过大小限制")
+        except httpx.HTTPStatusError as failure:
+            code = failure.response.status_code
+            raise ClientVersionError(f"检查客户端版本失败（HTTP {code}）") from None
+        except httpx.HTTPError:
+            raise ClientVersionError("无法连接 GitHub，请检查网络或代理设置（HTTPS_PROXY）") from None
+        return parse_config_bytes(data, partial=False, label="远程客户端版本配置")
+
+    def check(self, force=False):
+        """Refresh from GitHub when stale or forced; failures keep the last snapshot."""
+        with self._check_lock:
+            now = self._clock()
+            with self._lock:
+                checked_at = self._checked_at
+            if not force and checked_at is not None and now - checked_at < self._interval:
+                return self.view()
+            try:
+                remote = self._fetch()
+            except ClientVersionError as error:
+                message = str(error)
+                with self._lock:
+                    self._error = message
+                return self.view()
+            except Exception:
+                with self._lock:
+                    self._error = "检查客户端版本失败"
+                return self.view()
+            with self._lock:
+                self._remote = remote
+                self._checked_at = now
+                self._error = None
+            return self.view()
+
+    def check_loop(self):
+        while True:
+            self.check()
+            time.sleep(self._interval)
+
+    def view(self):
+        with self._lock:
+            remote = copy.deepcopy(self._remote)
+            checked_at = self._checked_at
+            error = self._error
+        local = self.store.effective()
+        defaults = self.store.defaults()
+        rows = []
+        any_update = False
+        for client_id in CLIENT_IDS:
+            local_fields = dict(local["clients"][client_id])
+            default_fields = dict(defaults["clients"][client_id])
+            remote_fields = (dict(remote["clients"][client_id])
+                             if remote is not None and client_id in remote["clients"] else None)
+            update_available = False
+            different = False
+            if remote_fields is not None:
+                for field in CLIENT_FIELDS[client_id]:
+                    remote_value = remote_fields[field]
+                    local_value = local_fields[field]
+                    if remote_value != local_value:
+                        different = True
+                    if compare_versions(remote_value, local_value) > 0:
+                        update_available = True
+            status = ("unchecked" if remote_fields is None else
+                      "update" if update_available else "different" if different else "current")
+            any_update = any_update or update_available
+            rows.append({
+                "id": client_id,
+                "local": local_fields,
+                "defaults": default_fields,
+                "remote": remote_fields,
+                "update_available": update_available,
+                "different": different,
+                "status": status,
+            })
+        return {
+            "repository": REPOSITORY_URL,
+            "source": self.remote_url,
+            "branch": BRANCH,
+            "checked_at": checked_at,
+            "error": error,
+            "local_error": self.store.override_error,
+            "update_available": any_update,
+            "clients": rows,
+        }
+
+    def sync(self, client_id):
+        """Fetch the latest remote config and apply only the requested client atomically."""
+        if not isinstance(client_id, str) or client_id not in CLIENT_FIELDS:
+            raise ClientVersionError("未知客户端")
+        self.check(force=True)
+        with self._lock:
+            error = self._error
+            remote = copy.deepcopy(self._remote)
+        if error:
+            raise ClientVersionError(error)
+        if remote is None:
+            raise ClientVersionError("尚未获取远程客户端版本配置")
+        target = dict(remote["clients"][client_id])
+        before = self.store.effective_for_profile(client_id)
+        self.store.update_client(client_id, target)
+        audit = self.config.get("audit_store")
+        if audit is not None and hasattr(audit, "event"):
+            try:
+                audit.event("admin", "client_versions.synced", {
+                    "client": client_id,
+                    "from": _versions_text(client_id, before),
+                    "to": _versions_text(client_id, target),
+                })
+            except Exception:
+                pass
+        return self.view()

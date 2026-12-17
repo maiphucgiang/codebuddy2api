@@ -6,15 +6,8 @@ import hashlib
 import json
 import uuid
 
-from .site_routing import domain_for_auth, profile_for_auth, profile_product, profile_region
-
-CLI_VERSION = "2.191.1"
-WORKBUDDY_VERSION = "5.13.1"
-WORKBUDDY_CLI_VERSION = "2.185.0"
-INTL_CLI_VERSION = "2.191.1"
-INTL_WORKBUDDY_VERSION = "5.12.5"
-INTL_WORKBUDDY_CLI_VERSION = "2.181.0"
-CLI_USER_AGENT = f"CLI/{CLI_VERSION} CodeBuddy/{CLI_VERSION}"
+from . import client_versions
+from .site_routing import domain_for_auth, profile_for_auth, profile_product
 
 SDK_HEADERS = {
     "x-stainless-arch": "x64",
@@ -32,18 +25,20 @@ SDK_HEADERS = {
 }
 
 
-def _versions(profile):
-    if profile_region(profile) == "intl":
-        return INTL_CLI_VERSION, INTL_WORKBUDDY_VERSION, INTL_WORKBUDDY_CLI_VERSION
-    return CLI_VERSION, WORKBUDDY_VERSION, WORKBUDDY_CLI_VERSION
+def cli_user_agent(profile: str = "cn-cli") -> str:
+    version = client_versions.effective_for_profile(profile)["cli_version"]
+    return f"CLI/{version} CodeBuddy/{version}"
 
 
 def identity_headers(profile: str) -> dict:
     """Use verified package versions without reading desktop settings or device identities."""
-    cli_version, workbuddy_version, workbuddy_cli_version = _versions(profile)
+    fields = client_versions.effective_for_profile(profile)
     if profile_product(profile) == "cli":
+        cli_version = fields["cli_version"]
         return {"User-Agent": f"CLI/{cli_version} CodeBuddy/{cli_version}",
                 "X-IDE-Type": "CLI", "X-IDE-Name": "CLI", "X-IDE-Version": cli_version}
+    workbuddy_version = fields["client_version"]
+    workbuddy_cli_version = fields["cli_version"]
     return {
         "User-Agent": f"WorkBuddy/{workbuddy_version} WorkBuddy/{workbuddy_version} CLI/{workbuddy_cli_version}",
         "X-IDE-Type": "WorkBuddy", "X-IDE-Name": "WorkBuddy", "X-IDE-Version": workbuddy_version,
@@ -255,7 +250,10 @@ def canonical_uid(account) -> str:
 
 
 def catalog_cache_key(profile: str, identity: str | None = None) -> str:
-    cli_version, workbuddy_version, workbuddy_cli_version = _versions(profile)
-    revision = cli_version if profile_product(profile) == "cli" else f"{workbuddy_version}:{workbuddy_cli_version}"
+    fields = client_versions.effective_for_profile(profile)
+    if profile_product(profile) == "cli":
+        revision = fields["cli_version"]
+    else:
+        revision = f"{fields['client_version']}:{fields['cli_version']}"
     key = f"{profile}:{revision}"
     return f"{key}:account:{identity}" if identity is not None else key

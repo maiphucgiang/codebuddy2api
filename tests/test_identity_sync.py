@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from app import client_profiles
+from app import client_profiles, client_versions
 import converter as c
 from app import credits
 
@@ -91,12 +91,17 @@ class IdentitySyncTests(unittest.TestCase):
         return picked[1]["X-User-Id"] if picked else None
 
     def test_official_versions_and_private_data_are_profile_scoped(self):
-        expected = {
-            "cn-cli": ("CLI/2.191.1 CodeBuddy/2.191.1", "2.191.1", "false", "2.191.1"),
-            "intl-cli": ("CLI/2.191.1 CodeBuddy/2.191.1", "2.191.1", "false", "2.191.1"),
-            "cn-work": ("WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0", "5.13.1", "true", "5.13.1:2.185.0"),
-            "intl-work": ("WorkBuddy/5.12.5 WorkBuddy/5.12.5 CLI/2.181.0", "5.12.5", "true", "5.12.5:2.181.0"),
-        }
+        defaults = client_versions.load_defaults()["clients"]
+        expected = {}
+        for profile, fields in defaults.items():
+            if profile.endswith("-cli"):
+                version = fields["cli_version"]
+                expected[profile] = (f"CLI/{version} CodeBuddy/{version}", version,
+                                     "false", version)
+            else:
+                work, cli = fields["client_version"], fields["cli_version"]
+                expected[profile] = (
+                    f"WorkBuddy/{work} WorkBuddy/{work} CLI/{cli}", work, "true", f"{work}:{cli}")
         for profile, (user_agent, ide_version, private_data, revision) in expected.items():
             with self.subTest(profile=profile):
                 headers = client_profiles.credential_headers(
@@ -170,8 +175,10 @@ class IdentitySyncTests(unittest.TestCase):
         old = client_profiles.catalog_cache_key("cn-cli")
         new = client_profiles.catalog_cache_key("cn-cli", a.summary()["account_key"])
         self.assertTrue(new.startswith(old + ":account:"))
-        with patch.object(client_profiles, "CLI_VERSION", "future-test-version"):
-            self.assertNotEqual(new, client_profiles.catalog_cache_key("cn-cli", a.summary()["account_key"]))
+        store = client_versions.configure(override_path=self.root / "client_versions.json")
+        self.addCleanup(client_versions.configure)
+        store.update_client("cn-cli", {"cli_version": "9.9.9"})
+        self.assertNotEqual(new, client_profiles.catalog_cache_key("cn-cli", a.summary()["account_key"]))
 
     def test_each_account_fetches_and_only_declared_shared_models_rotate(self):
         self.configure(self.write_credential("a.info"), self.write_credential("b.info", uid="B"))
@@ -497,8 +504,8 @@ class IdentitySyncTests(unittest.TestCase):
                     patch("sys.stderr", new=io.StringIO()):
                 c.main()
             # refresher, reconcile, housekeeping, key housekeeping, lease heartbeat, update check,
-            # scheduled backups and the server itself.
-            self.assertEqual(len(observed), 8)
+            # client version check, scheduled backups and the server itself.
+            self.assertEqual(len(observed), 9)
 
 
 if __name__ == "__main__":
