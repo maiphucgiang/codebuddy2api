@@ -100,7 +100,7 @@
 
 接口：`GET /admin/update`、`POST /admin/update/check`、`POST /admin/update/install`（`{"tag": "v<版本>"}`）、`POST /admin/update/mirror`（`{"mirror": "<前缀或空>", "custom": "<可选，自定义栏位>"}`）、`POST /admin/update/mirrors/test`（可选 `{"mirror": "<前缀或空>"}`，只测一个源）。
 
-同一页面还提供独立的「客户端版本」面板，分别列出国内/国际 CLI 与 WorkBuddy 画像。每行显示当前与远端版本、独立徽标（有更新、已是最新、有差异或未检查）以及「同步」按钮；「检查客户端版本」重新从 GitHub 获取配置，每次检查或同步都会弹出通知。每次同步只写入所选画像，请求头随即生效。有客户端新版本时，侧栏「版本更新」入口也会显示提醒，与发布版本更新并存。接口：`GET /admin/client-versions`、`POST /admin/client-versions/check`、`POST /admin/client-versions/sync`（`{"client": "<id>"}`）；详见[客户端版本](clients.zh-CN.md#客户端版本)。
+同一页面还提供独立的「客户端版本」面板，分别列出国内/国际 CLI 与 WorkBuddy 画像。每行显示当前与远端版本、独立徽标（有更新、已是最新、有差异或未检查）以及「同步」按钮；「检查客户端版本」重新从 GitHub 获取配置，优先复用已选下载镜像并在失败时回退直连，每次检查或同步都会弹出通知。每次同步只写入所选画像，请求头随即生效。有客户端新版本时，侧栏「版本更新」入口也会显示提醒，与发布版本更新并存。接口：`GET /admin/client-versions`、`POST /admin/client-versions/check`、`POST /admin/client-versions/sync`（`{"client": "<id>"}`）；详见[客户端版本](clients.zh-CN.md#客户端版本)。
 
 ## 界面行为
 
@@ -129,6 +129,7 @@
 | `logs.sqlite3` | 请求明细与独立的聚合统计 |
 | `media/` + `media.sqlite3` | 生成媒体文件与元数据；按保留时长清理，不进配置备份 |
 | `client_versions.local.json` | 客户端版本同步写入的可选本地覆盖；版本更新与重启后保留 |
+| `.client-version-override.lock` | 多 worker 更新客户端版本覆盖时使用的跨进程锁文件 |
 
 审计默认保留 30 天明细与 256 MiB 逻辑明细预算，**不是数据库或目录磁盘占用的硬上限**。明细清理与淘汰都保留聚合。SQLite 失败诊断有独立预算，默认 8192 字节。已有文本日志保留原样，不回填为精确统计。
 
