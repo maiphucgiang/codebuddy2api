@@ -62,6 +62,11 @@ def is_legacy_image_model(model) -> bool:
     return isinstance(model, str) and (model in IMAGE_TEXT_MODELS or model in IMAGE_EDIT_MODELS)
 
 
+def is_capability_only_model(model) -> bool:
+    """Whether the model requires Miora capability discovery and has no legacy fallback."""
+    return is_capability_model(model) and not is_legacy_image_model(model)
+
+
 def uses_miora_image_path(model) -> bool:
     """Whether an image model starts with Miora capability discovery."""
     return is_capability_model(model) or not is_legacy_image_model(model)

@@ -30,10 +30,15 @@ MIN_POLL_SECONDS = 0.5
 MAX_POLL_SECONDS = 10.0
 IMAGE_TIMEOUT_SECONDS = 600
 CAPABILITY_CACHE_TTL_SECONDS = 60.0
+CAPABILITY_FAILURE_BACKOFF_SECONDS = 15.0
 
 ALLOWED_REFERENCE_MIMES = ("image/png", "image/jpeg", "image/webp")
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled")
-_SIZE_RE = re.compile(r"^([1-9]\d{0,4})[xX]([1-9]\d{0,4})$")
+_ASPECT_RATIO_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*[:：/xX×*]\s*(\d+(?:\.\d+)?)\s*$")
+_SIZE_INPUT_RE = re.compile(r"^\s*(\d{2,5})\s*[xX×*]\s*(\d{2,5})\s*$")
+_SIZE_OUTPUT_RE = re.compile(r"^(\d+)x(\d+)$")
+_RESOLUTION_RANKS = {"1k": 1080, "1.5k": 1280, "2k": 1440, "4k": 2160}
 _EXTENSION_MIMES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
                     "webp": "image/webp"}
 
@@ -346,16 +351,16 @@ class MioraUpstreamError(Exception):
 
 
 class CapabilityCache:
-    """Store successful capability snapshots per account/profile for a short TTL.
+    """Cache successful capability snapshots for 60s and failed lookups for a short backoff."""
 
-    Failures never enter the cache: callers only call ``put`` after a parsed reply.
-    """
-
-    def __init__(self, ttl_seconds: float = CAPABILITY_CACHE_TTL_SECONDS, clock=None):
+    def __init__(self, ttl_seconds: float = CAPABILITY_CACHE_TTL_SECONDS, clock=None,
+                 failure_ttl_seconds: float = CAPABILITY_FAILURE_BACKOFF_SECONDS):
         self.ttl_seconds = ttl_seconds
+        self.failure_ttl_seconds = failure_ttl_seconds
         self._clock = clock
         self._lock = threading.RLock()
         self._items: dict[str, tuple[float, dict]] = {}
+        self._failures: dict[str, tuple[float, Exception]] = {}
 
     def _now(self) -> float:
         return self._clock() if self._clock is not None else time.monotonic()
@@ -373,10 +378,26 @@ class CapabilityCache:
     def put(self, key: str, capabilities: dict) -> None:
         with self._lock:
             self._items[key] = (self._now(), capabilities)
+            self._failures.pop(key, None)
+
+    def get_failure(self, key: str):
+        with self._lock:
+            row = self._failures.get(key)
+            if row is None:
+                return None
+            if self._now() - row[0] >= self.failure_ttl_seconds:
+                self._failures.pop(key, None)
+                return None
+            return row[1]
+
+    def put_failure(self, key: str, error: Exception) -> None:
+        with self._lock:
+            self._failures[key] = (self._now(), error)
 
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+            self._failures.clear()
 
 
 def _text(value, limit=256) -> str:
@@ -669,6 +690,113 @@ def reference_max_bytes(info) -> int:
     return value if type(value) is int and value > 0 else DEFAULT_UPLOAD_MAX_BYTES
 
 
+def _format_ratio_number(value: float) -> str:
+    if float(value).is_integer():
+        return str(int(value))
+    return format(float(value), "g")
+
+
+def canonical_ratio(value):
+    """Return the reduced a:b form of an aspect-ratio value when it parses."""
+    if not isinstance(value, str):
+        return None
+    match = _ASPECT_RATIO_RE.fullmatch(value)
+    if match is None:
+        return None
+    first, second = float(match.group(1)), float(match.group(2))
+    if not (first > 0 and second > 0):
+        return None
+    if first.is_integer() and second.is_integer():
+        left, right = int(first), int(second)
+        divisor = math.gcd(left, right)
+        return f"{left // divisor}:{right // divisor}"
+    return f"{_format_ratio_number(first)}:{_format_ratio_number(second)}"
+
+
+def resolution_rank(value):
+    """Mirror the CLI's resolution rank comparison for names such as 2K and 1440p."""
+    if not isinstance(value, str):
+        return None
+    key = value.strip().lower()
+    if key in _RESOLUTION_RANKS:
+        return _RESOLUTION_RANKS[key]
+    candidate = key[:-1] if key.endswith("p") else key
+    try:
+        number = float(candidate)
+    except ValueError:
+        return None
+    if not math.isfinite(number) or not number.is_integer() or number <= 0:
+        return None
+    return int(number)
+
+
+def normalize_resolution(value, allowed=()):
+    """Match a resolution case-insensitively and by rank against capabilities."""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    choices = tuple(item for item in (allowed or ()) if isinstance(item, str))
+    if not choices:
+        return text.upper() if resolution_rank(text) is not None else text
+    lowered = text.lower()
+    for candidate in choices:
+        if candidate.lower() == lowered:
+            return candidate
+    rank = resolution_rank(text)
+    if rank is not None:
+        for candidate in choices:
+            if resolution_rank(candidate) == rank:
+                return candidate
+    return text
+
+
+def normalize_aspect_ratio(value, allowed=()):
+    """Canonicalize common aspect-ratio separators and match allowed capability values."""
+    if not isinstance(value, str):
+        return value
+    trimmed = value.strip()
+    match = _ASPECT_RATIO_RE.fullmatch(value)
+    canonical = canonical_ratio(value)
+    if match is None or canonical is None:
+        return trimmed
+    for candidate in allowed or ():
+        if isinstance(candidate, str) and canonical_ratio(candidate) == canonical:
+            return candidate
+    first, second = float(match.group(1)), float(match.group(2))
+    return f"{_format_ratio_number(first)}:{_format_ratio_number(second)}"
+
+
+def normalize_size(value):
+    """Normalize WIDTHxHEIGHT spacing/separators the way the official CLI does."""
+    if not isinstance(value, str):
+        return value
+    match = _SIZE_INPUT_RE.fullmatch(value)
+    if match is not None:
+        return f"{int(match.group(1))}x{int(match.group(2))}"
+    return value.strip()
+
+
+def reference_params(info, references) -> list:
+    """Validate and shape uploaded reference keys as Miora {file_key} objects."""
+    if references is None:
+        return []
+    if not isinstance(references, (list, tuple)):
+        raise ValueError("references 必须是数组")
+    validate_reference_count(info, len(references))
+    shaped = []
+    for item in references:
+        if isinstance(item, str):
+            key = item.strip()
+        elif isinstance(item, dict) and isinstance(item.get("file_key"), str):
+            key = item["file_key"].strip()
+        else:
+            key = ""
+        if not key:
+            raise ValueError("references 每项必须包含有效的 file_key")
+        shaped.append({"file_key": key})
+    return shaped
+
+
 def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution=None,
                           aspect_ratio=None, background=None, quality=None,
                           references=None) -> dict:
@@ -708,10 +836,13 @@ def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution
 
     params = {"prompt": prompt}
     if size is not None:
-        match = _SIZE_RE.fullmatch(size)
+        size = normalize_size(size)
+        match = _SIZE_OUTPUT_RE.fullmatch(size)
         if match is None:
             raise ValueError("size 必须是 WxH 格式的像素尺寸")
         width, height = int(match.group(1)), int(match.group(2))
+        if width <= 0 or height <= 0:
+            raise ValueError("size 的宽高必须是正整数")
         constraint = info.get("size_constraint") or {}
         max_edge = constraint.get("maxEdge")
         if isinstance(max_edge, int) and (width > max_edge or height > max_edge):
@@ -726,16 +857,18 @@ def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution
         multiple = constraint.get("pixelMultiple")
         if isinstance(multiple, int) and multiple > 1 and (width % multiple or height % multiple):
             raise ValueError(f"模型 {model_id} 的图片宽高必须为 {multiple} 的倍数")
-        params["size"] = f"{width}x{height}"
+        params["size"] = size
 
     if resolution is not None:
         allowed = info.get("allowed_resolutions") or ()
+        resolution = normalize_resolution(resolution, allowed)
         if allowed and resolution not in allowed:
             raise ValueError(f"模型 {model_id} 不支持分辨率 {resolution}，可选：{'、'.join(allowed)}")
         params["resolution"] = resolution
 
     if aspect_ratio is not None:
         allowed = info.get("aspect_ratios") or ()
+        aspect_ratio = normalize_aspect_ratio(aspect_ratio, allowed)
         if allowed and aspect_ratio not in allowed:
             raise ValueError(f"模型 {model_id} 不支持宽高比 {aspect_ratio}，可选：{'、'.join(allowed)}")
         params["aspect_ratio"] = aspect_ratio
@@ -758,9 +891,9 @@ def validate_image_params(info, prompt: str, *, tool: str, size=None, resolution
         params["quality"] = quality
 
     if references is not None:
-        validate_reference_count(info, len(references))
+        references = reference_params(info, references)
         if references:
-            params["references"] = list(references)
+            params["references"] = references
     return params
 
 

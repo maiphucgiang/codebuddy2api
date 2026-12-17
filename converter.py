@@ -6402,29 +6402,41 @@ def _miora_cache_key(profile: str, headers: dict) -> str:
 
 
 def _fetch_miora_capabilities(headers: dict, profile: str, rid: str = ""):
-    """GET and cache capabilities for one account/profile; failures are never cached."""
+    """GET capabilities for one account/profile; cache successes and short-backoff failures."""
     cache = _miora_capability_cache()
     key = _miora_cache_key(profile, headers)
     cached = cache.get(key)
     if cached is not None:
         return cached
-    url = media_url_for_headers(headers, miora_media.CAPABILITIES_PATH)
-    outgoing = _miora_attempt_headers(headers)
-    if not any(str(name).lower() == "accept" for name in outgoing):
-        outgoing["Accept"] = "application/json"
-    with httpx.Client(timeout=MEDIA_CAPABILITY_TIMEOUT) as client:
-        with client.stream("GET", url, headers=outgoing) as response:
-            status = response.status_code
-            response_headers = response.headers
-            raw = read_bounded_sync_error(response, MEDIA_CAPABILITY_BODY_LIMIT)
-    if status != 200:
-        retry_after = parse_retry_after(response_headers.get("Retry-After"))
-        raise UpstreamHTTPError(status, raw, retry_after=retry_after)
+    backoff = cache.get_failure(key)
+    if backoff is not None:
+        if rid:
+            _log(f"[{rid}] Miora 能力目录退避中 | {profile} | {type(backoff).__name__}")
+        raise backoff
     try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except (ValueError, UnicodeError, RecursionError):
-        raise ValueError("上游 Miora 能力目录返回无法解析的 JSON") from None
-    capabilities = miora_media.parse_capabilities(payload)
+        url = media_url_for_headers(headers, miora_media.CAPABILITIES_PATH)
+        outgoing = _miora_attempt_headers(headers)
+        if not any(str(name).lower() == "accept" for name in outgoing):
+            outgoing["Accept"] = "application/json"
+        with httpx.Client(timeout=MEDIA_CAPABILITY_TIMEOUT) as client:
+            with client.stream("GET", url, headers=outgoing) as response:
+                status = response.status_code
+                response_headers = response.headers
+                raw = read_bounded_sync_error(response, MEDIA_CAPABILITY_BODY_LIMIT)
+        if status != 200:
+            retry_after = parse_retry_after(response_headers.get("Retry-After"))
+            raise UpstreamHTTPError(status, raw, retry_after=retry_after)
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace"))
+        except (ValueError, UnicodeError, RecursionError):
+            raise ValueError("上游 Miora 能力目录返回无法解析的 JSON") from None
+        capabilities = miora_media.parse_capabilities(payload)
+    except (httpx.HTTPError, UpstreamResponseError, miora_media.MioraUpstreamError,
+            ValueError) as error:
+        cache.put_failure(key, error)
+        if rid:
+            _log(f"[{rid}] Miora 能力目录失败已退避 | {profile} | {type(error).__name__}")
+        raise
     cache.put(key, capabilities)
     if rid:
         _log(f"[{rid}] Miora 能力目录已缓存 | {profile} | capabilities={len(capabilities)}")
@@ -6578,11 +6590,11 @@ def _miora_capability_error_health(cred, error) -> bool:
 def _miora_capability_cred_for(model: str, tool: str, tried=(), *, rid: str = ""):
     """Lease one media account whose capabilities serve this model and tool.
 
-    Static legacy models fall back to /v2/images when capability discovery fails or
-    does not advertise them; capability-only models require an advertised tool.
+    Legacy static and catalog models fall back to /v2/images when capability discovery
+    fails or does not advertise them; capability-only models require an advertised tool.
     """
     pool = CONFIG.get("cred_pool")
-    legacy_fallback = media_generation.is_legacy_image_model(model)
+    legacy_fallback = not media_generation.is_capability_only_model(model)
     excluded = {_cred_manager(item) for item in tried}
     capability_errors = []
     unsupported_tool = False
@@ -6863,7 +6875,7 @@ async def _miora_upload_reference(headers: dict, data: bytes, mime_type: str, ri
         raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
             "message": f"上游 Miora 上传响应无效：{error}", "type": "upstream_error"}})) from None
     if parsed["reused"]:
-        return parsed["file_key"]
+        return {"file_key": parsed["file_key"]}
     upload = parsed["upload"]
     if not upload or not upload.get("url"):
         raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
@@ -6886,7 +6898,7 @@ async def _miora_upload_reference(headers: dict, data: bytes, mime_type: str, ri
     if not 200 <= put_status < 300:
         raise _MioraStageFailure(HTTPException(status_code=502, detail={"error": {
             "message": f"参考图片上传失败（HTTP {put_status}）", "type": "upstream_error"}}))
-    return parsed["file_key"]
+    return {"file_key": parsed["file_key"]}
 
 
 async def _miora_submit_task(headers: dict, model: str, params: dict, rid: str, cred):
@@ -7126,11 +7138,14 @@ async def _miora_image_call(kind: str, model: str, payload: dict, *, prompt: str
                     raise _media_bad_request(str(error)) from None
                 for image_url in images:
                     image_bytes, mime_type = await _miora_reference_bytes(image_url, model_info, rid)
-                    file_key = await _miora_upload_reference(
+                    reference = await _miora_upload_reference(
                         headers, image_bytes, mime_type, rid, cred)
-                    references.append(file_key)
+                    references.append(reference)
                 if references:
-                    params["references"] = references
+                    try:
+                        params["references"] = miora_media.reference_params(model_info, references)
+                    except ValueError as error:
+                        raise _media_bad_request(str(error)) from None
 
             task = await _miora_submit_task(headers, model, params, rid, cred)
             task = await _miora_poll_image_task(headers, task, rid, cred)

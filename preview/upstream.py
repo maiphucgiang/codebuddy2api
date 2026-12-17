@@ -592,6 +592,13 @@ class Upstream:
         prompt = params.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             return fail(400, "prompt is required", code=10001)
+        references = params.get("references")
+        if references is not None and (
+                not isinstance(references, list)
+                or any(not isinstance(item, dict)
+                       or not isinstance(item.get("file_key"), str)
+                       or not item["file_key"].strip() for item in references)):
+            return fail(400, "references must be an array of {file_key} objects", code=10001)
         key = request.headers.get("idempotency-key") or ""
         idempotent_key = (state.account.key, key) if key else None
         if idempotent_key is not None and idempotent_key in self._miora_idempotency:

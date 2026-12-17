@@ -376,15 +376,60 @@ class MioraImageTests(MioraFixture):
         self.assertEqual(caught.exception.upstream_code, "E1")
         self.assertEqual(caught.exception.message, "拒绝")
 
-    def test_capability_cache_ttl_and_failures_are_not_cached(self):
+    def test_capability_cache_success_ttl_and_failure_backoff(self):
         now = [10.0]
-        cache = miora_media.CapabilityCache(ttl_seconds=60, clock=lambda: now[0])
+        cache = miora_media.CapabilityCache(ttl_seconds=60, clock=lambda: now[0],
+                                            failure_ttl_seconds=15)
         cache.put("cn-cli:acct", {"ok": True})
         self.assertEqual(cache.get("cn-cli:acct"), {"ok": True})
         now[0] += 59.9
         self.assertIsNotNone(cache.get("cn-cli:acct"))
         now[0] += 0.2
         self.assertIsNone(cache.get("cn-cli:acct"))
+        # Failed lookups use a short negative cache and a later success clears it.
+        failure = RuntimeError("capabilities down")
+        cache.put_failure("cn-cli:acct", failure)
+        self.assertIs(cache.get_failure("cn-cli:acct"), failure)
+        now[0] += 14.9
+        self.assertIs(cache.get_failure("cn-cli:acct"), failure)
+        now[0] += 0.2
+        self.assertIsNone(cache.get_failure("cn-cli:acct"))
+        cache.put_failure("cn-cli:acct", failure)
+        cache.put("cn-cli:acct", {"ok": True})
+        self.assertIsNone(cache.get_failure("cn-cli:acct"))
+        self.assertEqual(cache.get("cn-cli:acct"), {"ok": True})
+        self.assertGreaterEqual(miora_media.CAPABILITY_FAILURE_BACKOFF_SECONDS, 15.0)
+        self.assertLessEqual(miora_media.CAPABILITY_FAILURE_BACKOFF_SECONDS, 30.0)
+
+    def test_normalization_and_reference_params_contract(self):
+        self.assertEqual(miora_media.normalize_size(" 2048 x 2048 "), "2048x2048")
+        self.assertEqual(miora_media.normalize_size("2048×2048"), "2048x2048")
+        self.assertEqual(miora_media.normalize_size("2048*2048"), "2048x2048")
+        self.assertEqual(miora_media.normalize_size("02048x02048"), "2048x2048")
+        self.assertEqual(miora_media.normalize_size("8x8"), "8x8")
+        self.assertEqual(miora_media.normalize_resolution("2k", ("2K",)), "2K")
+        self.assertEqual(
+            miora_media.normalize_resolution("1.5k", ("1K", "1.5K", "2K")), "1.5K")
+        self.assertEqual(miora_media.normalize_resolution("1440p", ("2K",)), "2K")
+        for value, expected in (
+                ("16/9", "16:9"), ("16：9", "16:9"), (" 16 × 9 ", "16:9"),
+                ("16x9", "16:9"), ("16X9", "16:9"), ("16*9", "16:9"),
+                ("32:18", "16:9"), (" 4 : 5 ", "4:5"), ("1.5:1", "1.5:1")):
+            allowed = ("1.5:1",) if value == "1.5:1" else (
+                "1:1", "4:5", "16:9", "21:9")
+            self.assertEqual(miora_media.normalize_aspect_ratio(value, allowed),
+                             expected, value)
+        info = miora_media.static_image_model_info("hy-image-3.5")
+        params = miora_media.validate_image_params(
+            info, "x", tool="edit_image",
+            references=["fk_a", {"file_key": " fk_b "}])
+        self.assertEqual(params["references"],
+                         [{"file_key": "fk_a"}, {"file_key": "fk_b"}])
+        self.assertEqual(miora_media.reference_params(info, [" fk_1 "]),
+                         [{"file_key": "fk_1"}])
+        for bad in ([{}], [{"file_key": "  "}], ["", "fk_a"]):
+            with self.assertRaises(ValueError):
+                miora_media.reference_params(info, bad)
 
     def test_request_shaping_legacy_vs_capability_and_defaults(self):
         self.assertEqual(media_generation.DEFAULT_IMAGE_MODEL, "hy-image-3.5")
@@ -417,18 +462,35 @@ class MioraImageTests(MioraFixture):
         for payload, expected in (
                 ({"prompt": "x", "resolution": "2K", "aspect_ratio": "1:1"},
                  {"prompt": "x", "resolution": "2K", "aspect_ratio": "1:1"}),
+                ({"prompt": "x", "resolution": "2k", "aspect_ratio": "16/9"},
+                 {"prompt": "x", "resolution": "2K", "aspect_ratio": "16:9"}),
+                ({"prompt": "x", "resolution": "2K", "aspect_ratio": "16：9"},
+                 {"prompt": "x", "resolution": "2K", "aspect_ratio": "16:9"}),
+                ({"prompt": "x", "resolution": "2K", "aspect_ratio": " 32 / 18 "},
+                 {"prompt": "x", "resolution": "2K", "aspect_ratio": "16:9"}),
                 ({"prompt": "x", "size": "2048x2048"},
-                 {"prompt": "x", "size": "2048x2048"})):
+                 {"prompt": "x", "size": "2048x2048"}),
+                ({"prompt": "x", "size": " 2048 x 2048 "},
+                 {"prompt": "x", "size": "2048x2048"}),
+                ({"prompt": "x", "size": "2048×2048"},
+                 {"prompt": "x", "size": "2048x2048"}),
+                ({"prompt": "x", "size": "2048*2048"},
+                 {"prompt": "x", "size": "2048x2048"}),
+                ({"prompt": "x", "quality": "high"},
+                 {"prompt": "x", "quality": "high"})):
             before = len(self.miora_submit_requests)
             result = self.client.post("/v1/images/generations", json=payload)
-            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.status_code, 200, (payload, result.text))
             self.assertEqual(len(self.miora_submit_requests), before + 1)
             self.assertEqual(self.miora_submit_requests[-1][1]["params"], expected)
         invalid = [
             {"prompt": "x", "resolution": "1K"},
             {"prompt": "x", "aspect_ratio": "99:1"},
+            {"prompt": "x", "aspect_ratio": "16/0"},
             {"prompt": "x", "size": "1024x1024"},
+            {"prompt": "x", "size": "0x0"},
             {"prompt": "x", "size": "2048x2048", "resolution": "2K"},
+            {"prompt": "x", "size": "2048x2048", "aspect_ratio": "1:1"},
             {"prompt": "x", "background": "opaque"},
             {"prompt": "x", "background": "transparent"},
             {"prompt": "x", "size": "bad"},
@@ -494,15 +556,48 @@ class MioraImageTests(MioraFixture):
         self.assertEqual(self.miora_submit_requests[-1][1]["params"], {"prompt": "x"})
         self.assertEqual(self.media_requests, [])
 
-    def test_capability_fetch_cache_and_failures(self):
+    def test_dynamic_catalog_image_model_falls_back_when_capability_unlisted_or_fails(self):
+        self.account_catalogs({"cn-cli": [fixtures.model("shared-model")]},
+                              serves={"cn-cli": [{"id": "future-image",
+                                                  "tags": ["text-to-image"]}]})
+        unlisted = self.client.post("/v1/images/generations",
+                                    json={"model": "future-image", "prompt": "x"})
+        self.assertEqual(unlisted.status_code, 200, unlisted.text)
+        self.assertEqual(self.media_requests[-1].url.path, "/v2/images/generations")
+        self.assertEqual(json.loads(self.media_requests[-1].read())["model"], "future-image")
+        self.assertEqual(self.miora_submit_requests, [])
+        self.assertEqual(len(self.capability_requests), 1)
+        converter.CONFIG["miora_capability_cache"] = None
+        self.caps_mode = "http_error"
+        failed = self.client.post("/v1/images/generations",
+                                  json={"model": "future-image", "prompt": "x"})
+        self.assertEqual(failed.status_code, 200, failed.text)
+        self.assertEqual(self.media_requests[-1].url.path, "/v2/images/generations")
+        self.assertEqual(self.miora_submit_requests, [])
+        self.assertEqual(len(self.capability_requests), 2)
+
+    def test_capability_only_models_fail_when_capability_is_unavailable(self):
+        self.caps_mode = "http_error"
+        before = len(self.media_requests)
+        for model in ("hy-image-3.5-preview", "hy-image-3.5-f", "hy-image-3.5-official"):
+            result = self.client.post("/v1/images/generations",
+                                      json={"model": model, "prompt": "x"})
+            self.assertEqual(result.status_code, 503, (model, result.text))
+        self.assertEqual(len(self.media_requests), before)
+        self.assertEqual(self.miora_submit_requests, [])
+
+    def test_capability_fetch_cache_and_failure_backoff(self):
+        now = [0.0]
+        converter.CONFIG["miora_capability_cache"] = miora_media.CapabilityCache(
+            clock=lambda: now[0])
         self.client.post("/v1/images/generations", json={"model": "hy-image-3.5-preview", "prompt": "x"})
         self.client.post("/v1/images/generations", json={"model": "hy-image-3.5-preview", "prompt": "y"})
         self.assertEqual(len(self.capability_requests), 1)
         self.assertEqual(len(self.miora_submit_requests), 2)
-        # A failed capability fetch is not cached for a new account/cache state.
         self.capability_requests.clear()
         self.miora_submit_requests.clear()
-        converter.CONFIG["miora_capability_cache"] = None
+        converter.CONFIG["miora_capability_cache"] = miora_media.CapabilityCache(
+            clock=lambda: now[0])
         self.caps_mode = "http_error"
         failed = self.client.post("/v1/images/generations",
                                   json={"model": "hy-image-3.5-preview", "prompt": "x"})
@@ -510,11 +605,52 @@ class MioraImageTests(MioraFixture):
         self.assertEqual(failed.json()["error"]["upstream_code"], "CAP_DOWN")
         self.assertIn("capabilities unavailable", failed.json()["error"]["message"])
         self.assertEqual(len(self.capability_requests), 1)
+        # Within the short backoff even a now-healthy endpoint is not queried again.
         self.caps_mode = "ok"
+        still = self.client.post("/v1/images/generations",
+                                 json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(still.status_code, 503, still.text)
+        self.assertEqual(len(self.capability_requests), 1)
+        # Legacy fallback models also use the cached failure without another wait.
+        legacy = self.client.post("/v1/images/generations",
+                                  json={"model": "hy-image-3.5", "prompt": "x"})
+        self.assertEqual(legacy.status_code, 200, legacy.text)
+        self.assertEqual(self.media_requests[-1].url.path, "/v2/images/generations")
+        self.assertEqual(len(self.capability_requests), 1)
+        self.assertEqual(self.miora_submit_requests, [])
+        # After the backoff expires capability discovery recovers.
+        now[0] += miora_media.CAPABILITY_FAILURE_BACKOFF_SECONDS
         ok = self.client.post("/v1/images/generations",
                               json={"model": "hy-image-3.5-preview", "prompt": "x"})
         self.assertEqual(ok.status_code, 200, ok.text)
         self.assertEqual(len(self.capability_requests), 2)
+        cached = self.client.post("/v1/images/generations",
+                                  json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(cached.status_code, 200, cached.text)
+        self.assertEqual(len(self.capability_requests), 2)
+
+    def test_capability_failure_backoff_with_multiple_accounts(self):
+        self.add_account("cn2", "cn-cli")
+        self.configure_media(profiles=("cn-cli", "cn2"))
+        self.enterContext(patch.dict(converter.CONFIG, {"failover_max": 2}))
+        now = [0.0]
+        converter.CONFIG["miora_capability_cache"] = miora_media.CapabilityCache(
+            clock=lambda: now[0])
+        self.caps_mode = "http_error"
+        first = self.client.post("/v1/images/generations",
+                                 json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(first.status_code, 503, first.text)
+        self.assertEqual(len(self.capability_requests), 2)
+        self.caps_mode = "ok"
+        second = self.client.post("/v1/images/generations",
+                                  json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(second.status_code, 503, second.text)
+        self.assertEqual(len(self.capability_requests), 2)
+        now[0] += miora_media.CAPABILITY_FAILURE_BACKOFF_SECONDS
+        third = self.client.post("/v1/images/generations",
+                                 json={"model": "hy-image-3.5-preview", "prompt": "x"})
+        self.assertEqual(third.status_code, 200, third.text)
+        self.assertEqual(len(self.capability_requests), 3)
 
     def test_capability_tool_support_is_required(self):
         self.configure_capability_model("hy-image-3.5-preview", supportedTools=["text_to_image"])
@@ -591,7 +727,8 @@ class MioraImageTests(MioraFixture):
             self.assertEqual(content, PNG_BYTES)
         references = self.miora_submit_requests[-1][1]["params"]["references"]
         self.assertEqual(len(references), 5)
-        self.assertTrue(all(key.startswith("fk_") for key in references))
+        self.assertTrue(all(isinstance(item, dict) and list(item) == ["file_key"]
+                            and item["file_key"].startswith("fk_") for item in references))
         self.assertGreater(self.downloads, 0)
         # Official cap is 5: a sixth reference is rejected before upload/queue.
         uploads = len(self.miora_upload_requests)
@@ -617,7 +754,7 @@ class MioraImageTests(MioraFixture):
         self.assertEqual(self.miora_put_requests, [])
         refs = self.miora_submit_requests[-1][1]["params"]["references"]
         digest = hashlib.sha256(PNG_BYTES).hexdigest()
-        self.assertEqual(refs, ["fk_" + digest[:16]])
+        self.assertEqual(refs, [{"file_key": "fk_" + digest[:16]}])
 
     def test_reference_size_format_and_ssrf_rejections(self):
         # Data URI too large for a model whose preprocess cap is tiny.
@@ -933,9 +1070,16 @@ class MioraPreviewContractTests(unittest.TestCase):
                                   "sha256": hashlib.sha256(PNG_BYTES).hexdigest()})
         self.assertTrue(reused.json()["data"]["reused"])
         task_headers = {**headers, "Idempotency-Key": "preview-key-1"}
+        bad_refs = httpx.post("https://copilot.tencent.com/miora/v1/tasks", headers=headers,
+                              json={"capability": "image.generate", "model": "hy-image-3.5",
+                                    "params": {"prompt": "a cat",
+                                               "references": [data["file_key"]]}})
+        self.assertEqual(bad_refs.status_code, 400, bad_refs.text)
+        self.assertEqual(bad_refs.json()["code"], 10001)
         submitted = httpx.post("https://copilot.tencent.com/miora/v1/tasks", headers=task_headers,
                                json={"capability": "image.generate", "model": "hy-image-3.5",
-                                     "params": {"prompt": "a cat", "references": [data["file_key"]]}})
+                                     "params": {"prompt": "a cat",
+                                                "references": [{"file_key": data["file_key"]}]}})
         self.assertEqual(submitted.status_code, 200, submitted.text)
         task_id = submitted.json()["data"]["task_id"]
         repeat = httpx.post("https://copilot.tencent.com/miora/v1/tasks", headers=task_headers,
