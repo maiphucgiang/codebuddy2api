@@ -487,6 +487,95 @@ describe("client versions panel", () => {
       within(rowFor("国内 CodeBuddy CLI")).getByLabelText("国内 CodeBuddy CLI：CLI 版本"),
     ).toHaveProperty("value", "2.191.1");
   });
+
+  it("preserves unsaved drafts in other rows across check, save and sync", async () => {
+    let view = clientVersionsPayload();
+    const get = vi.spyOn(api, "get").mockImplementation(async () => ({ data: view }));
+    const post = vi.spyOn(api, "post").mockImplementation(async (path, body) => {
+      if (path === "/client-versions/check") return { data: view };
+      const client = (body as { client?: string }).client;
+      if (path === "/client-versions/update") {
+        const values = (body as { values: Record<string, string> }).values;
+        view = {
+          ...view,
+          clients: view.clients.map((row) =>
+            row.id === client
+              ? {
+                  ...row,
+                  local: values,
+                  update_available: false,
+                  different: true,
+                  status: "different",
+                }
+              : row,
+          ),
+        };
+        return { data: view };
+      }
+      if (path === "/client-versions/sync") {
+        view = {
+          ...view,
+          clients: view.clients.map((row) =>
+            row.id === client && row.remote
+              ? {
+                  ...row,
+                  local: row.remote,
+                  update_available: false,
+                  different: false,
+                  status: "current",
+                }
+              : row,
+          ),
+        };
+        return { data: view };
+      }
+      throw new Error(`unexpected POST ${path}`);
+    });
+    mountPanel();
+    await screen.findByText("国内 WorkBuddy");
+    const workVersion = screen.getByLabelText("国内 WorkBuddy：WorkBuddy 版本");
+    const cliVersion = screen.getByLabelText("国内 CodeBuddy CLI：CLI 版本");
+    fireEvent.change(workVersion, { target: { value: "5.14.0" } });
+    fireEvent.change(cliVersion, { target: { value: "2.193.0" } });
+
+    const checkButton = screen.getByRole("button", { name: "检查客户端版本" });
+    fireEvent.click(checkButton);
+    await waitFor(() => expect(post).toHaveBeenCalledWith("/client-versions/check"));
+    await waitFor(() => expect(checkButton).toHaveProperty("disabled", false));
+    expect(workVersion).toHaveProperty("value", "5.14.0");
+    expect(cliVersion).toHaveProperty("value", "2.193.0");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存 国内 WorkBuddy" }));
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith("/client-versions/update", {
+        client: "cn-work",
+        values: { client_version: "5.14.0", cli_version: "2.185.0" },
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "保存 国内 WorkBuddy" })).toHaveProperty(
+        "disabled",
+        false,
+      ),
+    );
+    expect(workVersion).toHaveProperty("value", "5.14.0");
+    expect(cliVersion).toHaveProperty("value", "2.193.0");
+
+    fireEvent.change(workVersion, { target: { value: "5.15.0" } });
+    fireEvent.click(screen.getByRole("button", { name: "同步 国内 CodeBuddy CLI" }));
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith("/client-versions/sync", { client: "cn-cli" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "同步 国内 CodeBuddy CLI" })).toHaveProperty(
+        "disabled",
+        false,
+      ),
+    );
+    expect(workVersion).toHaveProperty("value", "5.15.0");
+    expect(cliVersion).toHaveProperty("value", "2.192.0");
+    expect(get).toHaveBeenCalledTimes(1);
+  });
 });
 
 function noClientUpdates() {

@@ -196,6 +196,15 @@ export function ClientVersionsPanel() {
     if (available !== undefined) notifyClientVersionsUpdate(available);
   }, [available]);
 
+  const clearRowDraft = (id: string) => {
+    setDrafts((old) => {
+      if (!(id in old)) return old;
+      const next = { ...old };
+      delete next[id];
+      return next;
+    });
+  };
+
   const check = () => {
     if (busy) return;
     setChecking(true);
@@ -206,7 +215,6 @@ export function ClientVersionsPanel() {
         const result = normalizeClientVersions(response.data);
         notifyClientVersionsUpdate(result.updateAvailable);
         notifyCheck(result, t);
-        setDrafts({});
         resource.setData(result);
       })
       .catch((err: unknown) => {
@@ -243,7 +251,7 @@ export function ClientVersionsPanel() {
             </span>
           ),
         });
-        setDrafts({});
+        clearRowDraft(row.id);
         resource.setData(result);
       })
       .catch((err: unknown) => {
@@ -303,7 +311,7 @@ export function ClientVersionsPanel() {
             </span>
           ),
         });
-        setDrafts({});
+        clearRowDraft(row.id);
         resource.setData(result);
       })
       .catch((err: unknown) => {
@@ -354,7 +362,6 @@ export function ClientVersionsPanel() {
         <ErrorNotice
           message={resource.error}
           retry={() => {
-            setDrafts({});
             resource.reload();
           }}
         />
