@@ -2006,6 +2006,27 @@ $white: var(--page);
   width: 100%;
   overflow: auto;
 }
+.versionFields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.versionField {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: $muted;
+}
+.versionField input {
+  width: 110px;
+  min-height: 32px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
 .badge {
   border: 1px solid #e5eadf;
   border-radius: 5px;

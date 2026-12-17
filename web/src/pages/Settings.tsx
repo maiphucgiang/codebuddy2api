@@ -14,6 +14,7 @@ import {
 import s from "../ui.module.scss";
 import { Select } from "../fields";
 import { AccountPanel } from "./Account";
+import { ClientVersionsPanel } from "../ClientVersions";
 import { t } from "../i18n";
 type Setting = {
   key: string;
@@ -121,6 +122,15 @@ function SettingsTabs({
       >
         {t("account.title")}
       </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === "client-versions"}
+        className={tab === "client-versions" ? s.selectedTab : ""}
+        onClick={() => onChange("client-versions")}
+      >
+        {t("clientVersions.title")}
+      </button>
     </div>
   );
 }
@@ -148,21 +158,26 @@ function SettingsForm({
   }
   const [tab, setTab] = useState(() => {
     const requested = new URLSearchParams(window.location.search).get("tab");
-    if (requested === "account" || groups.some(([key]) => key === requested)) return requested!;
+    if (
+      requested === "account" ||
+      requested === "client-versions" ||
+      groups.some(([key]) => key === requested)
+    )
+      return requested!;
     return groups[0][2].length ? "editable" : "external";
   });
   const changeTab = (next: string) => {
     setTab(next);
     const url = new URL(window.location.href);
-    if (next === "account") url.searchParams.set("tab", "account");
+    if (next === "account" || next === "client-versions") url.searchParams.set("tab", next);
     else url.searchParams.delete("tab");
     window.history.replaceState({}, "", url);
   };
-  if (tab === "account")
+  if (tab === "account" || tab === "client-versions")
     return (
       <>
         <SettingsTabs groups={groups} tab={tab} onChange={changeTab} />
-        <AccountPanel />
+        {tab === "account" ? <AccountPanel /> : <ClientVersionsPanel />}
       </>
     );
   const visible = groups.find(([key]) => key === tab)?.[2] ?? [];

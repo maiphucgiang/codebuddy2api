@@ -681,6 +681,194 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(oauth._headers("intl-cli")["User-Agent"], "CLI/2.191.1 CodeBuddy/2.191.1")
 
 
+    def test_manual_update_recalculates_status_from_remote_snapshot(self):
+        remote = self.remote()
+        remote["clients"]["cn-cli"]["cli_version"] = "2.192.0"
+        service = self.service()
+        checked = service.check(force=True)
+        self.assertEqual(len(self.requests), 1)
+        view = service.update("cn-cli", {"cli_version": "2.192.0"})
+        rows = {row["id"]: row for row in view["clients"]}
+        self.assertEqual(rows["cn-cli"]["local"], {"cli_version": "2.192.0"})
+        self.assertFalse(rows["cn-cli"]["update_available"])
+        self.assertFalse(rows["cn-cli"]["different"])
+        self.assertEqual(rows["cn-cli"]["status"], "current")
+        self.assertEqual(view["checked_at"], checked["checked_at"])
+        self.assertIsNone(view["error"])
+        self.assertEqual(len(self.requests), 1)
+        self.audit.event.assert_called_with("admin", "client_versions.updated", {
+            "client": "cn-cli", "from": "2.191.1", "to": "2.192.0"})
+        view = service.update("cn-cli", {"cli_version": "2.193.0"})
+        row = next(row for row in view["clients"] if row["id"] == "cn-cli")
+        self.assertFalse(row["update_available"])
+        self.assertTrue(row["different"])
+        self.assertEqual(row["status"], "different")
+        view = service.update("cn-cli", {"cli_version": "2.190.0"})
+        row = next(row for row in view["clients"] if row["id"] == "cn-cli")
+        self.assertTrue(row["update_available"])
+        self.assertEqual(row["status"], "update")
+        self.assertEqual(row["remote"], {"cli_version": "2.192.0"})
+        self.assertEqual(len(self.requests), 1)
+
+    def test_manual_update_persists_each_profile_and_preserves_other_clients(self):
+        defaults_before = self.defaults_path.read_bytes()
+        service = self.service()
+        view = service.update("cn-work", {"client_version": "5.14.0", "cli_version": "2.186.0"})
+        work = next(row for row in view["clients"] if row["id"] == "cn-work")
+        self.assertEqual(work["local"], {"client_version": "5.14.0", "cli_version": "2.186.0"})
+        self.assertEqual(work["defaults"], DEFAULTS["clients"]["cn-work"])
+        self.assertEqual(work["remote"], None)
+        self.assertEqual(work["status"], "unchecked")
+        view = service.update("intl-cli", {"cli_version": "2.193.0"})
+        cli = next(row for row in view["clients"] if row["id"] == "intl-cli")
+        self.assertEqual(cli["local"], {"cli_version": "2.193.0"})
+        self.assertEqual(view["clients"][0]["local"], DEFAULTS["clients"]["cn-cli"])
+        self.assertEqual(json.loads(self.override_path.read_text(encoding="utf-8")),
+                         {"schema": 1, "clients": {
+                             "cn-work": {"client_version": "5.14.0", "cli_version": "2.186.0"},
+                             "intl-cli": {"cli_version": "2.193.0"},
+                         }})
+        self.assertEqual(self.audit.event.call_args.args[2], {
+            "client": "intl-cli", "from": "2.191.1", "to": "2.193.0"})
+        self.assertEqual(self.defaults_path.read_bytes(), defaults_before)
+
+    def test_manual_update_rejects_invalid_fields_without_writes(self):
+        service = self.service()
+        cases = [
+            ("unknown", {"cli_version": "2.192.0"}, "未知客户端"),
+            ("cn-work", {"client_version": "5.14.0"}, "版本字段不完整"),
+            ("cn-cli", {"cli_version": "2.192.0", "client_version": "5.0.0"}, "版本字段不完整"),
+            ("cn-work", {"client_version": "5.14.0", "cli_version": "2.186.0", "extra": "1.0.0"},
+             "版本字段不完整"),
+            ("cn-cli", "not-a-dict", "字段无效"),
+            ("cn-cli", None, "字段无效"),
+            ("cn-cli", {"cli_version": ""}, "版本号格式无效"),
+            ("cn-cli", {"cli_version": "v2.192.0"}, "版本号格式无效"),
+            ("cn-cli", {"cli_version": "2.192.0-beta"}, "版本号格式无效"),
+            ("cn-work", {"client_version": 5, "cli_version": "2.186.0"}, "版本号格式无效"),
+        ]
+        for client_id, fields, message in cases:
+            with self.subTest(client_id=client_id, fields=fields):
+                with self.assertRaises(ClientVersionError) as raised:
+                    service.update(client_id, fields)
+                self.assertIn(message, str(raised.exception))
+        self.assertFalse(self.override_path.exists())
+        self.assertEqual(self.store.effective(), DEFAULTS)
+        self.audit.event.assert_not_called()
+
+    def test_manual_update_marks_profile_catalogs_dirty_and_queues_refresh(self):
+        queued = []
+        class Pool:
+            def __init__(self):
+                self._lock = threading.RLock()
+                self._entries = [
+                    {"id": "cn-1", "profile": "cn-cli", "catalog_dirty": False},
+                    {"id": "intl-1", "profile": "intl-cli", "catalog_dirty": False},
+                    {"id": "cn-2", "profile": "cn-cli", "catalog_dirty": False},
+                ]
+                self._sync_event = threading.Event()
+            def _queue_sync(self, cid):
+                queued.append(cid)
+        pool = Pool()
+        self.config["cred_pool"] = pool
+        self.service().update("cn-cli", {"cli_version": "2.192.0"})
+        self.assertEqual([entry["catalog_dirty"] for entry in pool._entries], [True, False, True])
+        self.assertEqual(queued, ["cn-1", "cn-2"])
+        self.assertTrue(pool._sync_event.is_set())
+
+    def test_manual_update_preserves_remote_snapshot_and_error_state(self):
+        self.remote()["clients"]["cn-cli"]["cli_version"] = "2.193.0"
+        service = self.service()
+        good = service.check(force=True)
+        self.status = 500
+        failed = service.check(force=True)
+        self.assertIn("HTTP 500", failed["error"])
+        view = service.update("cn-cli", {"cli_version": "2.192.0"})
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(view["checked_at"], good["checked_at"])
+        self.assertIn("HTTP 500", view["error"])
+        self.assertEqual(view["clients"][0]["remote"], {"cli_version": "2.193.0"})
+        self.assertEqual(view["clients"][0]["local"], {"cli_version": "2.192.0"})
+        self.assertTrue(view["update_available"])
+        fresh = self.service()
+        prior = fresh.update("cn-work", {"client_version": "5.14.0", "cli_version": "2.186.0"})
+        self.assertIsNone(prior["checked_at"])
+        self.assertIsNone(prior["error"])
+        self.assertEqual(prior["clients"][2]["remote"], None)
+        self.assertEqual(prior["clients"][2]["status"], "unchecked")
+
+    def test_manual_update_recovers_after_override_corrupted_then_fixed_or_deleted(self):
+        self.override_path.parent.mkdir(parents=True)
+        self.override_path.write_text("{bad", encoding="utf-8")
+        service = self.service()
+        self.assertIn("不是有效 JSON", service.view()["local_error"])
+        with self.assertRaises(ClientVersionError) as raised:
+            service.update("cn-cli", {"cli_version": "2.192.0"})
+        self.assertIn("覆盖配置无效", str(raised.exception))
+        self.assertEqual(self.override_path.read_text(encoding="utf-8"), "{bad")
+        write_json(self.override_path, {"schema": 1, "clients": {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"}}})
+        view = service.update("cn-cli", {"cli_version": "2.192.0"})
+        self.assertIsNone(view["local_error"])
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"},
+            "cn-cli": {"cli_version": "2.192.0"},
+        })
+        self.override_path.write_text("{bad", encoding="utf-8")
+        with self.assertRaises(ClientVersionError) as raised:
+            service.update("intl-cli", {"cli_version": "2.193.0"})
+        self.assertIn("覆盖配置无效", str(raised.exception))
+        self.assertIn("不是有效 JSON", service.view()["local_error"])
+        self.override_path.unlink()
+        view = service.update("intl-cli", {"cli_version": "2.193.0"})
+        self.assertIsNone(view["local_error"])
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {"intl-cli": {"cli_version": "2.193.0"}})
+
+    def test_manual_update_serializes_with_sync(self):
+        self.remote()["clients"]["cn-cli"]["cli_version"] = "2.193.0"
+        service = self.service()
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        real_update = service.store.update_client
+        def slow_update(client_id, fields):
+            calls.append(client_id)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(timeout=5)
+            return real_update(client_id, fields)
+        service.store.update_client = slow_update
+        outcome = {}
+        def run_update():
+            try:
+                outcome["updated"] = service.update("cn-cli", {"cli_version": "2.192.0"})
+            except Exception as error:  # pragma: no cover - asserted below
+                outcome["update_error"] = error
+        def run_sync():
+            try:
+                outcome["synced"] = service.sync("cn-cli")
+            except Exception as error:  # pragma: no cover - asserted below
+                outcome["sync_error"] = error
+        first = threading.Thread(target=run_update)
+        first.start()
+        self.assertTrue(entered.wait(timeout=5))
+        second = threading.Thread(target=run_sync)
+        second.start()
+        time.sleep(0.05)
+        self.assertEqual(len(self.requests), 0)
+        release.set()
+        first.join(timeout=5)
+        second.join(timeout=5)
+        self.assertEqual(outcome.get("update_error"), None)
+        self.assertEqual(outcome.get("sync_error"), None)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(outcome["updated"]["clients"][0]["local"], {"cli_version": "2.192.0"})
+        self.assertEqual(outcome["synced"]["clients"][0]["local"], {"cli_version": "2.193.0"})
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {"cn-cli": {"cli_version": "2.193.0"}})
+
 class AdminClientVersionTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -789,6 +977,108 @@ class AdminClientVersionTests(unittest.TestCase):
         after = self.override_path.read_bytes() if self.override_path.exists() else None
         self.assertEqual(after, before)
         self.assertEqual(self.store.effective(), DEFAULTS)
+
+    def test_update_route_validates_body_and_applies_manual_values(self):
+        anonymous = TestClient(self.app)
+        self.assertEqual(anonymous.post("/admin/client-versions/update", json={}).status_code, 401)
+        anonymous.close()
+        bad_bodies = [
+            {},
+            {"client": "cn-cli"},
+            {"values": {"cli_version": "2.192.0"}},
+            {"client": 1, "values": {"cli_version": "2.192.0"}},
+            {"client": "cn-cli", "values": []},
+            {"client": "cn-cli", "values": "not-a-dict"},
+        ]
+        for body in bad_bodies:
+            with self.subTest(body=body):
+                response = self.client.post("/admin/client-versions/update",
+                                            json=body, headers=self.headers)
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertIn("message", response.json()["error"])
+        for payload in ("{bad", json.dumps({"client": "cn-cli", "values": {"cli_version": "2.192.0"},
+                                             "pad": "x" * 5000})):
+            response = self.client.post("/admin/client-versions/update",
+                                        content=payload,
+                                        headers={**self.headers, "Content-Type": "application/json"})
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("message", response.json()["error"])
+        invalid_bodies = [
+            ({"client": "unknown", "values": {"cli_version": "2.192.0"}}, "未知客户端"),
+            ({"client": "cn-work", "values": {"client_version": "5.14.0"}}, "版本字段不完整"),
+            ({"client": "cn-cli", "values": {"cli_version": "2.192.0", "client_version": "5.0.0"}},
+             "版本字段不完整"),
+            ({"client": "cn-cli", "values": {"cli_version": "bad"}}, "版本号格式无效"),
+            ({"client": "cn-work", "values": {"client_version": 5, "cli_version": "2.186.0"}},
+             "版本号格式无效"),
+        ]
+        for body, message in invalid_bodies:
+            with self.subTest(body=body):
+                response = self.client.post("/admin/client-versions/update",
+                                            json=body, headers=self.headers)
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertIn(message, response.json()["error"]["message"])
+        self.assertFalse(self.override_path.exists())
+        self.assertEqual(len(self.requests), 0)
+        checked = self.client.post("/admin/client-versions/check", headers=self.headers)
+        self.assertEqual(checked.status_code, 200, checked.text)
+        self.assertEqual(len(self.requests), 1)
+        updated = self.client.post("/admin/client-versions/update",
+                                   json={"client": "cn-work",
+                                         "values": {"client_version": "5.14.0", "cli_version": "2.186.0"}},
+                                   headers=self.headers)
+        self.assertEqual(updated.status_code, 200, updated.text)
+        view = updated.json()
+        work = next(row for row in view["clients"] if row["id"] == "cn-work")
+        self.assertEqual(work["local"], {"client_version": "5.14.0", "cli_version": "2.186.0"})
+        self.assertFalse(work["update_available"])
+        self.assertTrue(work["different"])
+        self.assertEqual(work["status"], "different")
+        self.assertEqual(view["checked_at"], 1234.0)
+        self.assertIsNone(view["error"])
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.audit.event.call_args.args[1:],
+                         ("client_versions.updated", {
+                             "client": "cn-work",
+                             "from": "5.13.1:2.185.0",
+                             "to": "5.14.0:2.186.0",
+                         }))
+        updated = self.client.post("/admin/client-versions/update",
+                                   json={"client": "cn-cli", "values": {"cli_version": "2.192.0"}},
+                                   headers=self.headers)
+        self.assertEqual(updated.status_code, 200, updated.text)
+        view = updated.json()
+        cli = next(row for row in view["clients"] if row["id"] == "cn-cli")
+        self.assertEqual(cli["local"], {"cli_version": "2.192.0"})
+        self.assertFalse(cli["update_available"])
+        self.assertFalse(cli["different"])
+        self.assertEqual(cli["status"], "current")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(json.loads(self.override_path.read_text(encoding="utf-8"))["clients"], {
+            "cn-work": {"client_version": "5.14.0", "cli_version": "2.186.0"},
+            "cn-cli": {"cli_version": "2.192.0"},
+        })
+
+    def test_update_route_reports_bad_override_and_recovers_after_fix(self):
+        self.override_path.parent.mkdir(parents=True)
+        self.override_path.write_text("{bad", encoding="utf-8")
+        failed = self.client.post("/admin/client-versions/update",
+                                  json={"client": "cn-cli", "values": {"cli_version": "2.192.0"}},
+                                  headers=self.headers)
+        self.assertEqual(failed.status_code, 422, failed.text)
+        self.assertIn("覆盖配置无效", failed.json()["error"]["message"])
+        self.assertEqual(self.override_path.read_text(encoding="utf-8"), "{bad")
+        write_json(self.override_path, {"schema": 1, "clients": {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"}}})
+        fixed = self.client.post("/admin/client-versions/update",
+                                 json={"client": "cn-cli", "values": {"cli_version": "2.192.0"}},
+                                 headers=self.headers)
+        self.assertEqual(fixed.status_code, 200, fixed.text)
+        self.assertIsNone(fixed.json()["local_error"])
+        self.assertEqual(json.loads(self.override_path.read_text(encoding="utf-8"))["clients"], {
+            "intl-work": {"client_version": "5.13.0", "cli_version": "2.182.0"},
+            "cn-cli": {"cli_version": "2.192.0"},
+        })
 
     def test_missing_service_maps_to_clear_error(self):
         app = FastAPI()

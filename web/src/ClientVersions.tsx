@@ -96,6 +96,16 @@ function formatVersions(id: string, fields: VersionFields): string {
   return `WorkBuddy ${fields.client_version ?? "—"} · CLI ${fields.cli_version ?? "—"}`;
 }
 
+const VERSION_RE = /^[0-9]+(?:\.[0-9]+)+$/;
+
+function versionFieldsFor(id: string): string[] {
+  return id.endsWith("-cli") ? ["cli_version"] : ["client_version", "cli_version"];
+}
+
+function fieldLabelKey(field: string): string {
+  return field === "client_version" ? "clientVersions.field.client" : "clientVersions.field.cli";
+}
+
 function formatDate(value: number | null, lang: string): string {
   if (value === null) return "";
   const parsed = new Date(value * 1000);
@@ -175,10 +185,12 @@ export function ClientVersionsPanel() {
   const resource = useResource("/client-versions", normalizeClientVersions);
   const [checking, setChecking] = useState(false);
   const [syncing, setSyncing] = useState<string | null>(null);
+  const [saving, setSaving] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, VersionFields>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const d = resource.data;
   const available = d?.updateAvailable;
-  const busy = checking || syncing !== null;
+  const busy = checking || syncing !== null || saving !== null;
 
   useEffect(() => {
     if (available !== undefined) notifyClientVersionsUpdate(available);
@@ -194,6 +206,7 @@ export function ClientVersionsPanel() {
         const result = normalizeClientVersions(response.data);
         notifyClientVersionsUpdate(result.updateAvailable);
         notifyCheck(result, t);
+        setDrafts({});
         resource.setData(result);
       })
       .catch((err: unknown) => {
@@ -230,6 +243,7 @@ export function ClientVersionsPanel() {
             </span>
           ),
         });
+        setDrafts({});
         resource.setData(result);
       })
       .catch((err: unknown) => {
@@ -243,6 +257,66 @@ export function ClientVersionsPanel() {
         });
       })
       .finally(() => setSyncing(null));
+  };
+
+  const updateDraft = (row: ClientVersionRow, field: string, value: string) => {
+    setDrafts((old) => {
+      const current = old[row.id] ?? {};
+      return { ...old, [row.id]: { ...current, [field]: value } };
+    });
+  };
+
+  const saveClient = (row: ClientVersionRow) => {
+    if (busy) return;
+    const label = clientName(t, row.id);
+    const values: VersionFields = {};
+    for (const field of versionFieldsFor(row.id)) {
+      const value = drafts[row.id]?.[field] ?? row.local[field] ?? "";
+      if (value.length > 64 || !VERSION_RE.test(value)) {
+        const message = t("clientVersions.invalidVersion");
+        setActionError(message);
+        notify({
+          key: "client-version-save",
+          tone: "bad",
+          title: t("clientVersions.saveFailed"),
+          body: <span>{message}</span>,
+        });
+        return;
+      }
+      values[field] = value;
+    }
+    setSaving(row.id);
+    setActionError(null);
+    void api
+      .post<unknown>("/client-versions/update", { client: row.id, values })
+      .then((response) => {
+        const result = normalizeClientVersions(response.data);
+        notifyClientVersionsUpdate(result.updateAvailable);
+        const updated = result.clients.find((item) => item.id === row.id) ?? row;
+        notify({
+          key: "client-version-save",
+          tone: "good",
+          title: t("clientVersions.saved", { client: label }),
+          body: (
+            <span>
+              {t("clientVersions.savedBody", { versions: formatVersions(row.id, updated.local) })}
+            </span>
+          ),
+        });
+        setDrafts({});
+        resource.setData(result);
+      })
+      .catch((err: unknown) => {
+        const message = errorMessage(err);
+        setActionError(message);
+        notify({
+          key: "client-version-save",
+          tone: "bad",
+          title: t("clientVersions.saveFailed"),
+          body: <span>{message}</span>,
+        });
+      })
+      .finally(() => setSaving(null));
   };
 
   return (
@@ -277,7 +351,13 @@ export function ClientVersionsPanel() {
             </a>
           </small>
         )}
-        <ErrorNotice message={resource.error} retry={resource.reload} />
+        <ErrorNotice
+          message={resource.error}
+          retry={() => {
+            setDrafts({});
+            resource.reload();
+          }}
+        />
         <ErrorNotice message={actionError} />
         <ErrorNotice message={d?.localError ?? null} />
         <ErrorNotice message={d?.error ?? null} />
@@ -299,23 +379,55 @@ export function ClientVersionsPanel() {
                   const label = clientName(t, row.id);
                   const badge = rowBadge(t, row);
                   const syncingRow = syncing === row.id;
+                  const savingRow = saving === row.id;
                   return (
                     <tr key={row.id} data-client={row.id}>
                       <td>{label}</td>
-                      <td>{formatVersions(row.id, row.local)}</td>
+                      <td>
+                        <div className={s.versionFields}>
+                          {versionFieldsFor(row.id).map((field) => {
+                            const fieldLabel = t(fieldLabelKey(field));
+                            return (
+                              <label className={s.versionField} key={field}>
+                                <span>{fieldLabel}</span>
+                                <input
+                                  type="text"
+                                  aria-label={t("clientVersions.fieldAria", {
+                                    client: label,
+                                    field: fieldLabel,
+                                  })}
+                                  value={drafts[row.id]?.[field] ?? row.local[field] ?? ""}
+                                  disabled={busy}
+                                  onChange={(event) => updateDraft(row, field, event.target.value)}
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </td>
                       <td>{row.remote ? formatVersions(row.id, row.remote) : "—"}</td>
                       <td>
                         <Badge tone={badge.tone}>{badge.label}</Badge>
                       </td>
                       <td>
-                        <button
-                          type="button"
-                          aria-label={t("clientVersions.syncClient", { client: label })}
-                          disabled={busy}
-                          onClick={() => syncClient(row)}
-                        >
-                          {syncingRow ? t("clientVersions.syncing") : t("clientVersions.sync")}
-                        </button>
+                        <div className={s.rowActions}>
+                          <button
+                            type="button"
+                            aria-label={t("clientVersions.saveClient", { client: label })}
+                            disabled={busy}
+                            onClick={() => saveClient(row)}
+                          >
+                            {savingRow ? t("clientVersions.saving") : t("clientVersions.save")}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={t("clientVersions.syncClient", { client: label })}
+                            disabled={busy}
+                            onClick={() => syncClient(row)}
+                          >
+                            {syncingRow ? t("clientVersions.syncing") : t("clientVersions.sync")}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
