@@ -7509,6 +7509,8 @@ def main():
         except (OSError, ValueError) as error:
             ap.error(str(error))
     if args.command == "login":
+        from app import client_versions
+        client_versions.configure(override_path=managed_auth_dir() / client_versions.OVERRIDE_FILENAME)
         _persist_cli_language(args.lang)
         return login(site=args.site, open_browser=not args.no_browser)
 

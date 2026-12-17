@@ -405,9 +405,9 @@ class ClientVersionSync:
         return httpx.Client(transport=self._transport, timeout=REQUEST_TIMEOUT,
                             follow_redirects=True, headers=headers)
 
-    def _fetch(self):
+    def _fetch_url(self, url):
         try:
-            with self._client() as client, client.stream("GET", self.remote_url) as response:
+            with self._client() as client, client.stream("GET", url) as response:
                 response.raise_for_status()
                 data = bytearray()
                 for chunk in response.iter_bytes():
@@ -420,6 +420,20 @@ class ClientVersionSync:
         except httpx.HTTPError:
             raise ClientVersionError("无法连接 GitHub，请检查网络或代理设置（HTTPS_PROXY）") from None
         return parse_config_bytes(data, partial=False, label="远程客户端版本配置")
+
+    def _fetch(self):
+        mirror = str(self.config.get("update_mirror") or "").strip()
+        if mirror and not mirror.endswith("/"):
+            mirror += "/"
+        candidates = [f"{mirror}{self.remote_url}"] if mirror else []
+        candidates.append(self.remote_url)
+        last_error = None
+        for url in candidates:
+            try:
+                return self._fetch_url(url)
+            except ClientVersionError as error:
+                last_error = error
+        raise last_error or ClientVersionError("检查客户端版本失败")
 
     def _record_fetch_error(self, message):
         with self._lock:
@@ -508,6 +522,52 @@ class ClientVersionSync:
             "clients": rows,
         }
 
+    def _refresh_profile_catalogs(self, client_id):
+        pool = self.config.get("cred_pool")
+        if pool is None:
+            return
+        lock = getattr(pool, "_lock", None)
+        acquired = False
+        if lock is not None and callable(getattr(lock, "acquire", None)) \
+                and callable(getattr(lock, "release", None)):
+            lock.acquire()
+            acquired = True
+        targets = []
+        matched = False
+        try:
+            entries = getattr(pool, "_entries", None)
+            if not isinstance(entries, (list, tuple)):
+                getter = getattr(pool, "entries", None)
+                entries = getter() if callable(getter) else []
+            if not isinstance(entries, (list, tuple)):
+                entries = []
+            for entry in entries:
+                if not isinstance(entry, dict) or entry.get("profile") != client_id:
+                    continue
+                matched = True
+                entry["catalog_dirty"] = True
+                cid = entry.get("id")
+                if cid is not None:
+                    targets.append(cid)
+        finally:
+            if acquired:
+                lock.release()
+        if not matched:
+            return
+        queue = getattr(pool, "_queue_sync", None)
+        if callable(queue):
+            for cid in targets:
+                try:
+                    queue(cid)
+                except Exception:
+                    continue
+        event = getattr(pool, "_sync_event", None)
+        if event is not None and callable(getattr(event, "set", None)):
+            try:
+                event.set()
+            except Exception:
+                pass
+
     def sync(self, client_id):
         """Fetch the latest remote config and apply only the requested client atomically."""
         if not isinstance(client_id, str) or client_id not in CLIENT_FIELDS:
@@ -521,6 +581,7 @@ class ClientVersionSync:
             target = dict(remote["clients"][client_id])
             before = self.store.effective_for_profile(client_id)
             self.store.update_client(client_id, target)
+            self._refresh_profile_catalogs(client_id)
             audit = self.config.get("audit_store")
             if audit is not None and hasattr(audit, "event"):
                 try:

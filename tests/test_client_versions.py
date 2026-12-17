@@ -460,6 +460,64 @@ class SyncTests(unittest.TestCase):
         self.assertFalse(view["clients"][2]["update_available"])
         self.assertEqual(self.defaults_path.read_bytes(), defaults_before)
 
+    def test_fetch_prefers_selected_mirror_and_falls_back_to_direct(self):
+        remote = self.remote()
+        remote["clients"]["cn-cli"]["cli_version"] = "2.192.0"
+        self.config["update_mirror"] = "https://custom.example/proxy/"
+        requests = []
+        def mirror_ok(request):
+            requests.append(str(request.url))
+            return httpx.Response(200, json=remote)
+        service = self.service(handler=mirror_ok)
+        view = service.check(force=True)
+        self.assertIsNone(view["error"])
+        self.assertEqual(requests, [f"https://custom.example/proxy/{REMOTE_URL}"])
+        self.assertEqual(view["clients"][0]["remote"], {"cli_version": "2.192.0"})
+        requests.clear()
+        def mirror_fails(request):
+            requests.append(str(request.url))
+            if request.url.host == "custom.example":
+                return httpx.Response(502)
+            return httpx.Response(200, json=remote)
+        service = self.service(handler=mirror_fails)
+        view = service.check(force=True)
+        self.assertIsNone(view["error"])
+        self.assertEqual(requests, [f"https://custom.example/proxy/{REMOTE_URL}", REMOTE_URL])
+        self.assertEqual(view["clients"][0]["remote"], {"cli_version": "2.192.0"})
+
+    def test_sync_marks_profile_catalogs_dirty_and_queues_refresh(self):
+        queued = []
+        class Pool:
+            def __init__(self):
+                self._lock = threading.RLock()
+                self._entries = [
+                    {"id": "cn-1", "profile": "cn-cli", "catalog_dirty": False},
+                    {"id": "intl-1", "profile": "intl-cli", "catalog_dirty": False},
+                    {"id": "cn-2", "profile": "cn-cli", "catalog_dirty": False},
+                ]
+                self._sync_event = threading.Event()
+            def _queue_sync(self, cid):
+                queued.append(cid)
+        pool = Pool()
+        self.config["cred_pool"] = pool
+        remote = self.remote()
+        remote["clients"]["cn-cli"]["cli_version"] = "2.192.0"
+        self.service().sync("cn-cli")
+        self.assertEqual([entry["catalog_dirty"] for entry in pool._entries], [True, False, True])
+        self.assertEqual(queued, ["cn-1", "cn-2"])
+        self.assertTrue(pool._sync_event.is_set())
+        class MinimalPool:
+            def __init__(self):
+                self._sync_event = threading.Event()
+            def entries(self):
+                return [{"id": "x", "profile": "intl-work"}]
+        minimal = MinimalPool()
+        self.config["cred_pool"] = minimal
+        remote = self.remote()
+        remote["clients"]["intl-work"] = {"client_version": "5.13.0", "cli_version": "2.182.0"}
+        self.service().sync("intl-work")
+        self.assertTrue(minimal._sync_event.is_set())
+
     def test_sync_recovers_after_override_corrupted_then_fixed_or_deleted(self):
         self.override_path.parent.mkdir(parents=True)
         self.override_path.write_text("{bad", encoding="utf-8")
