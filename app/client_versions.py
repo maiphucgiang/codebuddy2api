@@ -394,6 +394,7 @@ class ClientVersionSync:
         self._version = version
         self._lock = threading.RLock()
         self._check_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._remote = None
         self._checked_at = None
         self._error = None
@@ -420,6 +421,26 @@ class ClientVersionSync:
             raise ClientVersionError("无法连接 GitHub，请检查网络或代理设置（HTTPS_PROXY）") from None
         return parse_config_bytes(data, partial=False, label="远程客户端版本配置")
 
+    def _record_fetch_error(self, message):
+        with self._lock:
+            self._error = message
+        return None, message
+
+    def _fetch_snapshot(self):
+        """Fetch one remote snapshot, update shared state and return (remote, error)."""
+        try:
+            remote = self._fetch()
+        except ClientVersionError as error:
+            return self._record_fetch_error(str(error))
+        except Exception:
+            return self._record_fetch_error("检查客户端版本失败")
+        now = self._clock()
+        with self._lock:
+            self._remote = remote
+            self._checked_at = now
+            self._error = None
+        return copy.deepcopy(remote), None
+
     def check(self, force=False):
         """Refresh from GitHub when stale or forced; failures keep the last snapshot."""
         with self._check_lock:
@@ -428,22 +449,8 @@ class ClientVersionSync:
                 checked_at = self._checked_at
             if not force and checked_at is not None and now - checked_at < self._interval:
                 return self.view()
-            try:
-                remote = self._fetch()
-            except ClientVersionError as error:
-                message = str(error)
-                with self._lock:
-                    self._error = message
-                return self.view()
-            except Exception:
-                with self._lock:
-                    self._error = "检查客户端版本失败"
-                return self.view()
-            with self._lock:
-                self._remote = remote
-                self._checked_at = now
-                self._error = None
-            return self.view()
+            self._fetch_snapshot()
+        return self.view()
 
     def check_loop(self):
         while True:
@@ -505,25 +512,23 @@ class ClientVersionSync:
         """Fetch the latest remote config and apply only the requested client atomically."""
         if not isinstance(client_id, str) or client_id not in CLIENT_FIELDS:
             raise ClientVersionError("未知客户端")
-        self.check(force=True)
-        with self._lock:
-            error = self._error
-            remote = copy.deepcopy(self._remote)
-        if error:
-            raise ClientVersionError(error)
-        if remote is None:
-            raise ClientVersionError("尚未获取远程客户端版本配置")
-        target = dict(remote["clients"][client_id])
-        before = self.store.effective_for_profile(client_id)
-        self.store.update_client(client_id, target)
-        audit = self.config.get("audit_store")
-        if audit is not None and hasattr(audit, "event"):
-            try:
-                audit.event("admin", "client_versions.synced", {
-                    "client": client_id,
-                    "from": _versions_text(client_id, before),
-                    "to": _versions_text(client_id, target),
-                })
-            except Exception:
-                pass
-        return self.view()
+        with self._sync_lock:
+            remote, error = self._fetch_snapshot()
+            if error:
+                raise ClientVersionError(error)
+            if remote is None:
+                raise ClientVersionError("尚未获取远程客户端版本配置")
+            target = dict(remote["clients"][client_id])
+            before = self.store.effective_for_profile(client_id)
+            self.store.update_client(client_id, target)
+            audit = self.config.get("audit_store")
+            if audit is not None and hasattr(audit, "event"):
+                try:
+                    audit.event("admin", "client_versions.synced", {
+                        "client": client_id,
+                        "from": _versions_text(client_id, before),
+                        "to": _versions_text(client_id, target),
+                    })
+                except Exception:
+                    pass
+            return self.view()

@@ -486,6 +486,83 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(view["clients"][1]["local"], {"cli_version": "2.193.0"})
         self.assertIsNone(view["local_error"])
 
+    def test_sync_survives_concurrent_check_failure(self):
+        import time
+        remote = self.remote()
+        remote["clients"]["cn-cli"]["cli_version"] = "2.192.0"
+        service = self.service()
+        entered = threading.Event()
+        release = threading.Event()
+        real_update = service.store.update_client
+        def slow_update(client_id, fields):
+            entered.set()
+            release.wait(timeout=5)
+            return real_update(client_id, fields)
+        service.store.update_client = slow_update
+        outcome = {}
+        def run_sync():
+            try:
+                outcome["view"] = service.sync("cn-cli")
+            except Exception as error:  # pragma: no cover - asserted below
+                outcome["error"] = error
+        thread = threading.Thread(target=run_sync)
+        thread.start()
+        self.assertTrue(entered.wait(timeout=5))
+        self.status = 500
+        failed = service.check(force=True)
+        self.assertIn("HTTP 500", failed["error"])
+        release.set()
+        thread.join(timeout=5)
+        self.assertNotIn("error", outcome)
+        self.assertEqual(outcome["view"]["clients"][0]["local"], {"cli_version": "2.192.0"})
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {"cn-cli": {"cli_version": "2.192.0"}})
+        self.audit.event.assert_called_with("admin", "client_versions.synced", {
+            "client": "cn-cli", "from": "2.191.1", "to": "2.192.0"})
+
+    def test_serialized_syncs_do_not_overwrite_newer_fetch_with_older(self):
+        import time
+        old_remote = self.remote()
+        old_remote["clients"]["cn-cli"]["cli_version"] = "2.192.0"
+        new_remote = self.remote()
+        new_remote["clients"]["cn-cli"]["cli_version"] = "2.193.0"
+        service = self.service()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        calls = []
+        def fetch():
+            calls.append(1)
+            if len(calls) == 1:
+                first_entered.set()
+                release_first.wait(timeout=5)
+                return copy.deepcopy(old_remote)
+            return copy.deepcopy(new_remote)
+        service._fetch = fetch
+        results, errors = [], []
+        def run():
+            try:
+                results.append(service.sync("cn-cli"))
+            except Exception as error:  # pragma: no cover - asserted below
+                errors.append(error)
+        first = threading.Thread(target=run)
+        first.start()
+        self.assertTrue(first_entered.wait(timeout=5))
+        second = threading.Thread(target=run)
+        second.start()
+        time.sleep(0.05)
+        self.assertEqual(len(calls), 1)
+        release_first.set()
+        first.join(timeout=5)
+        second.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["clients"][0]["local"], {"cli_version": "2.192.0"})
+        self.assertEqual(results[1]["clients"][0]["local"], {"cli_version": "2.193.0"})
+        override = json.loads(self.override_path.read_text(encoding="utf-8"))
+        self.assertEqual(override["clients"], {"cn-cli": {"cli_version": "2.193.0"}})
+        self.assertEqual(self.store.effective_for_profile("cn-cli"), {"cli_version": "2.193.0"})
+
     def test_sync_rejects_unknown_or_invalid_remote_without_writes(self):
         service = self.service()
         with self.assertRaises(ClientVersionError) as raised:
