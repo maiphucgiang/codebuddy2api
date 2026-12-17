@@ -82,7 +82,10 @@ _TASK_COLUMNS = ("task_id,account_key,profile,model,created,updated,status,media
 def _row_to_task(row) -> dict:
     keys = ("task_id", "account_key", "profile", "model", "created", "updated",
             "status", "media_id", "error", "credit", "public_model", "api_key", "backend")
-    return dict(zip(keys, row))
+    task = dict(zip(keys, row))
+    if not task.get("backend"):
+        task["backend"] = "legacy"
+    return task
 
 
 class MediaStore:
@@ -113,7 +116,7 @@ class MediaStore:
                 task_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, profile TEXT NOT NULL,
                 model TEXT, created REAL NOT NULL, updated REAL NOT NULL, status TEXT NOT NULL,
                 media_id TEXT, error TEXT, credit REAL, public_model TEXT, api_key TEXT,
-                backend TEXT);
+                backend TEXT DEFAULT 'legacy');
             CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created);
         """)
 
@@ -133,7 +136,10 @@ class MediaStore:
         if "api_key" not in columns:
             self._db.execute("ALTER TABLE tasks ADD COLUMN api_key TEXT")
         if "backend" not in columns:
-            self._db.execute("ALTER TABLE tasks ADD COLUMN backend TEXT")
+            self._db.execute(
+                "ALTER TABLE tasks ADD COLUMN backend TEXT DEFAULT 'legacy'")
+        self._db.execute(
+            "UPDATE tasks SET backend='legacy' WHERE backend IS NULL OR backend=''")
         self._db.execute("CREATE INDEX IF NOT EXISTS tasks_api_key ON tasks(api_key, created)")
         self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self._db.commit()

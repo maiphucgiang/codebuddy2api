@@ -649,6 +649,9 @@ const zh = {
   "media.settings.limit": "容量上限（MB）",
   "media.settings.ttl": "保留时长",
   "media.settings.ttlHours": "{hours} 小时",
+  "media.settings.videoTimeout": "视频任务超时（秒）",
+  "media.settings.videoTimeoutHelp":
+    "能力视频任务超过该秒数仍进行中时会被取消并标记失败（60–86400 秒）。",
   "media.settings.locked": "由启动配置锁定",
   "media.settings.save": "保存",
   "media.settings.saved": "媒体设置已保存",
@@ -1331,6 +1334,9 @@ const en: Record<MessageKey, string> = {
   "media.settings.limit": "Capacity limit (MB)",
   "media.settings.ttl": "Retention",
   "media.settings.ttlHours": "{hours} hours",
+  "media.settings.videoTimeout": "Video task timeout (seconds)",
+  "media.settings.videoTimeoutHelp":
+    "Capability video tasks still running after this time are cancelled and marked failed (60–86400 seconds).",
   "media.settings.locked": "Locked by startup configuration",
   "media.settings.save": "Save",
   "media.settings.saved": "Media settings saved",

@@ -124,6 +124,66 @@ def capabilities_payload():
 
 
 class ContractTests(unittest.TestCase):
+    def test_download_redirect_resolves_and_pins_each_hop(self):
+        resolved = []
+        requested = []
+        clients = []
+        replies = [
+            (301, {"location": "https://second.example.com/b.png"}),
+            (200, {"content-length": str(len(PNG_BYTES))}),
+        ]
+
+        class FakeResponse:
+            status_code = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, size):
+                yield PNG_BYTES
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                clients.append(kwargs)
+                self._reply = replies.pop(0)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                requested.append(url)
+                status, headers = self._reply
+                response = FakeResponse()
+                response.status_code = status
+                response.headers = headers
+                return response
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            resolved.append(host)
+            ip = "93.184.216.34" if host == "first.example.com" else "93.184.216.35"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+        with patch.object(miora.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+                patch.object(miora.httpx, "AsyncClient", FakeClient):
+            parsed = asyncio.run(miora.download_media_url(
+                "https://first.example.com/a.png", "image", max_bytes=1024))
+        self.assertEqual(parsed["format"], "png")
+        self.assertEqual(resolved, ["first.example.com", "second.example.com"])
+        self.assertEqual(requested, ["https://first.example.com/a.png",
+                                     "https://second.example.com/b.png"])
+        self.assertEqual(len(clients), 2)
+        first_backend = clients[0]["transport"]._pool._network_backend
+        second_backend = clients[1]["transport"]._pool._network_backend
+        self.assertEqual(first_backend._addresses, {"first.example.com": "93.184.216.34"})
+        self.assertEqual(second_backend._addresses, {"second.example.com": "93.184.216.35"})
+
     def test_capability_parse_and_cache(self):
         payload = {"code": 0, "msg": "ok", "requestId": "r1",
                    "data": {"capabilities": [capabilities_payload()]}}
@@ -301,6 +361,112 @@ class ContractTests(unittest.TestCase):
                 asyncio.run(miora._check_resolved_host("https://example.com/a.png"))
 
 
+    def test_mp3_frame_header_validation(self):
+        for version_byte in (0xFB, 0xF3, 0xE3):  # MPEG1, MPEG2, MPEG2.5
+            for bitrate in (1, 9, 14):
+                for sample_rate in (0, 1, 2):
+                    frame = bytes((0xFF, version_byte, (bitrate << 4) | (sample_rate << 2), 0x64))
+                    self.assertEqual(miora.sniff_media(frame), ("mp3", "audio/mpeg"),
+                                     (hex(version_byte), bitrate, sample_rate))
+        self.assertEqual(miora.sniff_media(b"ID3\x04\x00\x00\x00\x00\x00\x00"),
+                         ("mp3", "audio/mpeg"))
+        rejected = [
+            b"\xff\xf1\x90\x64", b"\xff\xf9\x90\x64",  # AAC ADTS: layer bits 00.
+            b"\xff\xeb\x90\x64",                          # Reserved MPEG version 01.
+            b"\xff\xfd\x90\x64", b"\xff\xff\x90\x64",  # Layer II and Layer I.
+            b"\xff\xfb\x00\x64", b"\xff\xfb\xf0\x64",  # Invalid bitrate index 0 and 15.
+            b"\xff\xfb\x9c\x64", b"\xff\xf3\x9c\x64", b"\xff\xe3\x9c\x64",  # Sample rate 3.
+            b"\xff\xfb\x90", b"\xff\xfb", b"\xff",   # Too short for a frame header.
+        ]
+        for data in rejected:
+            self.assertIsNone(miora.sniff_media(data), data.hex())
+
+    def test_download_fail_closed_on_dns_and_invalid_ports(self):
+        for kwargs in ({"side_effect": socket.gaierror("dns failed")},
+                       {"side_effect": TimeoutError("dns timeout")},
+                       {"return_value": []}):
+            with patch.object(miora.socket, "getaddrinfo", **kwargs):
+                with self.assertRaisesRegex(ValueError, "媒体引用域名解析失败"):
+                    asyncio.run(miora.prepare_media_input(
+                        "https://media.example.com/a.png", "image", max_bytes=1024))
+        # Every resolved address must be public; IPv4-mapped IPv6 is unwrapped first.
+        with patch.object(miora.socket, "getaddrinfo", return_value=[
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]):
+            with self.assertRaisesRegex(ValueError, "内网"):
+                asyncio.run(miora._check_resolved_host("https://media.example.com/a.png"))
+        with patch.object(miora.socket, "getaddrinfo", return_value=[
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]):
+            with self.assertRaisesRegex(ValueError, "内网"):
+                asyncio.run(miora._check_resolved_host("https://media.example.com/a.png"))
+        with patch.object(miora.socket, "getaddrinfo", return_value=[
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:93.184.216.34", 443, 0, 0))]):
+            self.assertEqual(asyncio.run(miora._check_resolved_host(
+                "https://media.example.com/a.png")), "93.184.216.34")
+        for bad in ("https://media.example.com:99999/a.png",
+                    "https://media.example.com:abc/a.png",
+                    "https://media.example.com:0/a.png"):
+            with self.assertRaisesRegex(ValueError, "端口"):
+                miora._validated_reference_url(bad)
+
+    def test_download_resolves_once_and_pins_connection_to_verified_ip(self):
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"content-length": str(len(PNG_BYTES))}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, size):
+                yield PNG_BYTES
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                captured["stream"] = (method, url)
+                return FakeResponse()
+
+        resolved = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            resolved.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        with patch.object(miora.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+                patch.object(miora.httpx, "AsyncClient", FakeClient):
+            parsed = asyncio.run(miora.download_media_url(
+                "https://media.example.com:8443/a.png", "image", max_bytes=1024))
+        self.assertEqual(parsed["format"], "png")
+        self.assertEqual(resolved, [("media.example.com", 8443)])
+        self.assertEqual(captured["stream"], ("GET", "https://media.example.com:8443/a.png"))
+        self.assertFalse(captured["trust_env"])
+        transport = captured["transport"]
+        self.assertIsInstance(transport, miora._PinnedAsyncTransport)
+        backend = transport._pool._network_backend
+        self.assertIsInstance(backend, miora.PinnedNetworkBackend)
+        with patch.object(miora.httpcore.AnyIOBackend, "connect_tcp",
+                          new=AsyncMock(return_value="stream")) as connect:
+            self.assertEqual(asyncio.run(backend.connect_tcp("media.example.com", 443)), "stream")
+        self.assertEqual(connect.await_args.args[0], "93.184.216.34")
+        self.assertEqual(connect.await_args.args[1], 443)
+        self.assertNotIn("media.example.com", connect.await_args.args)
+        with self.assertRaises(miora.httpcore.ConnectError):
+            asyncio.run(backend.connect_tcp("other.example.com", 443))
+
+
 class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
     def setUp(self):
         super().setUp()
@@ -312,7 +478,11 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
             "media_store": self.store, "media_public_base_url": MEDIA_BASE,
             "media_max_total_mb": 1024, "media_ttl_hours": 72}))
         self.enterContext(patch.object(converter, "_log", side_effect=lambda *a, **k: None))
-        self.enterContext(patch.object(miora, "_check_resolved_host", new=AsyncMock(return_value=None)))
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        self.enterContext(patch.object(miora.socket, "getaddrinfo", side_effect=fake_getaddrinfo))
         self.capability_status = 200
         self.capability_payload = capabilities_payload()
         self.capabilities_calls = 0
@@ -323,6 +493,7 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
         self.batch_gets = []
         self.cancels = []
         self.submit_replies = []
+        self.cancel_replies = []
         self.upload_replies = []
         self.batch_replies = []
         self.uploaded = {}
@@ -443,6 +614,14 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
             body = json.loads(request.read())
             self.cancels.append({"path": path, "headers": dict(request.headers), "body": body})
             task_id = path.split("/")[-2]
+            if self.cancel_replies:
+                reply = self.cancel_replies.pop(0)
+                if isinstance(reply, Exception):
+                    raise reply
+                status, payload = reply
+                if isinstance(payload, bytes):
+                    return httpx.Response(status, content=payload)
+                return httpx.Response(status, json=payload)
             if task_id in self.tasks:
                 self.tasks[task_id]["status"] = "cancelled"
             return httpx.Response(200, json={"code": 0, "data": {"task_id": task_id, "status": "cancelled"}})
@@ -611,23 +790,43 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
 
     def test_listing_and_legacy_capability_timeouts_are_bounded(self):
         self._setup_capability_accounts("cn-cli")
+        sync_calls = []
 
-        def hanging_sync(headers, *, timeout=0):
-            time.sleep(0.35)
-            return {}
+        def timed_sync(headers, *, timeout=0):
+            sync_calls.append(timeout)
+            raise miora.MioraHTTPError(0, message="网络错误：ReadTimeout")
 
-        with patch.object(miora, "fetch_capabilities_sync", side_effect=hanging_sync), \
+        with patch.object(miora, "fetch_capabilities_sync", side_effect=timed_sync), \
                 patch.object(miora, "CAPABILITIES_LISTING_TIMEOUT", 0.05):
             started = time.monotonic()
             listing = self.client.get("/v1/models")
             elapsed = time.monotonic() - started
+            repeat_listing = self.client.get("/v1/models")
         self.assertEqual(listing.status_code, 200, listing.text)
+        self.assertEqual(repeat_listing.status_code, 200, repeat_listing.text)
         self.assertLess(elapsed, 0.25)
+        self.assertEqual(sync_calls, [0.05])  # Timeout passed; failure negative-cached.
         ids = {item["id"] for item in listing.json()["data"]}
         self.assertNotIn("custom-model-happywan", ids)
         self.assertIn("minimax-video-h3", ids)
-        miora.clear_capabilities(
-            converter._cm_capability_cache(self.entries["cn-cli"]["cm"]))
+
+        cm = self.entries["cn-cli"]["cm"]
+        cache = converter._cm_capability_cache(cm)
+        cache_key = miora.cache_key("cn-cli", self.entries["cn-cli"]["account_key"])
+        miora.clear_capabilities(cache)
+        headers, _, _ = converter._miora_entry_headers(self.entries["cn-cli"])
+        sync_calls.clear()
+        with patch.object(miora, "fetch_capabilities_sync", side_effect=timed_sync), \
+                patch.object(converter, "ThreadPoolExecutor",
+                             side_effect=AssertionError("per-call executor")):
+            with self.assertRaises(miora.MioraHTTPError):
+                converter._miora_capabilities_for_headers_sync(headers, cm, timeout=0.07)
+            self.assertEqual(sync_calls, [0.07])
+            self.assertTrue(cache[cache_key].get("failed"))
+            with self.assertRaises(miora.MioraHTTPError):
+                converter._miora_capabilities_for_headers_sync(headers, cm, timeout=0.07)
+            self.assertEqual(sync_calls, [0.07])
+        miora.clear_capabilities(cache)
 
         calls = {"count": 0}
 
@@ -650,6 +849,102 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
                 "model": "minimax-video-h3", "prompt": "dance"})
             self.assertEqual(repeat.status_code, 200, repeat.text)
             self.assertEqual(calls["count"], 1)
+
+    def test_configured_video_timeout_and_cancel_retry_bookkeeping(self):
+        self._setup_capability_accounts("cn-cli")
+        self.enterContext(patch.dict(converter.CONFIG, {"media_video_timeout_s": 60}))
+
+        def expired_task():
+            submit = self.client.post("/v1/videos", json={
+                "model": "custom-model-happywan", "prompt": "x"})
+            self.assertEqual(submit.status_code, 200, submit.text)
+            task_id = submit.json()["id"]
+            self.store._db.execute("UPDATE tasks SET created=? WHERE task_id=?",
+                                   (time.time() - 61, task_id))
+            self.store._db.commit()
+            return task_id
+
+        # First cancel failure is temporary; one retry succeeds.
+        task_id = expired_task()
+        self.cancels.clear()
+        self.cancel_replies = [(500, {"code": 500, "msg": "cancel busy"})]
+        logs, sleeps = [], []
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+
+        with patch.object(converter, "_log",
+                          side_effect=lambda *a, **k: logs.append(" ".join(map(str, a)))), \
+                patch.object(converter.asyncio, "sleep", side_effect=fake_sleep):
+            result = self.client.get(f"/v1/videos/{task_id}")
+        self.assertEqual(result.status_code, 200, result.text)
+        body = result.json()
+        self.assertEqual(body["status"], "failed")
+        self.assertIn("超过 60 秒", body["error"]["message"])
+        self.assertIn("取消成功", body["error"]["message"])
+        self.assertEqual([c["path"] for c in self.cancels],
+                         [f"/miora/v1/tasks/{task_id}/cancel"] * 2)
+        self.assertEqual(len(sleeps), 1)
+        self.assertTrue(0.2 <= sleeps[0] <= 0.5)
+        self.assertTrue(any("cancelled=ok" in line for line in logs), logs)
+        self.assertFalse(any("cancelled=failed" in line for line in logs), logs)
+
+        # Two temporary failures return false and record the cancellation failure.
+        task_id = expired_task()
+        self.cancels.clear()
+        self.cancel_replies = [(500, {"code": 500, "msg": "cancel busy"}),
+                               httpx.ReadTimeout("cancel timeout")]
+        logs, sleeps = [], []
+        with patch.object(converter, "_log",
+                          side_effect=lambda *a, **k: logs.append(" ".join(map(str, a)))), \
+                patch.object(converter.asyncio, "sleep", side_effect=fake_sleep):
+            result = self.client.get(f"/v1/videos/{task_id}")
+        body = result.json()
+        self.assertEqual(body["status"], "failed")
+        self.assertIn("超过 60 秒", body["error"]["message"])
+        self.assertIn("取消失败", body["error"]["message"])
+        self.assertEqual(len(self.cancels), 2)
+        self.assertEqual(len(sleeps), 1)
+        self.assertTrue(any("cancelled=failed" in line for line in logs), logs)
+        self.assertFalse(any("cancelled=ok" in line for line in logs), logs)
+
+        # Deterministic 4xx/business refusal is not retried.
+        task_id = expired_task()
+        self.cancels.clear()
+        self.cancel_replies = [(400, {"code": 400, "msg": "cancel refused"})]
+        logs, sleeps = [], []
+        with patch.object(converter, "_log",
+                          side_effect=lambda *a, **k: logs.append(" ".join(map(str, a)))), \
+                patch.object(converter.asyncio, "sleep", side_effect=fake_sleep):
+            result = self.client.get(f"/v1/videos/{task_id}")
+        body = result.json()
+        self.assertEqual(body["status"], "failed")
+        self.assertIn("取消失败", body["error"]["message"])
+        self.assertEqual(len(self.cancels), 1)
+        self.assertEqual(sleeps, [])
+        self.assertTrue(any("cancelled=failed" in line for line in logs), logs)
+
+    def test_legacy_backend_tasks_poll_the_v2_endpoint(self):
+        self._setup_capability_accounts("cn-cli")
+        account_key = self.entries["cn-cli"]["account_key"]
+        for index, backend in enumerate(("legacy", None, "")):
+            task_id = f"legacy-task-{index}"
+            self.store._db.execute(
+                "INSERT INTO tasks(task_id,account_key,profile,model,created,updated,status,"
+                "media_id,error,credit,public_model,api_key,backend) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, account_key, "cn-cli", "minimax-video-h3",
+                 time.time(), time.time(), "queued", None, None, None,
+                 "minimax-video-h3", None, backend))
+            self.store._db.commit()
+            self.legacy_queries = 0
+            batch_before = len(self.batch_gets)
+            result = self.client.get(f"/v1/videos/{task_id}")
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["status"], "completed")
+            self.assertEqual(self.legacy_queries, 1)
+            self.assertEqual(len(self.batch_gets), batch_before)
+            self.assertEqual(self.store.get_task(task_id)["backend"], "legacy")
 
     def test_single_credential_mode_lists_capability_models_and_guards_chat(self):
         self._setup_capability_accounts("cn-cli")

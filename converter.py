@@ -5828,6 +5828,7 @@ MEDIA_VIDEO_QUERY_TIMEOUT = 30
 MEDIA_MIORA_UPLOAD_TIMEOUT = 120
 MEDIA_MIORA_SUBMIT_TIMEOUT = 60
 MEDIA_MIORA_CANCEL_TIMEOUT = 30
+MEDIA_MIORA_CANCEL_RETRY_DELAY = 0.3
 MEDIA_MIORA_VIDEO_TIMEOUT_S = 1200
 MEDIA_DOWNLOAD_TIMEOUT = 120
 _MEDIA_ID = re.compile(r"(img|vid)_[0-9a-f]{32}\Z")
@@ -5901,6 +5902,22 @@ def _media_max_bytes() -> int:
 
 def _media_public_url(meta: dict) -> str:
     return f"{_media_base_url()}/v1/media/{_MEDIA_PUBLIC_KINDS[meta['kind']]}/{meta['id']}"
+
+
+def _media_video_timeout_s() -> float:
+    value = CONFIG.get("media_video_timeout_s", MEDIA_MIORA_VIDEO_TIMEOUT_S)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return float(MEDIA_MIORA_VIDEO_TIMEOUT_S)
+    return float(value)
+
+
+def _media_video_timeout_label(timeout: float) -> str:
+    return str(int(timeout)) if float(timeout).is_integer() else str(timeout)
+
+
+def _media_video_timeout_message(timeout: float, cancelled: bool) -> str:
+    result = "取消成功（已取消上游任务）" if cancelled else "取消失败（取消上游任务失败）"
+    return f"视频任务超时（超过 {_media_video_timeout_label(timeout)} 秒），{result}"
 
 
 def _media_dynamic_kinds(model) -> list:
@@ -5993,23 +6010,13 @@ def _miora_capabilities_for_headers_sync(headers: dict, cm, *, timeout=None) -> 
     if cached is not None:
         return cached
     timeout = miora.CAPABILITIES_TIMEOUT if timeout is None else float(timeout)
-    executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(miora.fetch_capabilities_sync, headers, timeout=timeout)
     try:
-        try:
-            capabilities = future.result(timeout=timeout)
-        except TimeoutError as error:
-            future.cancel()
-            failure = miora.MioraHTTPError(0, message="能力列表请求超时")
-            miora.store_capability_failure(cache, key, _miora_error_text(failure))
-            raise failure from error
-        except Exception as error:
-            miora.store_capability_failure(cache, key, _miora_error_text(error))
-            raise
-        miora.store_capabilities(cache, key, capabilities)
-        return capabilities
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        capabilities = miora.fetch_capabilities_sync(headers, timeout=timeout)
+    except Exception as error:
+        miora.store_capability_failure(cache, key, _miora_error_text(error))
+        raise
+    miora.store_capabilities(cache, key, capabilities)
+    return capabilities
 
 
 async def _miora_capabilities_for_headers(headers: dict, cm, *, timeout=None) -> dict:
@@ -6102,8 +6109,7 @@ def _miora_discover_sync(*, timeout=None) -> list:
         return {"entry": entry, "profile": profile, "identity": identity,
                 "capabilities": capabilities}
 
-    executor = ThreadPoolExecutor(max_workers=min(8, len(entries)))
-    try:
+    with ThreadPoolExecutor(max_workers=min(8, len(entries))) as executor:
         futures = [executor.submit(discover, entry) for entry in entries]
         results = []
         for future in futures:
@@ -6114,8 +6120,6 @@ def _miora_discover_sync(*, timeout=None) -> list:
             if row is not None:
                 results.append(row)
         return results
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
 
 
 async def _miora_discover_async(model=None, *, require_eligible=False, timeout=None) -> list:
@@ -6380,10 +6384,21 @@ async def _media_call(action: _MediaAction, body: dict, rid: str, *, model, pars
 class _MioraAttemptFailure(Exception):
     """One failed Miora call with its public error surface and failover verdict."""
 
-    def __init__(self, surface: HTTPException, *, replayable: bool = False):
+    def __init__(self, surface: HTTPException, *, replayable: bool = False,
+                 retryable: bool | None = None):
         self.surface = surface
         self.replayable = replayable
+        if retryable is None:
+            retryable = replayable or surface.status_code >= 500
+        self.retryable = retryable
         super().__init__(str(surface.detail))
+
+
+def _miora_temporary_failure(error) -> bool:
+    """Whether a Miora call failure is transient enough for an idempotent retry."""
+    if isinstance(error, UpstreamHTTPError):
+        return error.status >= 500
+    return isinstance(error, (httpx.HTTPError, UpstreamResponseError))
 
 
 def _miora_upstream_error(message: str, *, status: int = 502, code: str | None = None,
@@ -6425,7 +6440,9 @@ async def _miora_post_raw(action: _MediaAction, body: dict, rid: str, *, cred, h
     except (httpx.HTTPError, UpstreamResponseError) as error:
         status, raw = _upstream_failure(error, action.name, t0, rid)
         surface = _wrap_agenttool_error(status, raw, error)
-        raise _MioraAttemptFailure(surface, replayable=_media_replayable(error)) from None
+        raise _MioraAttemptFailure(
+            surface, replayable=_media_replayable(error),
+            retryable=_miora_temporary_failure(error)) from None
     return raw
 
 
@@ -6439,12 +6456,12 @@ def _miora_parse(raw: bytes, parse, *, cred, rid: str):
         surface = HTTPException(status_code=502, detail={"error": {
             "message": f"上游媒体接口返回错误 {error.upstream_code}：{error.message}",
             "type": "upstream_error", "upstream_code": error.upstream_code}})
-        raise _MioraAttemptFailure(surface) from None
+        raise _MioraAttemptFailure(surface, retryable=False) from None
     except (ValueError, UnicodeError, RecursionError) as error:
         observe_failure("bad_media_response")
         surface = HTTPException(status_code=502, detail={"error": {
             "message": str(error) or "上游媒体响应格式错误", "type": "upstream_error"}})
-        raise _MioraAttemptFailure(surface) from None
+        raise _MioraAttemptFailure(surface, retryable=False) from None
 
 
 async def _miora_put_upload(upload: dict, data: bytes, rid: str) -> None:
@@ -6485,14 +6502,24 @@ async def _miora_upload_media(cred, headers: dict, model: str, item: dict, rid: 
 async def _miora_cancel_task(task_id: str, cred, headers: dict, model: str, rid: str) -> bool:
     action = _MediaAction("miora-video-cancel", miora.task_cancel_path(task_id),
                           MEDIA_MIORA_CANCEL_TIMEOUT)
-    try:
-        raw = await _miora_post_raw(action, {}, rid, cred=cred, headers=headers, model=model)
-        _miora_parse(raw, miora.parse_cancel_reply, cred=cred, rid=rid)
-        return True
-    except _MioraAttemptFailure as failure:
-        _log(f"[{rid}] ✗ 取消视频任务失败 | {task_id} | HTTP {failure.surface.status_code}")
-    except Exception as error:
-        _log(f"[{rid}] ✗ 取消视频任务异常 | {task_id} | {type(error).__name__}")
+    for attempt in range(2):
+        try:
+            raw = await _miora_post_raw(action, {}, rid, cred=cred, headers=headers, model=model)
+            _miora_parse(raw, miora.parse_cancel_reply, cred=cred, rid=rid)
+            _log(f"[{rid}] ✔ 取消视频任务成功 | {task_id} | cancelled=ok")
+            return True
+        except _MioraAttemptFailure as failure:
+            if attempt == 0 and failure.retryable:
+                _log(f"[{rid}] ↻ 取消视频任务重试 | {task_id} | HTTP {failure.surface.status_code}")
+                await asyncio.sleep(MEDIA_MIORA_CANCEL_RETRY_DELAY)
+                continue
+            _log(f"[{rid}] ✗ 取消视频任务失败 | {task_id} | "
+                 f"HTTP {failure.surface.status_code} | cancelled=failed")
+            return False
+        except Exception as error:
+            _log(f"[{rid}] ✗ 取消视频任务异常 | {task_id} | "
+                 f"{type(error).__name__} | cancelled=failed")
+            return False
     return False
 
 
@@ -6687,11 +6714,15 @@ async def _media_video_refresh(task_id: str, rid: str, *, principal=None) -> dic
             return task
         miora_task = task.get("backend") == "miora"
         cred, headers = await run_in_threadpool(_media_bound_cred, task["account_key"])
-        if miora_task and time.time() - float(task.get("created") or 0) >= MEDIA_MIORA_VIDEO_TIMEOUT_S:
-            await _miora_cancel_task(task_id, cred, headers, task["model"], rid)
+        timeout_s = _media_video_timeout_s()
+        if miora_task and time.time() - float(task.get("created") or 0) >= timeout_s:
+            cancelled = await _miora_cancel_task(task_id, cred, headers, task["model"], rid)
+            _log(f"[{rid}] ⏱ 视频任务超时 | {task_id} | "
+                 f"timeout={_media_video_timeout_label(timeout_s)}s | "
+                 f"cancelled={'ok' if cancelled else 'failed'}")
             await run_in_threadpool(
                 store.update_task, task_id, status="failed",
-                error=f"视频任务超时（超过 {int(MEDIA_MIORA_VIDEO_TIMEOUT_S)} 秒）")
+                error=_media_video_timeout_message(timeout_s, cancelled))
             return await load()
         if miora_task:
             action = MEDIA_MIORA_VIDEO_QUERY

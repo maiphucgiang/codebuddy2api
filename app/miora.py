@@ -12,6 +12,7 @@ import socket
 import time
 from urllib.parse import quote, urljoin, urlsplit
 
+import httpcore
 import httpx
 
 from . import media_generation, web_fetch
@@ -30,6 +31,7 @@ CAPABILITIES_LISTING_TIMEOUT = 5.0
 CAPABILITIES_LEGACY_TIMEOUT = 3.0
 UPLOAD_TIMEOUT = 120.0
 INPUT_DOWNLOAD_TIMEOUT = 60.0
+DNS_TIMEOUT = 2.5
 MAX_REFERENCE_CHARS = media_generation.MAX_IMAGE_REF_CHARS
 MAX_INPUT_BYTES = {"image": 30 * 1024 * 1024, "video": 300 * 1024 * 1024, "audio": 50 * 1024 * 1024}
 
@@ -291,6 +293,22 @@ def normalize_format(value) -> str:
     return "jpeg" if fmt == "jpg" else fmt
 
 
+def _is_mp3_frame(data: bytes) -> bool:
+    """Validate an MPEG Audio Layer III frame header (sync, version, layer, rates)."""
+    if len(data) < 4 or data[0] != 0xFF or (data[1] & 0xE0) != 0xE0:
+        return False
+    version = (data[1] >> 3) & 0x03
+    if version == 0x01:  # Reserved MPEG version.
+        return False
+    if ((data[1] >> 1) & 0x03) != 0x01:  # Layer III only; rejects ADTS and other layers.
+        return False
+    bitrate_index = (data[2] >> 4) & 0x0F
+    if bitrate_index in (0x00, 0x0F):
+        return False
+    sample_rate_index = (data[2] >> 2) & 0x03
+    return sample_rate_index != 0x03
+
+
 def sniff_media(data: bytes):
     """Identify an upload-capable image, video or audio format from its header."""
     if not isinstance(data, bytes) or not data:
@@ -306,7 +324,7 @@ def sniff_media(data: bytes):
         return ("mov", "video/quicktime") if brand.startswith(b"qt") else ("mp4", "video/mp4")
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
         return "wav", "audio/wav"
-    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+    if data.startswith(b"ID3") or _is_mp3_frame(data):
         return "mp3", "audio/mpeg"
     return None
 
@@ -353,6 +371,36 @@ def parse_data_uri(ref: str, kind: str, *, max_bytes: int) -> dict:
     return _media_input(data, kind, max_bytes=max_bytes)
 
 
+def _normalize_host(host) -> str:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    text = str(host).strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    return text.rstrip(".").casefold()
+
+
+def _public_ip(ip) -> str:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if not ip.is_global:
+        raise ValueError("媒体引用地址不能指向内网")
+    return str(ip)
+
+
+def _reference_port(url: str) -> int:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise ValueError("媒体引用地址端口无效") from None
+    if port is None:
+        return 443 if parts.scheme.lower() == "https" else 80
+    if not 1 <= port <= 65535:
+        raise ValueError("媒体引用地址端口无效")
+    return port
+
+
 def _validated_reference_url(url: str) -> str:
     try:
         text = web_fetch.validate_url(url)
@@ -361,71 +409,146 @@ def _validated_reference_url(url: str) -> str:
         if "内网" in message:
             raise ValueError("媒体引用地址不能指向内网") from None
         raise ValueError("媒体引用必须是有效的 http(s) 地址") from None
-    parts = urlsplit(text)
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        raise ValueError("媒体引用地址端口无效") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("媒体引用地址端口无效")
     if parts.username is not None or parts.password is not None:
         raise ValueError("媒体引用地址不能包含登录信息")
     return text
 
 
-async def _check_resolved_host(url: str) -> None:
-    """Reject hostnames whose DNS answer contains a non-public address when resolvable."""
-    parts = urlsplit(url)
+async def _resolve_public_host(host: str, port: int) -> str:
+    """Resolve a hostname once, require every address to be public and return the pinned IP."""
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return _public_ip(literal)
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM),
+            timeout=DNS_TIMEOUT)
+    except Exception:
+        raise ValueError("媒体引用域名解析失败") from None
+    if not isinstance(infos, (list, tuple)) or not infos:
+        raise ValueError("媒体引用域名解析失败")
+    addresses = []
+    for info in infos:
+        try:
+            raw_address = info[4][0]
+            ip = ipaddress.ip_address(str(raw_address).split("%")[0])
+        except (ValueError, TypeError, IndexError):
+            raise ValueError("媒体引用域名解析失败") from None
+        addresses.append(_public_ip(ip))
+    if not addresses:
+        raise ValueError("媒体引用域名解析失败")
+    return addresses[0]
+
+
+async def _check_resolved_host(url: str) -> str:
+    """Resolve one reference host fail-closed and return the pinned public IP."""
     host = web_fetch.canonical_host(url)
     if not host:
         raise ValueError("媒体引用地址无效")
-    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
-    try:
-        infos = await asyncio.wait_for(
-            asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM), timeout=2.5)
-    except Exception:
-        return
-    for info in infos:
-        address = info[4][0]
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            continue
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        if not ip.is_global:
-            raise ValueError("媒体引用地址不能指向内网")
+    port = _reference_port(url)
+    return await _resolve_public_host(host, port)
+
+
+class PinnedNetworkBackend(httpcore.AnyIOBackend):
+    """Connect only to pre-verified IPs mapped from specific hostnames."""
+
+    def __init__(self, addresses: dict):
+        self._addresses = {}
+        for host, address in (addresses or {}).items():
+            key = _normalize_host(host)
+            if not key:
+                raise ValueError("媒体引用域名无效")
+            try:
+                ip = ipaddress.ip_address(str(address))
+            except ValueError:
+                raise ValueError("媒体引用解析地址无效") from None
+            self._addresses[key] = _public_ip(ip)
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        target = self._addresses.get(_normalize_host(host))
+        if target is None:
+            raise httpcore.ConnectError("媒体引用连接目标未固定")
+        return await super().connect_tcp(
+            target, port, timeout=timeout, local_address=local_address, socket_options=socket_options)
+
+
+class _PinnedAsyncTransport(httpx.AsyncHTTPTransport):
+    """AsyncHTTPTransport using an injected pinned httpcore pool."""
+
+    def __init__(self, pool):
+        self._pool = pool
+
+
+def _pinned_transport(host: str, address: str) -> httpx.AsyncHTTPTransport:
+    backend = PinnedNetworkBackend({host: address})
+    ssl_context = httpx.create_ssl_context(verify=True, trust_env=False)
+    pool = httpcore.AsyncConnectionPool(
+        ssl_context=ssl_context,
+        max_connections=1,
+        max_keepalive_connections=0,
+        http1=True,
+        http2=False,
+        retries=0,
+        network_backend=backend,
+    )
+    return _PinnedAsyncTransport(pool)
 
 
 async def download_media_url(url: str, kind: str, *, max_bytes: int,
                              timeout: float = INPUT_DOWNLOAD_TIMEOUT) -> dict:
-    """Download one user-supplied media URL with SSRF, size and format checks."""
+    """Download one user-supplied media URL with SSRF checks and per-hop DNS pinning."""
     if kind not in ALLOWED_FORMATS:
         raise ValueError("媒体引用类型无效")
     current = url
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-        for _ in range(4):
-            current = _validated_reference_url(current)
-            await _check_resolved_host(current)
-            try:
+    for _ in range(4):
+        current = _validated_reference_url(current)
+        host = web_fetch.canonical_host(current)
+        if not host:
+            raise ValueError("媒体引用地址无效")
+        pinned_address = await _check_resolved_host(current)
+        transport = _pinned_transport(host, pinned_address)
+        redirect_to = None
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
+                                         trust_env=False, transport=transport) as client:
                 async with client.stream("GET", current) as response:
                     if response.status_code in (301, 302, 303, 307, 308):
                         location = response.headers.get("location")
                         if not location:
                             raise ValueError("媒体引用下载失败")
-                        current = urljoin(current, location)
-                        continue
-                    if response.status_code != 200:
+                        redirect_to = urljoin(current, location)
+                    elif response.status_code != 200:
                         raise ValueError(f"媒体引用下载失败（HTTP {response.status_code}）")
-                    declared_length = response.headers.get("content-length")
-                    if declared_length and declared_length.isdigit() and int(declared_length) > max_bytes:
-                        raise ValueError(f"媒体引用超过大小上限（{max_bytes} 字节）")
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes(64 * 1024):
-                        data.extend(chunk)
-                        if len(data) > max_bytes:
+                    else:
+                        declared_length = response.headers.get("content-length")
+                        if declared_length and declared_length.isdigit() and int(declared_length) > max_bytes:
                             raise ValueError(f"媒体引用超过大小上限（{max_bytes} 字节）")
-            except ValueError:
-                raise
-            except httpx.InvalidURL:
-                raise ValueError("媒体引用地址无效") from None
-            except httpx.HTTPError as error:
-                raise ValueError(f"媒体引用下载失败：{type(error).__name__}") from None
-            return _media_input(bytes(data), kind, max_bytes=max_bytes)
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes(64 * 1024):
+                            data.extend(chunk)
+                            if len(data) > max_bytes:
+                                raise ValueError(f"媒体引用超过大小上限（{max_bytes} 字节）")
+                        return _media_input(bytes(data), kind, max_bytes=max_bytes)
+        except ValueError:
+            raise
+        except httpx.InvalidURL:
+            raise ValueError("媒体引用地址无效") from None
+        except httpx.HTTPError as error:
+            raise ValueError(f"媒体引用下载失败：{type(error).__name__}") from None
+        if redirect_to is not None:
+            current = redirect_to
+            continue
+        raise ValueError("媒体引用下载失败")
     raise ValueError("媒体引用重定向次数过多")
 
 

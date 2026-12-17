@@ -164,6 +164,25 @@ class EnvironmentConfigTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.start({'CODEBUDDY2API_MODEL_CAPABILITY_GUARD': 'invalid'})
 
+    def test_media_video_timeout_default_environment_and_bounds(self):
+        key = 'media_video_timeout_s'
+        env = 'CODEBUDDY2API_MEDIA_VIDEO_TIMEOUT_S'
+        _, items, config = self.start()
+        self.assertEqual(config[key], 1200)
+        self.assertEqual((items[key]['type'], items[key]['mode'], items[key]['locked']),
+                         ('integer', 'hot', False))
+        self.assertEqual((items[key]['min'], items[key]['max']), (60, 86400))
+        _, items, config = self.start({env: '600'})
+        self.assertEqual(config[key], 600)
+        self.assertEqual(items[key]['source'], 'environment')
+        self.assertTrue(items[key]['locked'])
+        _, items, config = self.start(saved={key: 900})
+        self.assertEqual(config[key], 900)
+        self.assertEqual(items[key]['source'], 'management')
+        for value in ('59', '86401', 'invalid'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.start({env: value})
+
     def test_stream_mode_precedence_validation_and_hot_schema(self):
         _, items, config = self.start(saved={'stream_mode': 'realtime'})
         self.assertEqual(config['stream_mode'], 'realtime')

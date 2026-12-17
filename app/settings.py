@@ -185,6 +185,8 @@ SCHEMA = {
                                 env="CODEBUDDY2API_MEDIA_MAX_TOTAL_MB", minimum=64, maximum=1048576),
     "media_ttl_hours": _item(72, "integer", "媒体保留时长（小时）",
                              env="CODEBUDDY2API_MEDIA_TTL_HOURS", minimum=1, maximum=8760),
+    "media_video_timeout_s": _item(1200, "integer", "视频任务超时（秒）",
+                                   env="CODEBUDDY2API_MEDIA_VIDEO_TIMEOUT_S", minimum=60, maximum=86400),
     # Interface preference: WebUI and `--lang` write it, nothing maps it from the environment.
     "language": _item("auto", "string", "界面语言", choices=["auto", "zh", "en"],
                       env_scope="ui", lockable=False),
