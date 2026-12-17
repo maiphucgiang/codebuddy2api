@@ -5859,6 +5859,9 @@ AUDIO_ASR_SYNC_MAX_BYTES = audio.ASR_SYNC_MAX_BYTES
 AUDIO_MAX_UPLOAD_BYTES = audio.ASR_MAX_UPLOAD_BYTES
 AUDIO_TTS_MODEL = audio.TTS_MODEL
 AUDIO_ASR_MODEL = audio.ASR_MODEL
+AUDIO_JSON_RESPONSE_LIMIT = MEDIA_MIORA_RESPONSE_LIMIT
+AUDIO_SPEECH_RESPONSE_LIMIT = 32 * 1024 * 1024
+AUDIO_ASR_PENDING_STATUSES = frozenset({"pending", "queued", "processing", "running", "in_progress"})
 _MEDIA_ID = re.compile(r"(img|vid)_[0-9a-f]{32}\Z")
 _MEDIA_PUBLIC_KINDS = {"image": "images", "video": "videos"}
 
@@ -8581,6 +8584,35 @@ def _audio_headers_for_attempt(headers: dict) -> dict:
     return _miora_attempt_headers(headers)
 
 
+@asynccontextmanager
+async def _audio_http_client(url: str, timeout: float):
+    """Reuse the request keepalive client when enabled, otherwise open a local one."""
+    resources = request_resources.get()
+    shared = None
+    if resources is not None and CONFIG.get("upstream_keepalive") and resources.clients is not None:
+        shared = resources.clients.get(url)
+    if shared is not None:
+        yield shared
+    else:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            yield client
+
+
+async def _read_bounded_audio_response(response, limit: int) -> bytes:
+    """Read a successful audio response up to a byte limit without truncating it."""
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body.extend(chunk)
+        if len(body) > limit:
+            raw = {"error": {
+                "message": f"上游音频响应超过 {limit} 字节上限",
+                "type": "upstream_error",
+                "code": "audio_response_too_large",
+            }}
+            raise UpstreamResponseError(502, json.dumps(raw, ensure_ascii=False).encode("utf-8"))
+    return bytes(body)
+
+
 async def _audio_json_request(headers: dict, url: str, body: dict, rid: str, label: str,
                               timeout: float, cred) -> bytes:
     outgoing = _audio_headers_for_attempt(headers)
@@ -8590,8 +8622,9 @@ async def _audio_json_request(headers: dict, url: str, body: dict, rid: str, lab
                   profile=profile, credential=credential)
     t0 = time.time()
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            async with client.stream("POST", url, headers=outgoing, json=body) as response:
+        async with _audio_http_client(url, timeout) as client:
+            async with client.stream("POST", url, headers=outgoing, json=body,
+                                     timeout=timeout) as response:
                 status = response.status_code
                 if status != 200:
                     raw = await read_bounded_error(response)
@@ -8604,7 +8637,7 @@ async def _audio_json_request(headers: dict, url: str, body: dict, rid: str, lab
                         status, raw, retry_after=parse_retry_after(response.headers.get("Retry-After")))
                 observe_attempt("upstream_http", status_code=status,
                                 duration_ms=(time.time() - t0) * 1000)
-                return await response.aread()
+                return await _read_bounded_audio_response(response, AUDIO_JSON_RESPONSE_LIMIT)
     except (httpx.HTTPError, UpstreamResponseError):
         raise
 
@@ -8620,10 +8653,11 @@ async def _audio_multipart_request(headers: dict, url: str, filename: str, mime_
                   profile=profile, credential=credential)
     t0 = time.time()
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        async with _audio_http_client(url, timeout) as client:
             async with client.stream(
                     "POST", url, headers=outgoing,
-                    files={"audio": (filename, data, mime_type)}) as response:
+                    files={"audio": (filename, data, mime_type)},
+                    timeout=timeout) as response:
                 status = response.status_code
                 if status != 200:
                     raw = await read_bounded_error(response)
@@ -8636,7 +8670,7 @@ async def _audio_multipart_request(headers: dict, url: str, filename: str, mime_
                         status, raw, retry_after=parse_retry_after(response.headers.get("Retry-After")))
                 observe_attempt("upstream_http", status_code=status,
                                 duration_ms=(time.time() - t0) * 1000)
-                return await response.aread()
+                return await _read_bounded_audio_response(response, AUDIO_JSON_RESPONSE_LIMIT)
     except (httpx.HTTPError, UpstreamResponseError):
         raise
 
@@ -8715,7 +8749,7 @@ async def _audio_speech_call(body: dict, rid: str) -> bytes:
                     raise UpstreamHTTPError(
                         response.status_code, raw,
                         retry_after=parse_retry_after(response.headers.get("Retry-After")))
-                raw = await response.aread()
+                raw = await _read_bounded_audio_response(response, AUDIO_SPEECH_RESPONSE_LIMIT)
             try:
                 audio_bytes = audio.parse_speech_sse(raw)
             except (ValueError, UnicodeError, RecursionError) as error:
@@ -8897,6 +8931,11 @@ async def _asr_poll_task(cred, headers: dict, task_id: str, rid: str) -> str:
                 detail["upstream_code"] = code
                 detail["code"] = code
             raise HTTPException(status_code=502, detail={"error": detail})
+        if status not in AUDIO_ASR_PENDING_STATUSES:
+            shown = status or "空"
+            raise HTTPException(status_code=502, detail={"error": {
+                "message": f"上游语音识别任务状态异常：{shown}",
+                "type": "upstream_error", "code": "audio_task_status_invalid"}})
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise _audio_poll_timeout_surface()

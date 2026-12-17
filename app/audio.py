@@ -241,6 +241,11 @@ def speech_media_type(response_format: str) -> str:
     return {"mp3": "audio/mpeg", "wav": "audio/wav", "pcm": "audio/pcm"}[response_format]
 
 
+def _bounded_audio_filename(stem: str, extension: str) -> str:
+    suffix = f".{extension}"
+    return stem[:200 - len(suffix)] + suffix
+
+
 def parse_audio_upload(filename, content_type) -> tuple[str, str, str]:
     """Derive an allowed audio extension, MIME type and safe multipart filename."""
     raw_name = filename if isinstance(filename, str) else ""
@@ -253,11 +258,11 @@ def parse_audio_upload(filename, content_type) -> tuple[str, str, str]:
         if extension not in AUDIO_MIME_BY_EXT:
             raise ValueError(
                 "不支持的音频文件格式；支持 wav、mp3、m4a、flv、mp4、wma、3gp、amr、aac、opus、ogg、flac")
-        return extension, AUDIO_MIME_BY_EXT[extension], base[:200]
+        return extension, AUDIO_MIME_BY_EXT[extension], _bounded_audio_filename(stem, extension)
     mime = str(content_type or "").split(";", 1)[0].strip().lower()
     derived = _AUDIO_EXT_BY_MIME.get(mime)
     if derived:
-        return derived, AUDIO_MIME_BY_EXT[derived], (base or f"audio.{derived}")[:200]
+        return derived, AUDIO_MIME_BY_EXT[derived], _bounded_audio_filename(base or "audio", derived)
     raise ValueError(
         "无法从文件名或 Content-Type 判断音频格式；支持 wav、mp3、m4a、flv、mp4、wma、3gp、amr、aac、opus、ogg、flac")
 

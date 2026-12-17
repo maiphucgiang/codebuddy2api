@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import asyncio
 import base64
 import json
 import math
@@ -16,6 +17,7 @@ import httpx
 
 import converter
 from app import audio, media_store, miora_media
+from app.inference_resources import RequestResources
 from tests import test_miora_image as miora_tests
 from tests.test_miora_image import DATA_URI, MioraFixture, PNG_BYTES, static_caps
 
@@ -39,6 +41,24 @@ def speech_sse_chunks(payload: bytes, *, split=True, done=True, marker=True):
     if marker:
         lines.append(b"data: [DONE]\n\n")
     return b"".join(lines)
+
+
+class OversizeInputStream(httpx.AsyncByteStream):
+    """Yield one chunk, then fail if a reader tries to pull more."""
+
+    def __init__(self, chunk: bytes):
+        self.chunk = chunk
+        self.chunks_read = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        self.chunks_read += 1
+        yield self.chunk
+        self.chunks_read += 1
+        raise AssertionError("response reader kept reading past the size limit")
+
+    async def aclose(self):
+        self.closed = True
 
 
 class ContractTests(unittest.TestCase):
@@ -140,6 +160,19 @@ class ContractTests(unittest.TestCase):
             with self.subTest(filename=filename, mime=mime):
                 with self.assertRaises(ValueError):
                     audio.parse_audio_upload(filename, mime)
+
+    def test_audio_upload_filename_truncation_preserves_extension(self):
+        ext, mime, name = audio.parse_audio_upload("a" * 300 + ".mp3", "application/octet-stream")
+        self.assertEqual((ext, mime), ("mp3", "audio/mpeg"))
+        self.assertEqual(name, "a" * 196 + ".mp3")
+        self.assertEqual(len(name), 200)
+        self.assertEqual(audio.parse_audio_upload("recording", "audio/mpeg")[2], "recording.mp3")
+        self.assertEqual(audio.parse_audio_upload("", "audio/wav")[2], "audio.wav")
+        self.assertEqual(audio.parse_audio_upload("C:\\path\\voice.OGG", "audio/ogg")[2],
+                         "voice.ogg")
+        derived = audio.parse_audio_upload("b" * 300, "audio/wav")[2]
+        self.assertEqual(derived, "b" * 196 + ".wav")
+        self.assertEqual(len(derived), 200)
 
     def test_asr_parsers_and_timestamp_stripping(self):
         self.assertEqual(audio.parse_asr_reply({"text": "你好"}), "你好")
@@ -582,6 +615,45 @@ class AudioEndpointTests(AudioFixture):
                                      files={"file": ("clip.wav", b"RIFF" + b"\x00" * 16, "audio/wav")})
         self.assertEqual(cancelled.status_code, 502, cancelled.text)
 
+    def test_asr_async_poll_fails_fast_on_empty_or_unknown_status(self):
+        self.enterContext(patch.object(converter, "AUDIO_ASR_SYNC_MAX_BYTES", 0))
+        for status in (None, "", "error", "expired", "timeout"):
+            with self.subTest(status=status):
+                self.calls.clear()
+                self.sleep.reset_mock()
+                task = {"task_id": "asr-task-1"}
+                if status is not None:
+                    task["status"] = status
+                self.query_queue = [(200, {"code": 0, "data": task})]
+                result = self.client.post(
+                    "/v1/audio/transcriptions",
+                    files={"file": ("clip.wav", b"RIFF" + b"\x00" * 16, "audio/wav")})
+                self.assertEqual(result.status_code, 502, result.text)
+                error = result.json()["error"]
+                self.assertEqual(error["type"], "upstream_error")
+                self.assertIn(status or "空", error["message"])
+                self.assertEqual(self.sleep.await_args_list, [])
+                self.assertEqual(
+                    len([r for r in self.calls if r.url.path == "/v2/async/tasks/query"]), 1)
+
+    def test_asr_async_poll_continues_on_known_pending_statuses(self):
+        self.enterContext(patch.object(converter, "AUDIO_ASR_SYNC_MAX_BYTES", 0))
+        statuses = ("pending", "queued", "running", "in_progress", "processing")
+        self.query_queue = [
+            (200, {"code": 0, "data": {"task_id": "asr-task-1", "status": status}})
+            for status in statuses]
+        self.query_queue.append((200, {"code": 0, "data": {
+            "task_id": "asr-task-1", "status": "completed",
+            "audio_transcription": {"text": "队列完成"}}}))
+        result = self.client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("clip.wav", b"RIFF" + b"\x00" * 16, "audio/wav")})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json(), {"text": "队列完成"})
+        self.assertEqual(len([r for r in self.calls if r.url.path == "/v2/async/tasks/query"]),
+                         len(statuses) + 1)
+        self.assertEqual(len(self.sleep.await_args_list), len(statuses))
+
     def test_asr_async_poll_timeout(self):
         self.enterContext(patch.object(converter, "AUDIO_ASR_SYNC_MAX_BYTES", 0))
         self.enterContext(patch.object(converter, "AUDIO_ASR_POLL_TIMEOUT", 1.0))
@@ -666,6 +738,154 @@ class AudioEndpointTests(AudioFixture):
                                       files={"file": ("clip.wav", b"RIFF" + b"\x00" * 16, "audio/wav")})
                 self.assertEqual(ok.status_code, 200, ok.text)
                 self.assertEqual(self.calls[-1].headers["x-user-id"], profile)
+
+    def test_audio_upstream_response_size_limits_return_502(self):
+        self.enterContext(patch.object(converter, "AUDIO_SPEECH_RESPONSE_LIMIT", 16))
+        self.enterContext(patch.object(converter, "AUDIO_JSON_RESPONSE_LIMIT", 16))
+        speech_stream = OversizeInputStream(b"x" * 32)
+        self.speech_queue = [lambda request: httpx.Response(
+            200, stream=speech_stream, headers={"content-type": "text/event-stream"})]
+        speech = self.client.post("/v1/audio/speech", json={"input": "x"})
+        self.assertEqual(speech.status_code, 502, speech.text)
+        error = speech.json()["error"]
+        self.assertEqual(error["type"], "upstream_error")
+        self.assertEqual(error["code"], "audio_response_too_large")
+        self.assertEqual(speech_stream.chunks_read, 1)
+        self.assertTrue(speech_stream.closed)
+        sync_stream = OversizeInputStream(b"x" * 32)
+        self.asr_queue = [lambda request: httpx.Response(200, stream=sync_stream)]
+        fallback = AsyncMock(side_effect=converter.HTTPException(
+            status_code=503, detail={"error": {"code": "no_media_account"}}))
+        with patch.object(converter, "_asr_async_call", fallback):
+            sync_result = self.client.post(
+                "/v1/audio/transcriptions",
+                files={"file": ("clip.wav", b"RIFF" + b"\x00" * 16, "audio/wav")})
+        self.assertEqual(sync_result.status_code, 502, sync_result.text)
+        self.assertEqual(sync_result.json()["error"]["code"], "audio_response_too_large")
+        self.assertEqual(sync_stream.chunks_read, 1)
+        self.assertTrue(sync_stream.closed)
+        fallback.assert_awaited_once()
+        self.calls.clear()
+        presign_stream = OversizeInputStream(b"x" * 32)
+        self.presign_queue = [lambda request: httpx.Response(200, stream=presign_stream)]
+        with patch.object(converter, "AUDIO_ASR_SYNC_MAX_BYTES", 0):
+            async_result = self.client.post(
+                "/v1/audio/transcriptions",
+                files={"file": ("clip.wav", b"RIFF" + b"\x00" * 16, "audio/wav")})
+        self.assertEqual(async_result.status_code, 502, async_result.text)
+        self.assertEqual(async_result.json()["error"]["code"], "audio_response_too_large")
+        self.assertEqual(presign_stream.chunks_read, 1)
+        self.assertTrue(presign_stream.closed)
+        self.assertEqual([r.url.path for r in self.calls],
+                         ["/v2/as/support/presigned_url"])
+
+    def test_audio_json_requests_reuse_keepalive_client_when_enabled(self):
+        calls = []
+        created = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {}
+
+            async def aiter_bytes(self, chunk_size=0):
+                yield b'{"code":0,"data":{}}'
+
+        class StreamContext:
+            async def __aenter__(self):
+                return FakeResponse()
+
+            async def __aexit__(self, *args):
+                return False
+
+        class SharedClient:
+            def stream(self, method, url, **kwargs):
+                calls.append((method, url, kwargs))
+                return StreamContext()
+
+        class Clients:
+            def __init__(self, shared):
+                self.shared = shared
+
+            def get(self, url):
+                return self.shared
+
+        class FakeAsyncClient:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                calls.append((method, url, kwargs))
+                return StreamContext()
+
+        headers = {"Authorization": "Bearer x", "X-Domain": "www.codebuddy.cn"}
+
+        async def run(keepalive, shared):
+            token = converter.request_resources.set(RequestResources(clients=Clients(shared)))
+            try:
+                with patch.dict(converter.CONFIG, {"upstream_keepalive": keepalive}), \
+                        patch.object(converter.httpx, "AsyncClient", FakeAsyncClient):
+                    json_reply = await converter._audio_json_request(
+                        headers, "https://www.codebuddy.cn/v2/async/tasks/query",
+                        {"task_id": "t"}, "rid", converter.AUDIO_ASR_MODEL, 30, None)
+                    multipart_reply = await converter._audio_multipart_request(
+                        headers, "https://www.codebuddy.cn/agenttool/v1/asr", "clip.wav",
+                        "audio/wav", b"RIFF", "rid", converter.AUDIO_ASR_MODEL, 30, None)
+                return json_reply, multipart_reply
+            finally:
+                converter.request_resources.reset(token)
+
+        shared = SharedClient()
+        expected = (b'{"code":0,"data":{}}',) * 2
+        self.assertEqual(asyncio.run(run(True, shared)), expected)
+        self.assertEqual([call[0] for call in calls], ["POST", "POST"])
+        self.assertEqual(created, [])
+        created.clear()
+        calls.clear()
+        self.assertEqual(asyncio.run(run(False, shared)), expected)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(created), 2)
+        self.assertTrue(all(option["follow_redirects"] is False for option in created))
+
+    def test_audio_transcription_body_limit_reserves_multipart_overhead(self):
+        from fastapi.testclient import TestClient
+        from app import inbound_limits
+        from app.inbound_limits import InboundBodyLimitMiddleware
+
+        boundary = "syntheticAudioBoundary"
+        file_bytes = b"RIFF\x00\x00\x00\x00WAVE"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+            "Content-Type: audio/wav\r\n\r\n"
+        ).encode("ascii") + file_bytes + (
+            f"\r\n--{boundary}\r\n"
+            'Content-Disposition: form-data; name="model"\r\n\r\n'
+            "whisper-1\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("ascii")
+        overhead = 64
+        limit = len(body) - 16
+        self.assertGreater(limit, 0)
+        self.assertLess(len(file_bytes), converter.AUDIO_MAX_UPLOAD_BYTES)
+        middleware = InboundBodyLimitMiddleware(converter.app, {"max_inbound_bytes": limit})
+        client = self.enterContext(TestClient(middleware))
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        with patch.object(inbound_limits, "AUDIO_MULTIPART_OVERHEAD", overhead):
+            self.assertGreater(len(body), limit)
+            self.assertLessEqual(len(body), limit + overhead)
+            ok = client.post("/v1/audio/transcriptions", content=body, headers=headers)
+            self.assertEqual(ok.status_code, 200, ok.text)
+            self.assertEqual(ok.json(), {"text": "你好，这是同步识别结果。"})
+            rejected = client.post("/v1/audio/transcriptions",
+                                   content=b"x" * (limit + overhead + 1), headers=headers)
+            self.assertEqual(rejected.status_code, 413, rejected.text)
+            self.assertEqual(rejected.json()["error"]["code"], "request_too_large")
 
     def test_merge_layers_upload_task_response_and_validation(self):
         payload = {
