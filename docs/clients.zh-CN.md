@@ -139,16 +139,18 @@ curl http://127.0.0.1:8787/v1/fetch -H "Authorization: Bearer YOUR_API_KEY" \
 
 ## 媒体生成
 
-图像与视频端点，上游为 `/v2/images/*` 与 `/v2/videos/*`；每次请求按上游积分计费。
+图片请求按模型选路：能力模型使用 Miora 能力任务接口（`/miora/v1/*`，能力目录按账号/产品缓存 60 秒且不缓存失败），旧模型沿用 `/v2/images/*`，视频沿用 `/v2/videos/*`；每次请求按上游积分计费。
 
-- `POST /v1/images/generations`：`{"prompt", "model?", "size?", "n?"（≤4）, "quality?", "response_format?"}` → `{"created", "data": [{url | b64_json, revised_prompt?}], "usage"?}`。prompt 原样下发，支持多行（≤32000 字符）；gemini 族忽略 `n` 与 `quality`，与官方 CLI 一致。
-- `POST /v1/images/edits`：OpenAI 风格 JSON：`{"prompt", "images": [{"image_url": "https://… | data:…"}], "model?", "size?", "input_fidelity?"}`；不支持 multipart。图片引用（含视频 `image_url`）最长 20 MiB 文本，可直接传 `data:` URI。
+- `POST /v1/images/generations`：`{"prompt", "model?", "size?", "resolution?", "aspect_ratio?", "background?", "n?"（≤4）, "quality?", "response_format?"}` → `{"created", "data": [{url | b64_json, revised_prompt?}], "usage"?}`。prompt 原样下发，支持多行（≤32000 字符）；旧 gemini 族忽略 `n` 与 `quality`，与官方 CLI 一致。旧模型沿用 `/v2/images/*` 的请求格式与 `1024x1024` 默认尺寸。能力模型按能力元数据校验 `size`、`resolution`、`aspect_ratio` 与 `background`（仅接受 `transparent`），不支持的值返回 400；省略全部尺寸字段时使用模型默认值（国内 `hy-image-3.5` 默认 `2K` 2048x2048）。能力任务每个任务只返回一张图片，`n` 必须为 1；`input_fidelity` 及其他未知字段返回 400。
+- `POST /v1/images/edits`：OpenAI 风格 JSON：`{"prompt", "images": [{"image_url": "https://… | data:…"}], "model?", "size?", "resolution?", "aspect_ratio?", "background?", "input_fidelity?"}`；不支持 multipart。旧模型保留最多 4 张参考图和 `input_fidelity`。能力模型逐张上传参考图（`PNG`/`JPEG`/`WebP`，受模型大小上限约束，默认 20 MiB）并执行模型参考图数量范围（例如 `hy-image-3.5` 5 张、`hy-image-3.5-preview` 10 张、`hy-image-3.5-f` 20 张）。视频 `image_url` 引用最长 20 MiB 文本，可直接传 `data:` URI。
+- 图片能力模型通过 `GET /miora/v1/capabilities` 发现，并有静态回退元数据：`hy-image-3.5`、`hy-image-3.5-preview`、`hy-image-3.5-f`、`hy-image-3.5-official`、`minimax-image-h3`、`minimax-image-h3-highspeed`、`kling-image-v4`、`seedream-image-v5.5`、`seedream-5.0-pro`、`nano-banana-3`、`nano-banana-2.1`、`midjourney-v7`、`midjourney-v8.1`、`midjourney-v8.2`。能力目录未提供的模型继续使用 `/v2/images/*`；能力目录获取失败时，静态旧模型仍回退到 `/v2/images/*`，仅能力目录提供的新模型返回明确的上游/服务错误。
+- 能力任务提交携带 `Idempotency-Key`，按 `next_poll_after_ms` 轮询（间隔限定在 0.5–10 秒），总超时 600 秒（超时或中止时尽力取消任务）；`failed`、`cancelled` 与过期资源直接报错且不重新生成；资源下载上限 32 MiB；仅当 `billing.actual_credit` 为有限非负数时返回 `usage.credit`。
 - `POST /v1/videos`：`{"prompt?", "image_url?", "seconds?"（整数或数字字符串）, "resolution?"（"768P"|"2K"）, "aspect_ratio?", "enable_audio?", "model?"}` → `{"id", "object": "video", "status": "queued", …}`；用 `GET /v1/videos/{id}` 轮询，`GET /v1/videos/{id}/content` 获取完成的视频。
 - 图片默认保存到本地。未配置资源访问地址（`media_public_base_url`，WebUI「媒体生成」页）时返回 `b64_json`，不生成公开链接；显式 `response_format=b64_json` 则不保存图片。视频始终落盘。配置地址后可返回 `url` 和视频链接；资源经 `/v1/media/{images|videos}/{id}` 公开读取，带不可变缓存头。
 - 普通密钥只能轮询和获取自己创建的视频任务，其他密钥的任务 ID 与不存在一样返回 404。公开 `/v1/media/...` 地址依赖不可猜测的资源 ID，停用或删除创建密钥不会撤销资源，直到媒体 TTL 到期。
-- 默认模型按族固定：文生图 `hunyuan-image-v3.0`、图生图 `hunyuan-image-v2.0-general-edit`、视频 `minimax-video-h3`。媒体模型统一进入 `/v1/models` 和 WebUI「模型路由」，共用别名、启停与绑定规则；媒体模型打到聊天端点会被拒绝并指引到本节。
-- 按请求选号，仅限已实测可用的媒体产品（当前为 `cn-cli`），且余额为正。静态媒体模型即使不在账号目录中也由上游裁决权限；动态模型要求目录带对应媒体标签。被明确拒绝（401/403/429）时可按 failover 配置在允许范围内换号重试一次，但上游限制码不会重放，账号限制码会禁用该账号（与聊天接口一致），5xx 与超时一律不重放以避免重复扣费。视频任务始终绑定提交账号查询。
-- 多张图片并发下载，部分失败时返回成功的条目；全部失败才返回 502 且不残留已落盘文件。视频下载仅在签名失效（403/404/410）、类型被拒或超容量时永久失败，重复查询返回同一错误；其余失败（网络、超时、408/429/5xx、本地存储错误）任务保持进行中，进行中响应带 `message` 重试提示，下次查询重试。
+- 默认模型按族固定：文生图与图生图均为 `hy-image-3.5`，视频为 `minimax-video-h3`。能力模型统一进入 `/v1/models` 和 WebUI「模型路由」，共用别名、启停与绑定规则；媒体模型打到聊天端点会被拒绝并指引到本节。
+- 按请求选号，仅限已实测可用的媒体产品（当前为 `cn-cli`），且余额为正。静态媒体模型即使不在账号目录中也由上游裁决权限；动态模型要求目录带对应媒体标签。能力模型还要求能力目录声明支持所请求的工具（`text_to_image` 或 `edit_image`）。被明确拒绝（401/403/429）时可按 failover 配置在允许范围内换号重试一次，但能力任务一旦可能已被接受（传输错误、超时、5xx 或响应无法解析）绝不重放；仅提交前建连失败和明确的 401/403/429 拒绝可以换号，并生成新的幂等键。上游限制码不会重放且会禁用对应账号（与聊天接口一致）；视频任务始终绑定提交账号查询。
+- 旧接口多张图片并发下载，部分失败时返回成功的条目；全部失败才返回 502 且不残留已落盘文件。能力任务模型每次只生成一张图片（`n>1` 返回 400）。视频下载仅在签名失效（403/404/410）、类型被拒或超容量时永久失败，重复查询返回同一错误；其余失败（网络、超时、408/429/5xx、本地存储错误）任务保持进行中，进行中响应带 `message` 重试提示，下次查询重试。
 
 ## 值得了解的协议行为
 

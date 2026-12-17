@@ -85,6 +85,30 @@ class UpstreamTests(Isolated):
         with self.assertRaises(credits.AuthExpiredError):
             credits.fetch_credits(token, uid, domain)
 
+    def test_miora_image_capabilities_and_task_default(self):
+        token, uid, domain = login("aurora")
+        headers = {"Authorization": f"Bearer {token}", "X-User-Id": uid, "X-Domain": domain}
+        capabilities = httpx.get("https://www.codebuddy.cn/miora/v1/capabilities",
+                                 headers=headers)
+        self.assertEqual(capabilities.status_code, 200, capabilities.text)
+        image = next(item for item in capabilities.json()["data"]["capabilities"]
+                     if item["key"] == "image.generate")
+        self.assertEqual(image["default_model"], "hy-image-3.5")
+        submitted = httpx.post("https://www.codebuddy.cn/miora/v1/tasks", headers={
+            **headers, "Idempotency-Key": "preview-miora-default"}, json={
+            "capability": "image.generate", "model": image["default_model"],
+            "params": {"prompt": "a cat"}})
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        task_id = submitted.json()["data"]["task_id"]
+        polled = httpx.post("https://www.codebuddy.cn/miora/v1/tasks/batch-get",
+                            headers=headers, json={"task_ids": [task_id]})
+        self.assertEqual(polled.status_code, 200, polled.text)
+        task = polled.json()["data"]["tasks"][0]
+        self.assertEqual(task["status"], "succeeded")
+        image_response = httpx.get(task["artifacts"][0]["url"])
+        self.assertEqual(image_response.status_code, 200)
+        self.assertTrue(image_response.content.startswith(b"\x89PNG"))
+
     def test_catalog_and_usage(self):
         token, uid, domain = login("dune")
         picker = credits.fetch_model_scopes(token, domain=domain, uid=uid)["picker"]
