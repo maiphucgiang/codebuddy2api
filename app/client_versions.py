@@ -537,10 +537,10 @@ class ClientVersionSync:
         try:
             entries = getattr(pool, "_entries", None)
             if not isinstance(entries, (list, tuple)):
-                getter = getattr(pool, "entries", None)
-                entries = getter() if callable(getter) else []
-            if not isinstance(entries, (list, tuple)):
-                entries = []
+                source = getattr(pool, "entries", None)
+                if callable(source):
+                    source = source()
+                entries = source if isinstance(source, (list, tuple)) else []
             for entry in entries:
                 if not isinstance(entry, dict) or entry.get("profile") != client_id:
                     continue

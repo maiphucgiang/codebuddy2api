@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # Allow direct exe
 import copy
 import json
 import tempfile
+import time
 import threading
 import unittest
 from types import SimpleNamespace
@@ -545,7 +546,6 @@ class SyncTests(unittest.TestCase):
         self.assertIsNone(view["local_error"])
 
     def test_sync_survives_concurrent_check_failure(self):
-        import time
         remote = self.remote()
         remote["clients"]["cn-cli"]["cli_version"] = "2.192.0"
         service = self.service()
@@ -579,7 +579,6 @@ class SyncTests(unittest.TestCase):
             "client": "cn-cli", "from": "2.191.1", "to": "2.192.0"})
 
     def test_serialized_syncs_do_not_overwrite_newer_fetch_with_older(self):
-        import time
         old_remote = self.remote()
         old_remote["clients"]["cn-cli"]["cli_version"] = "2.192.0"
         new_remote = self.remote()

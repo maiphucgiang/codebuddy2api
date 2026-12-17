@@ -151,6 +151,11 @@ describe("client versions panel", () => {
       ).toBeTruthy();
     } finally {
       act(() => chooseLanguage("zh"));
+      try {
+        localStorage.removeItem("codebuddy2api.lang");
+      } catch {
+        /* Storage is unavailable in this environment. */
+      }
     }
   });
 
