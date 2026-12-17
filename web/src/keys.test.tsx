@@ -34,6 +34,7 @@ function mockResource(data: unknown, models: unknown = []) {
     refreshing: false,
     error: null,
     reload: vi.fn(),
+    setData: vi.fn(),
   }));
 }
 

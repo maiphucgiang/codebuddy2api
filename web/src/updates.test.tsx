@@ -50,6 +50,34 @@ function payload(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+function clientVersionsPayload() {
+  return {
+    repository: "https://github.com/maiphucgiang/codebuddy2api",
+    source:
+      "https://raw.githubusercontent.com/maiphucgiang/codebuddy2api/main/client_versions.json",
+    branch: "main",
+    checked_at: null,
+    error: null,
+    local_error: null,
+    update_available: false,
+    clients: [
+      {
+        id: "cn-cli",
+        local: { cli_version: "2.191.1" },
+        defaults: { cli_version: "2.191.1" },
+        remote: null,
+        update_available: false,
+        different: false,
+        status: "unchecked",
+      },
+    ],
+  };
+}
+function mockGet(releaseData: unknown, clientData: unknown = clientVersionsPayload()) {
+  return vi.spyOn(api, "get").mockImplementation(async (path) => ({
+    data: path === "/client-versions" ? clientData : releaseData,
+  }));
+}
 function mount(path = "/dashboard/updates") {
   return render(
     <MemoryRouter initialEntries={[path]}>
@@ -83,7 +111,7 @@ describe("release notes markdown", () => {
 
 describe("updates page", () => {
   it("shows the repository, latest notes and switches releases by route", async () => {
-    vi.spyOn(api, "get").mockResolvedValue({ data: payload() });
+    mockGet(payload());
     mount();
     expect(await screen.findByText("Highlights")).toBeTruthy();
     expect(screen.getByRole("link", { name: "GitHub 仓库" }).getAttribute("href")).toBe(
@@ -99,9 +127,7 @@ describe("updates page", () => {
   });
 
   it("answers every update check with a toast, also when nothing changed or it failed", async () => {
-    vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({ latest: "1.4.0", update_available: false, releases: releases.slice(1) }),
-    });
+    mockGet(payload({ latest: "1.4.0", update_available: false, releases: releases.slice(1) }));
     const post = vi.spyOn(api, "post").mockResolvedValue({
       data: payload({ latest: "1.4.0", update_available: false, releases: releases.slice(1) }),
     });
@@ -141,12 +167,13 @@ describe("updates page", () => {
   });
 
   it("warns when the running code may not be the release its version names", async () => {
-    const get = vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({
-        deployment: "git",
-        build: { commit: "05a7d74dbf6c", tag_commit: "aca8db58d53a", dirty: true, exact: false },
-      }),
+    let releaseView: unknown = payload({
+      deployment: "git",
+      build: { commit: "05a7d74dbf6c", tag_commit: "aca8db58d53a", dirty: true, exact: false },
     });
+    vi.spyOn(api, "get").mockImplementation(async (path) => ({
+      data: path === "/client-versions" ? clientVersionsPayload() : releaseView,
+    }));
     const { unmount } = mount();
     const warning = await screen.findByText(
       /当前提交 05a7d74dbf6c 不是 v1\.4\.0 标签的提交 aca8db58d53a，且有未提交的修改/,
@@ -156,8 +183,9 @@ describe("updates page", () => {
     expect(screen.getAllByText(/运行的代码可能不是 v1\.4\.0/)).toHaveLength(2);
     unmount();
 
-    get.mockResolvedValue({
-      data: payload({ deployment: "docker", build: { channel: "edge", commit: "0123456789ab" } }),
+    releaseView = payload({
+      deployment: "docker",
+      build: { channel: "edge", commit: "0123456789ab" },
     });
     const edge = mount();
     expect(await screen.findByText(/当前是 edge 镜像（main 分支提交 0123456789ab）/)).toBeTruthy();
@@ -167,7 +195,7 @@ describe("updates page", () => {
       { commit: "aca8db58d53a", tag_commit: "aca8db58d53a", dirty: false, exact: true },
       { channel: "stable", commit: "aca8db58d53a" },
     ]) {
-      get.mockResolvedValue({ data: payload({ deployment: "git", build }) });
+      releaseView = payload({ deployment: "git", build });
       const clean = mount();
       expect(await screen.findByText("Highlights")).toBeTruthy();
       expect(screen.queryByText(/可能不是|edge 镜像/)).toBeNull();
@@ -176,15 +204,16 @@ describe("updates page", () => {
   });
 
   it("confirms before installing and polls the running job", async () => {
-    const get = vi.spyOn(api, "get").mockResolvedValue({ data: payload() });
+    let releaseView: unknown = payload();
+    vi.spyOn(api, "get").mockImplementation(async (path) => ({
+      data: path === "/client-versions" ? clientVersionsPayload() : releaseView,
+    }));
     const post = vi.spyOn(api, "post").mockResolvedValue({ data: {} });
     mount();
     fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
     expect(screen.getByText(/按原启动参数重启/)).toBeTruthy();
-    get.mockResolvedValue({
-      data: payload({
-        job: { status: "running", step: "backup", target: "1.5.0", message: null, backup: null },
-      }),
+    releaseView = payload({
+      job: { status: "running", step: "backup", target: "1.5.0", message: null, backup: null },
     });
     fireEvent.click(screen.getByRole("button", { name: "确认" }));
     await waitFor(() => expect(post).toHaveBeenCalledWith("/update/install", { tag: "v1.5.0" }));
@@ -194,8 +223,8 @@ describe("updates page", () => {
   });
 
   it("animates the download with received bytes and percent", async () => {
-    vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({
+    mockGet(
+      payload({
         job: {
           status: "running",
           step: "download",
@@ -204,7 +233,7 @@ describe("updates page", () => {
           total: 1048576,
         },
       }),
-    });
+    );
     mount();
     expect(await screen.findByText("已下载 0.5 / 1.0 MB")).toBeTruthy();
     expect(screen.getByText("正在下载发布包…")).toBeTruthy();
@@ -213,14 +242,15 @@ describe("updates page", () => {
   });
 
   it("tells the user the page is about to reload once the new version answers", async () => {
-    const get = vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({
-        job: { status: "restarting", step: "restart", target: "1.5.0", backup: "update-x.tar.gz" },
-      }),
+    let releaseView: unknown = payload({
+      job: { status: "restarting", step: "restart", target: "1.5.0", backup: "update-x.tar.gz" },
     });
+    vi.spyOn(api, "get").mockImplementation(async (path) => ({
+      data: path === "/client-versions" ? clientVersionsPayload() : releaseView,
+    }));
     mount();
     expect(await screen.findByText("已替换为 v1.5.0，正在按原启动参数重启…")).toBeTruthy();
-    get.mockResolvedValue({ data: payload({ current: "1.5.0" }) });
+    releaseView = payload({ current: "1.5.0" });
     expect(
       await screen.findByText("已更新到 v1.5.0，即将刷新页面…", undefined, { timeout: 4000 }),
     ).toBeTruthy();
@@ -228,9 +258,7 @@ describe("updates page", () => {
   });
 
   it("rolls back to an older release with a git-specific note", async () => {
-    vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({ current: "1.5.0", deployment: "git", update_available: false }),
-    });
+    mockGet(payload({ current: "1.5.0", deployment: "git", update_available: false }));
     mount("/dashboard/updates/v1.4.0");
     fireEvent.click(await screen.findByRole("button", { name: "回滚到 v1.4.0" }));
     expect(screen.getByText(/无法读取当前数据库时会自动中止/)).toBeTruthy();
@@ -238,12 +266,12 @@ describe("updates page", () => {
   });
 
   it("falls back to deployment guidance when self-update is unavailable", async () => {
-    vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({
+    mockGet(
+      payload({
         deployment: "docker",
         self_update: { available: false, reason: "程序目录不可写，无法自动更新" },
       }),
-    });
+    );
     mount("/dashboard/updates/v1.4.0");
     expect(await screen.findByText(/程序目录不可写/)).toBeTruthy();
     expect(screen.getByText(/docker compose pull/)).toBeTruthy();
@@ -252,9 +280,7 @@ describe("updates page", () => {
   });
 
   it("tests every source or one in the drawer and switches the download source", async () => {
-    vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({ mirrors: ["https://ghfast.top/", "https://gh-proxy.com/"], mirror: "" }),
-    });
+    mockGet(payload({ mirrors: ["https://ghfast.top/", "https://gh-proxy.com/"], mirror: "" }));
     const all = [
       { mirror: "https://ghfast.top/", ok: true, latency_ms: 120, speed: 1536 },
       { mirror: "", ok: true, latency_ms: 900, speed: 80 },
@@ -301,13 +327,13 @@ describe("updates page", () => {
   });
 
   it("fills, uses and remembers the custom download source", async () => {
-    vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({
+    mockGet(
+      payload({
         mirrors: ["https://ghfast.top/"],
         mirror: "",
         mirror_custom: "https://saved.example/",
       }),
-    });
+    );
     const post = vi.spyOn(api, "post").mockResolvedValue({ data: {} });
     mount();
     fireEvent.click(await screen.findByRole("button", { name: /^下载源/ }));
@@ -324,8 +350,8 @@ describe("updates page", () => {
   });
 
   it("shows the failure reason from the job", async () => {
-    vi.spyOn(api, "get").mockResolvedValue({
-      data: payload({
+    mockGet(
+      payload({
         job: {
           status: "failed",
           step: "verify",
@@ -333,7 +359,7 @@ describe("updates page", () => {
           message: "发布包校验失败，已放弃更新",
         },
       }),
-    });
+    );
     mount();
     expect(await screen.findByText("更新未完成：发布包校验失败，已放弃更新")).toBeTruthy();
   });
@@ -343,7 +369,12 @@ describe("update badge", () => {
   it("flags the navigation entry when a newer release exists", async () => {
     useSession.setState({ status: "authenticated", csrf: "synthetic" });
     vi.spyOn(api, "get").mockImplementation(async (path) => ({
-      data: path === "/update" ? payload() : { degraded: false, archives: [], backups: [] },
+      data:
+        path === "/update"
+          ? payload()
+          : path === "/client-versions"
+            ? clientVersionsPayload()
+            : { degraded: false, archives: [], backups: [] },
     }));
     render(
       <MemoryRouter initialEntries={["/dashboard/storage"]}>

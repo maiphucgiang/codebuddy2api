@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 
-from app import auth_oauth
+from app import auth_oauth, client_profiles, client_versions
 import converter
 from tests.admin_session import direct_request
 
@@ -36,7 +36,7 @@ class LoginTests(unittest.TestCase):
         self.requests = []
         self.polls = 0
 
-    def manager(self, domain="www.codebuddy.cn", uid="u1", timeout=600):
+    def manager(self, domain="www.codebuddy.cn", uid="u1", timeout=600, user_agent=auth_oauth.DEFAULT_UA):
         def upstream(request):
             self.requests.append(request)
             self.assertEqual(request.url.host, domain)
@@ -61,12 +61,37 @@ class LoginTests(unittest.TestCase):
             return httpx.Response(200, json={"code": 0, "data": {"uid": uid, "nickname": "测试账号"}})
 
         return auth_oauth.OAuthManager(
-            http_factory=lambda: httpx.Client(transport=httpx.MockTransport(upstream)), timeout_s=timeout)
+            http_factory=lambda: httpx.Client(transport=httpx.MockTransport(upstream)), timeout_s=timeout,
+            user_agent=user_agent)
 
     def assert_no_tokens_printed(self):
         output = self.stdout.getvalue() + self.stderr.getvalue()
         self.assertNotIn("private-access-token", output)
         self.assertNotIn("private-refresh-token", output)
+
+    def test_login_command_uses_local_client_version_override(self):
+        self.addCleanup(client_versions.configure)
+        for site, domain, profile, version in (
+            ("cn", "www.codebuddy.cn", "cn-cli", "2.199.9"),
+            ("intl", "www.workbuddy.ai", "intl-cli", "2.199.8"),
+        ):
+            with self.subTest(site=site):
+                override = self.directory / client_versions.OVERRIDE_FILENAME
+                override.write_text(json.dumps({"schema": 1, "clients": {
+                    profile: {"cli_version": version}}}), encoding="utf-8")
+                self.requests.clear()
+                self.polls = 0
+                manager = self.manager(domain, user_agent=client_profiles.cli_user_agent)
+                with patch.object(converter, "_OAUTH", manager), \
+                        patch("sys.argv", ["converter.py", "login", "--site", site, "--no-browser"]), \
+                        patch("converter.run_server") as server, patch("converter.threading.Thread") as thread:
+                    self.assertEqual(converter.main(), 0)
+                server.assert_not_called()
+                thread.assert_not_called()
+                self.assertGreaterEqual(len(self.requests), 2)
+                for request in self.requests:
+                    self.assertEqual(request.headers["user-agent"],
+                                     f"CLI/{version} CodeBuddy/{version}")
 
     def test_login_command_polls_saves_and_does_not_start_server(self):
         pool = converter.CredentialPool(scan=True)

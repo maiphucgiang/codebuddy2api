@@ -4,6 +4,7 @@
 !.dockerignore
 !requirements.txt
 !VERSION
+!client_versions.json
 !converter.py
 !app/*.py
 !app/adapters/*.py

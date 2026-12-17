@@ -36,6 +36,12 @@ curl http://127.0.0.1:8787/v1/models \
 
 OpenAI 响应使用 `error.type` 和 `error.code`；Anthropic 使用 `authentication_error`、`permission_error` 或 `rate_limit_error`。没有任何密钥且 `OPEN_NOAUTH=false` 时返回 `api_key_required`；显式开启匿名模式后，缺失或占位 token 都会放行，同时开放 billing。
 
+## 客户端版本
+
+身份头使用仓库根目录跟踪的 `client_versions.json`。其中包含四个独立画像：`cn-cli` 与 `intl-cli` 使用 `cli_version`，`cn-work` 与 `intl-work` 使用 `client_version` 和 `cli_version`。版本号必须是纯数字点分字符串（如 `2.191.1`），预发布或非数字段会被拒绝。数据目录中的本地覆盖文件（`auth/client_versions.local.json`，Docker 中为 `/data/auth/client_versions.local.json`）可以只包含部分客户端或字段，在跨进程锁（`.client-version-override.lock`）下原子写入，并在版本更新与重启后保留；读取和写入时会检测磁盘变化，修复或删除坏文件后无需重启即可恢复；同步不会修改仓库内的跟踪文件。
+
+WebUI「版本更新」页与 `GET /admin/client-versions` 会把每个画像与 `https://raw.githubusercontent.com/maiphucgiang/codebuddy2api/main/client_versions.json` 比较，来源在启动后、每 6 小时及手动检查时获取。配置了 `update_mirror`（包括选中的自定义镜像）时，检查优先请求镜像前缀，失败再回退直连。版本字段按数字比较：远端字段更新时设置 `update_available`（用于徽标和提醒），远端较旧或发生变化时标记为 `different`。点击「同步」会重新获取最新 main 配置，只把该画像写入本地覆盖，把匹配账号标记为目录待刷新并重新排队，请求头、User-Agent 与目录缓存键立即生效，无需重启。独立运行 `converter.py login` 时会先加载数据目录中的本地覆盖，使 OAuth 的 CLI User-Agent 跟随已同步版本。接口：`GET /admin/client-versions`、`POST /admin/client-versions/check`、`POST /admin/client-versions/sync`（`{"client": "cn-cli"}`）。
+
 ## Codex CLI
 
 将以下内容合并进 `~/.codex/config.toml`，不要覆盖已有配置。可直接复制的版本见 [`examples/codex-codebuddy.example.toml`](../examples/codex-codebuddy.example.toml)：

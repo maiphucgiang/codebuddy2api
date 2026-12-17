@@ -115,7 +115,7 @@ from app.site_routing import (INTERNATIONAL, PROFILE_ENDPOINTS, site_for_headers
 from app import dsml, hy4_markup, mcp_server, server_tools, web_fetch, web_search
 from app import media_generation, media_store, embeddings, rerank, miora, miora_video
 from app.inbound_limits import anthropic_path
-from app.client_profiles import (CLI_VERSION, CLI_USER_AGENT, credential_headers, credential_refresh_headers,
+from app.client_profiles import (cli_user_agent, credential_headers, credential_refresh_headers,
                                  catalog_cache_key, account_key, canonical_uid, enterprise_id_of,
                                  is_enterprise_account)
 try:
@@ -130,8 +130,6 @@ except ImportError:  # Disable credit maintenance when its module is unavailable
 APP_VERSION = Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
 BACKEND = "https://copilot.tencent.com"
 DEFAULT_DOMAIN = "www.codebuddy.cn"
-CBC_VERSION = CLI_VERSION
-USER_AGENT = CLI_USER_AGENT
 
 _STREAM_MODES = ("compatible", "realtime")
 _REQUEST_POLICY_KEY = object()  # Process-local object key; never serializable or client injectable.
@@ -3090,7 +3088,7 @@ CONFIG.setdefault("model_route_aliases", {
 })
 
 # In-memory OAuth sessions do not survive restarts.
-_OAUTH = auth_oauth.OAuthManager(user_agent=USER_AGENT)
+_OAUTH = auth_oauth.OAuthManager(user_agent=cli_user_agent)
 
 
 # ---------------------------------------------------------------------------
@@ -8084,6 +8082,8 @@ def main():
         except (OSError, ValueError) as error:
             ap.error(str(error))
     if args.command == "login":
+        from app import client_versions
+        client_versions.configure(override_path=managed_auth_dir() / client_versions.OVERRIDE_FILENAME)
         _persist_cli_language(args.lang)
         return login(site=args.site, open_browser=not args.no_browser)
 
@@ -8156,6 +8156,9 @@ def main():
                          daemon=True, name="cred-housekeeper").start()
     if (updater := CONFIG.get("updater")) is not None:
         threading.Thread(target=updater.check_loop, daemon=True, name="update-check").start()
+    if (client_versions := CONFIG.get("client_versions")) is not None:
+        threading.Thread(target=client_versions.check_loop, daemon=True,
+                         name="client-version-check").start()
     if (backups := CONFIG.get("backups")) is not None:
         threading.Thread(target=backups.loop, daemon=True, name="config-backup").start()
 

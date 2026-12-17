@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NavLink, Navigate, Outlet, Route, Routes, useLocation } from "react-router";
 import { api, establishSession, errorMessage, list, object, useSession } from "./api";
 import { ErrorNotice, Icon } from "./components";
@@ -11,6 +11,7 @@ import { Media } from "./pages/Media";
 import { Settings } from "./pages/Settings";
 import { Storage } from "./pages/Storage";
 import { Updates } from "./pages/Updates";
+import { CLIENT_VERSIONS_UPDATE_EVENT } from "./ClientVersions";
 import { Appearance, LanguageToggle } from "./appearance";
 import s from "./ui.module.scss";
 import { LanguageProvider, chooseLanguage, serverPreference, useT } from "./i18n";
@@ -56,14 +57,39 @@ function Shell() {
   const [bootstrapDismissed, setBootstrapDismissed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [releaseUpdateAvailable, setReleaseUpdateAvailable] = useState(false);
+  const [clientUpdateAvailable, setClientUpdateAvailable] = useState(false);
+  const clientNoticeVersion = useRef(0);
   useEffect(() => {
-    // Cached server-side; the gateway checks releases in the background.
+    let active = true;
+    const onClientVersions = (event: Event) => {
+      if (!active) return;
+      clientNoticeVersion.current += 1;
+      setClientUpdateAvailable((event as CustomEvent<boolean>).detail === true);
+    };
+    window.addEventListener(CLIENT_VERSIONS_UPDATE_EVENT, onClientVersions);
+    const requestVersion = clientNoticeVersion.current;
+    // Cached server-side; the gateway checks releases and client versions in the background.
     void api
       .get<unknown>("/update")
-      .then((response) => setUpdateAvailable(object(response.data).update_available === true))
+      .then((response) => {
+        if (active && object(response.data).update_available === true)
+          setReleaseUpdateAvailable(true);
+      })
       .catch(() => undefined);
+    void api
+      .get<unknown>("/client-versions")
+      .then((response) => {
+        if (!active || clientNoticeVersion.current !== requestVersion) return;
+        setClientUpdateAvailable(object(response.data).update_available === true);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      window.removeEventListener(CLIENT_VERSIONS_UPDATE_EVENT, onClientVersions);
+    };
   }, []);
+  const updateAvailable = releaseUpdateAvailable || clientUpdateAvailable;
   const [collapsed, setCollapsed] = useState(() => {
     try {
       return localStorage.getItem("codebuddy.sidebar.collapsed") === "true";

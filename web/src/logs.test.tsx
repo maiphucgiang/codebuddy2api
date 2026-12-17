@@ -34,6 +34,7 @@ beforeEach(() => {
     refreshing: false,
     error: null,
     reload: vi.fn(),
+    setData: vi.fn(),
   });
 });
 
@@ -65,6 +66,7 @@ describe("runtime event labels", () => {
       refreshing: false,
       error: null,
       reload: vi.fn(),
+      setData: vi.fn(),
     });
     render(<Logs />);
     fireEvent.click(screen.getByRole("tab", { name: "运行事件" }));
@@ -110,6 +112,7 @@ describe("request API keys", () => {
       refreshing: false,
       error: null,
       reload: vi.fn(),
+      setData: vi.fn(),
     });
     render(<Logs />);
     expect((await screen.findAllByText("CI key")).length).toBeGreaterThan(0);
@@ -159,6 +162,7 @@ describe("credit changes tab", () => {
       refreshing: false,
       error: null,
       reload: vi.fn(),
+      setData: vi.fn(),
     });
     render(<Logs />);
     await act(async () => fireEvent.click(screen.getByRole("tab", { name: "积分变动" })));
@@ -317,6 +321,7 @@ describe("gateway web tool calls", () => {
       refreshing: false,
       error: null,
       reload: vi.fn(),
+      setData: vi.fn(),
     });
     render(<Logs />);
     const row = (id: string) => screen.getByText(id).closest("tr")!;
@@ -343,6 +348,7 @@ describe("gateway web tool calls", () => {
       refreshing: false,
       error: null,
       reload: vi.fn(),
+      setData: vi.fn(),
     });
     render(<Logs />);
     expect(screen.getByTitle("web-search").textContent).toBe("联网搜索");
@@ -425,6 +431,7 @@ it("shows the persisted daily Buddy warning from event details", () => {
     refreshing: false,
     error: null,
     reload: vi.fn(),
+    setData: vi.fn(),
   });
   render(<Logs />);
   fireEvent.click(screen.getByRole("tab", { name: "运行事件" }));

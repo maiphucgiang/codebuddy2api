@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import converter
-from app import runtime_management
+from app import client_profiles, client_versions, runtime_management
 from app.control_store import ControlStore
 from app.settings import resolve_settings
 
@@ -88,6 +88,15 @@ class EnvironmentConfigTests(unittest.TestCase):
                     {'CODEBUDDY2API_PORT': '0'}, {'CODEBUDDY2API_PORT': '65536'}, {'CODEBUDDY2API_PORT': 'bad'}):
             with self.subTest(env=env), self.assertRaises(ValueError):
                 self.start(env)
+
+    def test_client_versions_override_lives_in_data_directory(self):
+        self.addCleanup(client_versions.configure)
+        _, _, config = self.start()
+        service = config["client_versions"]
+        self.assertEqual(service.store.override_path, self.auth / "client_versions.local.json")
+        service.store.update_client("cn-cli", {"cli_version": "2.192.0"})
+        self.assertTrue((self.auth / "client_versions.local.json").is_file())
+        self.assertEqual(client_profiles.identity_headers("cn-cli")["X-IDE-Version"], "2.192.0")
 
     def test_environment_public_binding_without_key_starts_with_blank_key_unset(self):
         server, _, config = self.start({'CODEBUDDY2API_BIND': '0.0.0.0', 'CODEBUDDY2API_KEY': ''})

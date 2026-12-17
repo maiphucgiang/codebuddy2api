@@ -100,6 +100,8 @@ The page shows downloaded bytes, the current step and overall progress live; aft
 
 API: `GET /admin/update`, `POST /admin/update/check`, `POST /admin/update/install` (`{"tag": "v<version>"}`), `POST /admin/update/mirror` (`{"mirror": "<prefix or empty>", "custom": "<optional custom slot>"}`), `POST /admin/update/mirrors/test` (optional `{"mirror": "<prefix or empty>"}` tests one source).
 
+The same page contains a separate **Client versions** panel for the domestic/international CLI and WorkBuddy profiles. Each row shows the current and remote versions with its own badge (update available, up to date, different or not checked) and **Sync** button; **Check client versions** refreshes from GitHub, reusing the selected download mirror before direct, and each check or sync reports the result as a notice. Only one profile is written per sync, and request headers update immediately. A newer client version also flags the sidebar **Updates** entry alongside release updates. API: `GET /admin/client-versions`, `POST /admin/client-versions/check`, `POST /admin/client-versions/sync` (`{"client": "<id>"}`); see [client versions](clients.md#client-versions).
+
 ## Interface behavior
 
 The sidebar remembers its icon-only mode. Drawers lock background scrolling, close on backdrop clicks or Esc, and restore focus; saves, imports and deletions prevent accidental dismissal while pending. Details use labeled fields and status groups with folded raw diagnostics. Glass surfaces fall back to solid colors when transparency is reduced or blur is unsupported.
@@ -126,6 +128,8 @@ Data defaults to `auth/`, or `/data/auth` inside Docker. Local installs can set 
 | `control.sqlite3` | Settings, scrypt password hashes, standard-key plaintext, admin-key hashes and restrictions, model rules, sessions, cooldowns, credit/reward state, usage and catalogs |
 | `logs.sqlite3` | Request details and independent aggregate statistics |
 | `media/` + `media.sqlite3` | Generated media files and their metadata; kept for the retention period and never included in configuration backups |
+| `client_versions.local.json` | Optional local client-version override written by sync; survives releases and restarts |
+| `.client-version-override.lock` | Cross-process lock serializing client-version override updates across workers |
 
 Auditing defaults to 30-day detail retention and a 256 MiB logical detail budget, **not a hard limit on database or directory disk usage**. Detail cleanup and eviction preserve aggregates. SQLite failure diagnostics have a separate budget, defaulting to 8192 bytes. Existing text logs are retained, not backfilled as precise statistics.
 
