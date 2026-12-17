@@ -289,6 +289,23 @@ describe("client versions panel", () => {
   });
 });
 
+function noClientUpdates() {
+  return clientVersionsPayload({
+    update_available: false,
+    clients: clientVersionsPayload().clients.map((row) => {
+      const local = { ...row.local };
+      return {
+        ...row,
+        local,
+        remote: { ...local },
+        update_available: false,
+        different: false,
+        status: "current",
+      };
+    }),
+  });
+}
+
 describe("client versions navigation badge", () => {
   it("flags Updates when a client version update is available without a release update", async () => {
     useSession.setState({ status: "authenticated", csrf: "synthetic" });
@@ -317,5 +334,60 @@ describe("client versions navigation badge", () => {
       </MemoryRouter>,
     );
     expect(await screen.findByRole("link", { name: "版本更新 · 有可用更新" })).toBeTruthy();
+  });
+
+  it("updates and clears the sidebar reminder after check and sync results change", async () => {
+    useSession.setState({ status: "authenticated", csrf: "synthetic" });
+    let view = noClientUpdates();
+    vi.spyOn(api, "get").mockImplementation(async (path) => ({
+      data:
+        path === "/update"
+          ? {
+              current: "1.5.0",
+              repository: "https://github.com/maiphucgiang/codebuddy2api",
+              deployment: "archive",
+              self_update: { available: true, reason: null },
+              checked_at: 1792497600,
+              error: null,
+              latest: "1.5.0",
+              update_available: false,
+              releases: [],
+              job: { status: "idle" },
+            }
+          : path === "/client-versions"
+            ? view
+            : { degraded: false, archives: [], backups: [] },
+    }));
+    const post = vi.spyOn(api, "post").mockImplementation(async (path) => {
+      if (path === "/client-versions/check") {
+        view = clientVersionsPayload();
+        return { data: view };
+      }
+      if (path === "/client-versions/sync") {
+        view = noClientUpdates();
+        return { data: view };
+      }
+      throw new Error(`unexpected POST ${path}`);
+    });
+    render(
+      <MemoryRouter initialEntries={["/dashboard/updates"]}>
+        <AppRoutes />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("link", { name: "版本更新" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "版本更新 · 有可用更新" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "检查客户端版本" }));
+    await waitFor(() =>
+      expect(screen.getByRole("link", { name: "版本更新 · 有可用更新" })).toBeTruthy(),
+    );
+    expect(post).toHaveBeenCalledWith("/client-versions/check");
+    const syncButton = await screen.findByRole("button", { name: "同步 国内 CodeBuddy CLI" });
+    await waitFor(() => expect(syncButton).toHaveProperty("disabled", false));
+    fireEvent.click(syncButton);
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith("/client-versions/sync", { client: "cn-cli" }),
+    );
+    await waitFor(() => expect(screen.getByRole("link", { name: "版本更新" })).toBeTruthy());
+    expect(screen.queryByRole("link", { name: "版本更新 · 有可用更新" })).toBeNull();
   });
 });

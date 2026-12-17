@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, errorMessage, list, number, object, text, useResource } from "./api";
 import { Badge, ErrorNotice, Panel, RefreshIcon } from "./components";
 import { useT } from "./i18n";
@@ -25,6 +25,14 @@ export type ClientVersionsState = {
   updateAvailable: boolean;
   clients: ClientVersionRow[];
 };
+
+export const CLIENT_VERSIONS_UPDATE_EVENT = "codebuddy2api:client-versions-update";
+
+export function notifyClientVersionsUpdate(updateAvailable: boolean) {
+  window.dispatchEvent(
+    new CustomEvent(CLIENT_VERSIONS_UPDATE_EVENT, { detail: updateAvailable === true }),
+  );
+}
 
 const CLIENT_LABELS: Record<string, string> = {
   "cn-cli": "clientVersions.client.cn-cli",
@@ -166,7 +174,12 @@ export function ClientVersionsPanel() {
   const [syncing, setSyncing] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const d = resource.data;
+  const available = d?.updateAvailable;
   const busy = checking || syncing !== null;
+
+  useEffect(() => {
+    if (available !== undefined) notifyClientVersionsUpdate(available);
+  }, [available]);
 
   const check = () => {
     if (busy) return;
@@ -175,7 +188,9 @@ export function ClientVersionsPanel() {
     void api
       .post<unknown>("/client-versions/check")
       .then((response) => {
-        notifyCheck(normalizeClientVersions(response.data), t);
+        const result = normalizeClientVersions(response.data);
+        notifyClientVersionsUpdate(result.updateAvailable);
+        notifyCheck(result, t);
         resource.reload();
       })
       .catch((err: unknown) => {
@@ -200,6 +215,7 @@ export function ClientVersionsPanel() {
       .post<unknown>("/client-versions/sync", { client: row.id })
       .then((response) => {
         const result = normalizeClientVersions(response.data);
+        notifyClientVersionsUpdate(result.updateAvailable);
         const updated = result.clients.find((item) => item.id === row.id) ?? row;
         notify({
           key: "client-version-sync",
