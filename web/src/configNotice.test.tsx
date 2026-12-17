@@ -22,6 +22,7 @@ function payload(configNotice?: Record<string, unknown>) {
       ...(configNotice ? { config_notice: configNotice } : {}),
     },
     reload: vi.fn(),
+    setData: vi.fn(),
     loading: false,
     refreshing: false,
     error: null,

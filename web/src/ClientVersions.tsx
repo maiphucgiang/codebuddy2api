@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage, list, number, object, text, useResource } from "./api";
 import { Badge, ErrorNotice, Panel, RefreshIcon } from "./components";
-import { useT } from "./i18n";
+import { useLang, useT } from "./i18n";
 import { notify } from "./toast";
 import s from "./ui.module.scss";
 
@@ -96,10 +96,12 @@ function formatVersions(id: string, fields: VersionFields): string {
   return `WorkBuddy ${fields.client_version ?? "—"} · CLI ${fields.cli_version ?? "—"}`;
 }
 
-function formatDate(value: number | null): string {
+function formatDate(value: number | null, lang: string): string {
   if (value === null) return "";
   const parsed = new Date(value * 1000);
-  return Number.isNaN(parsed.valueOf()) ? "" : parsed.toLocaleString("zh-CN");
+  return Number.isNaN(parsed.valueOf())
+    ? ""
+    : parsed.toLocaleString(lang === "en" ? "en-US" : "zh-CN");
 }
 
 function rowBadge(
@@ -168,6 +170,7 @@ function notifyCheck(result: ClientVersionsState, t: Translate) {
 }
 
 export function ClientVersionsPanel() {
+  const lang = useLang();
   const t = useT();
   const resource = useResource("/client-versions", normalizeClientVersions);
   const [checking, setChecking] = useState(false);
@@ -191,7 +194,7 @@ export function ClientVersionsPanel() {
         const result = normalizeClientVersions(response.data);
         notifyClientVersionsUpdate(result.updateAvailable);
         notifyCheck(result, t);
-        resource.reload();
+        resource.setData(result);
       })
       .catch((err: unknown) => {
         const message = errorMessage(err);
@@ -227,7 +230,7 @@ export function ClientVersionsPanel() {
             </span>
           ),
         });
-        resource.reload();
+        resource.setData(result);
       })
       .catch((err: unknown) => {
         const message = errorMessage(err);
@@ -247,7 +250,7 @@ export function ClientVersionsPanel() {
       title={t("clientVersions.title")}
       hint={
         d?.checkedAt
-          ? `${t("updates.checkedAt")} ${formatDate(d.checkedAt)}`
+          ? `${t("updates.checkedAt")} ${formatDate(d.checkedAt, lang)}`
           : t("clientVersions.autoCheck")
       }
       action={

@@ -14,6 +14,7 @@ it("submits every parsed refresh token for the chosen endpoint", async () => {
   vi.mocked(useResource).mockReturnValue({
     data: [],
     reload: vi.fn(),
+    setData: vi.fn(),
     loading: false,
     refreshing: false,
     error: null,

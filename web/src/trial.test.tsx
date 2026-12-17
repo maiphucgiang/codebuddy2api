@@ -40,6 +40,7 @@ it("only opens a confirmation drawer for supported accounts and sends no claim o
     refreshing: false,
     error: null,
     reload: vi.fn(),
+    setData: vi.fn(),
   });
   const post = vi.spyOn(api, "post");
   render(<Credentials />);

@@ -67,6 +67,7 @@ function mockResources(overrides: { summary?: object; tasks?: object } = {}) {
         refreshing: false,
         error: null,
         reload: vi.fn(),
+        setData: vi.fn(),
       };
     if (path.startsWith("/media/assets"))
       return { data: assets, loading: false, refreshing: false, error: null, reload: vi.fn() };
@@ -77,6 +78,7 @@ function mockResources(overrides: { summary?: object; tasks?: object } = {}) {
         refreshing: false,
         error: null,
         reload: vi.fn(),
+        setData: vi.fn(),
       };
     return {
       data: { items: [], has_more: false, next_cursor: null },
@@ -84,6 +86,7 @@ function mockResources(overrides: { summary?: object; tasks?: object } = {}) {
       refreshing: false,
       error: null,
       reload: vi.fn(),
+      setData: vi.fn(),
     };
   }) as unknown as typeof useResource);
 }
