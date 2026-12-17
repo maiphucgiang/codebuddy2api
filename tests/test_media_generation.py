@@ -464,7 +464,8 @@ class StoreTests(unittest.TestCase):
         columns = {row[1] for row in reopened._db.execute("PRAGMA table_info(tasks)").fetchall()}
         self.assertIn("api_key", columns)
         self.assertIsNone(reopened.create_task("legacy", "acct", "cn-cli", "m")["api_key"])
-        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0],
+                         media_store.SCHEMA_VERSION)
 
 
 class MediaRoutingTests(fixtures.RegionRoutingTests):

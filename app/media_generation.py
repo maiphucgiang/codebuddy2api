@@ -48,10 +48,14 @@ _STATIC_MEDIA_MODELS = frozenset(model for _, models in _KIND_SOURCES for model 
 class MediaUpstreamError(Exception):
     """An upstream reply envelope reported a non-zero business code."""
 
-    def __init__(self, code, message: str):
+    def __init__(self, code, message: str, *, error_code=None, retryable=None,
+                 retry_after_seconds=None):
         super().__init__(f"上游媒体接口返回错误 {code}: {message}")
         self.upstream_code = code
         self.message = message
+        self.error_code = error_code
+        self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
 
 
 def model_kinds(model) -> tuple:
@@ -193,7 +197,16 @@ def check_envelope(payload) -> None:
         message = payload.get("msg") or payload.get("message") or ""
         if not isinstance(message, str):
             message = str(message)
-        raise MediaUpstreamError(payload.get("code"), message.strip()[:500] or "上游媒体接口错误")
+        retry_after = payload.get("retry_after_seconds")
+        if isinstance(retry_after, bool) or not isinstance(retry_after, (int, float)):
+            retry_after = None
+        retryable = payload.get("retryable")
+        if not isinstance(retryable, bool):
+            retryable = None
+        error_code = payload.get("error_code")
+        raise MediaUpstreamError(
+            payload.get("code"), message.strip()[:500] or "上游媒体接口错误",
+            error_code=error_code, retryable=retryable, retry_after_seconds=retry_after)
 
 
 def _data_field(payload: dict):
