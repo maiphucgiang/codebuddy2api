@@ -10,9 +10,12 @@ def main():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     if project["version"] != (ROOT / "VERSION").read_text().strip():
         raise SystemExit("pyproject.toml version must match VERSION")
-    subprocess.run(["uv", "export", "--locked", "--no-dev", "--no-emit-project",
-                    "--format", "requirements-txt", "--output-file", "requirements.txt"],
-                   cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    for output, options in (
+        ("requirements.txt", ["--no-dev", "--no-emit-project"]),
+        ("requirements-typecheck.txt", ["--only-group", "typecheck"]),
+    ):
+        subprocess.run(["uv", "export", "--locked", *options, "--format", "requirements-txt",
+                        "--output-file", output], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
 
 
 if __name__ == "__main__":

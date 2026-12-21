@@ -12,6 +12,21 @@ dependencies = [
     "uvicorn[standard]>=0.52.4",
 ]
 
+[dependency-groups]
+typecheck = ["basedpyright==1.39.9"]
+
 [tool.uv]
 # Run from source, without building/installing the gateway as a Python package.
 package = false
+
+[tool.basedpyright]
+include = ["converter.py", "app", "tests", "preview", "scripts", "benchmarks"]
+pythonVersion = "3.12"
+pythonPlatform = "Linux"
+typeCheckingMode = "standard"
+reportConstantRedefinition = "error"
+reportUnusedExpression = "error"
+reportUnusedImport = "warning"
+reportImportCycles = "warning"
+reportUnreachable = "warning"
+failOnWarnings = false

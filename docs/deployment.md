@@ -135,7 +135,7 @@ All runtime logs use `logs.sqlite3`; legacy `--log` / `CODEBUDDY2API_LOG` settin
 Startup upgrades control schema v2 to v3 and migrates the legacy default key. Older versions cannot read the v3 control database; downgrade requires restoring a pre-upgrade backup while stopped, not merely old code reading stale JSON. Never overwrite new claims, dispatches or session revocations with an outdated backup.
 ## Dependency locks
 
-`pyproject.toml` owns direct dependencies; `uv.lock` pins all resolved versions. The hash-locked `requirements.txt` is the generated pip input for Docker and CI:
+`pyproject.toml` owns direct dependencies and `uv.lock` pins resolved versions. Export `requirements.txt` for the gateway and `requirements-typecheck.txt` for the optional `typecheck` group. Both files pin hashes.
 
 ```bash
 uv lock
@@ -143,6 +143,8 @@ python3 scripts/export_requirements.py
 ```
 
 Use `uv add`/`uv remove` for intentional dependency changes, then export and review the lock. Normal startup uses `--locked` and never upgrades packages. Metadata stays at the current `VERSION`; releases must update both version fields. Pip/Docker still require matching hashes and binary wheels; do not disable these checks.
+
+Run `uv run --locked --no-build --group typecheck basedpyright` before committing Python changes. The local check removes resolved diagnostics from `.basedpyright/baseline.json`. Commit those removals with the fix. CI checks the baseline without rewriting it and rejects new errors or stale entries. Do not run `--writebaseline` to suppress new errors.
 
 Docker's build frontend, Node and Python images are pinned by multi-platform digest. When refreshing them, retain `linux/amd64` and `linux/arm64` support and verify the build. Locks prevent drift, not future vulnerabilities; security updates still require reviewed refreshes.
 

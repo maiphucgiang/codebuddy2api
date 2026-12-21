@@ -138,7 +138,7 @@ SQLite 状态读取或校验失败会阻止启动，不删除会话、不回退�
 
 ## 依赖锁定
 
-`pyproject.toml` 声明直接依赖；`uv.lock` 锁定全部解析版本。带哈希的 `requirements.txt` 是供 pip、Docker 与 CI 使用的生成文件：
+`pyproject.toml` 声明直接依赖，`uv.lock` 锁定解析版本。以下命令分别导出网关依赖 `requirements.txt` 和可选的 `typecheck` 组依赖 `requirements-typecheck.txt`，两个文件都包含哈希。
 
 ```bash
 uv lock
@@ -146,6 +146,8 @@ python3 scripts/export_requirements.py
 ```
 
 有意调整依赖时使用 `uv add`/`uv remove`，然后导出并核对锁定文件。日常启动使用 `--locked`，不会升级任何包。元数据与当前 `VERSION` 保持一致；发版必须同时更新两处版本字段。pip/Docker 仍要求哈希匹配与二进制 wheel，不要关闭这些校验。
+
+提交 Python 改动前，运行 `uv run --locked --no-build --group typecheck basedpyright`。本地检查会从 `.basedpyright/baseline.json` 移除已经解决的诊断，请把这些删减和修复一起提交。CI 只读检查基线，新增错误或过期条目都会导致检查失败。不要用 `--writebaseline` 隐藏新增错误。
 
 Docker 构建所用的前端、Node 与 Python 镜像均按多平台摘要锁定。刷新它们时保留 `linux/amd64` 与 `linux/arm64` 支持并验证构建。锁定只能防止漂移，不能免疫未来漏洞；安全更新仍需评审后刷新。
 
