@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -3763,7 +3763,7 @@ def _in_region(profile: str, region: str | None) -> bool:
     return region is None or profile_region(profile) == region
 
 
-def _configured_profiles(region: str | None, policy=None) -> set[str]:
+def _configured_profiles(region: str | None, policy=None) -> Set[str]:
     """Return enabled profiles in a region, cached until the pool or policy revision moves."""
     pool = CONFIG.get("cred_pool")
     if pool is not None:
