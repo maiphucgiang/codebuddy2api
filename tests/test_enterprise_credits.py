@@ -150,6 +150,12 @@ class EnterprisePayloadTests(TestCase):
         usage = parse_enterprise_usage({"data": {"limitNum": 10}})
         self.assertEqual(usage["used"], 0.0)
 
+    def test_invalid_used_is_not_treated_as_zero(self):
+        for value in ("invalid", "NaN", "Infinity", "-Infinity"):
+            with self.subTest(value=value):
+                usage = parse_enterprise_usage({"data": {"limitNum": 10, "credit": value}})
+                self.assertIsNone(usage)
+
 
 class EnterpriseFetchTests(TestCase):
     """The enterprise endpoint replaces the personal package list for tenants."""

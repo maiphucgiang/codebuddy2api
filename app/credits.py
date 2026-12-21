@@ -266,6 +266,19 @@ def _first_number(item: dict, fields) -> float | None:
     return None
 
 
+def _first_present_number(item: dict, fields) -> tuple[bool, float | None]:
+    for f in fields:
+        raw = item.get(f)
+        if raw is None or raw == "":
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return True, None
+        return True, value if math.isfinite(value) else None
+    return False, None
+
+
 def _parse_ts(value) -> float | None:
     """Convert epoch seconds, milliseconds or formatted timestamps to epoch seconds."""
     if value is None or value == "":
@@ -491,8 +504,10 @@ def parse_enterprise_usage(payload: dict) -> dict | None:
         limit = _first_number(candidate, _ENTERPRISE_LIMIT_FIELDS)
         if limit is None or not math.isfinite(limit):
             continue
-        used = _first_number(candidate, _ENTERPRISE_USED_FIELDS)
-        used = max(used, 0.0) if used is not None and math.isfinite(used) else 0.0
+        used_present, used = _first_present_number(candidate, _ENTERPRISE_USED_FIELDS)
+        if used_present and used is None:
+            return None
+        used = max(used if used is not None else 0.0, 0.0)
         return {"limit": limit, "used": used,
                 "reset_at": _first_ts(candidate, _ENTERPRISE_RESET_FIELDS)}
     return None
@@ -949,7 +964,13 @@ def fetch_request_usage(access_token: str, days: int = USAGE_MAX_DAYS,
                     raise RuntimeError("用量明细接口返回的明细条目不是对象")
                 date = str(row.get("requestTime") or "")[:10]
                 model = str(row.get("model") or "unknown")
-                credit = float(row.get("credit") or 0)
+                raw_credit = row.get("credit")
+                try:
+                    credit = float(raw_credit or 0)
+                except (TypeError, ValueError):
+                    raise RuntimeError("用量明细接口 credit 数值无效") from None
+                if not math.isfinite(credit):
+                    raise RuntimeError("用量明细接口 credit 数值无效")
                 if not date:
                     continue
                 by_day.setdefault(date, {})

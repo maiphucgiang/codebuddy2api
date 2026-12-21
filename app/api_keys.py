@@ -28,6 +28,8 @@ _EXTERNAL_ID = "admin-external"
 _ANONYMOUS_ID = "anonymous"
 _SELECT_KEYS = ("SELECT id,name,type,secret,secret_hash,prefix,enabled,expires_at,"
                 "ip_allow,rpm,models,created_at,last_used_at,version FROM api_keys")
+_SELECT_KEY_BY_ID = ("SELECT id,name,type,secret,secret_hash,prefix,enabled,expires_at,"
+                    "ip_allow,rpm,models,created_at,last_used_at,version FROM api_keys WHERE id=?")
 api_principal: ContextVar["Principal | None"] = ContextVar("api_principal", default=None)
 
 
@@ -154,7 +156,7 @@ class KeyStore:
             try:
                 if self.control._db.execute(sql, params).rowcount != 1:
                     raise RuntimeError("version_conflict")
-                row = self.control._db.execute(_SELECT_KEYS + " WHERE id=?", (key_id,)).fetchone()
+                row = self.control._db.execute(_SELECT_KEY_BY_ID, (key_id,)).fetchone()
                 result = _row(row)
                 self.control._db.execute("COMMIT")
             except BaseException:

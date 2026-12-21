@@ -600,6 +600,17 @@ def test_fetch_request_usage_rejects_invalid_success_payloads():
     print("✅ test_fetch_request_usage_rejects_invalid_success_payloads")
 
 
+def test_fetch_request_usage_rejects_non_finite_credit():
+    """Reject non-finite credit values before they enter usage aggregates."""
+    token = _jwt("https://www.codebuddy.cn/x")
+    for credit in ("NaN", "Infinity", "-Infinity"):
+        payload = {"data": {"total": 1, "data": [{"requestTime": "2026-01-01 00:00:00",
+                                                     "model": "model", "credit": credit}]}}
+        with TestCase().assertRaisesRegex(RuntimeError, "credit 数值无效"):
+            _with_client(_fake_client([payload]), lambda: credits.fetch_request_usage(token))
+    print("✅ test_fetch_request_usage_rejects_non_finite_credit")
+
+
 def test_fetch_credits_distinguishes_empty_from_missing_structure():
     """Distinguish confirmed zero balances from missing response structure."""
     token = _jwt("https://www.codebuddy.cn/x")
@@ -1131,6 +1142,7 @@ if __name__ == "__main__":
     test_credits_to_usd()
     test_aggregate_credits()
     test_fetch_request_usage_rejects_invalid_success_payloads()
+    test_fetch_request_usage_rejects_non_finite_credit()
     test_fetch_credits_distinguishes_empty_from_missing_structure()
     test_fetch_credits_diagnoses_non_json_response()
     test_fetch_credits_diagnoses_top_level_list()
