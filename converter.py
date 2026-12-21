@@ -5828,19 +5828,19 @@ async def _web_fetch(url: str, prompt: str = "", max_length: int | None = None, 
 MEDIA_IMAGE_TIMEOUT = 180
 MEDIA_VIDEO_SUBMIT_TIMEOUT = 60
 MEDIA_VIDEO_QUERY_TIMEOUT = 30
-MEDIA_MIORA_UPLOAD_TIMEOUT = 120
-MEDIA_MIORA_SUBMIT_TIMEOUT = 60
-MEDIA_MIORA_CANCEL_TIMEOUT = 30
+MEDIA_MIORA_VIDEO_UPLOAD_TIMEOUT = 120
+MEDIA_MIORA_VIDEO_SUBMIT_TIMEOUT = 60
+MEDIA_MIORA_VIDEO_CANCEL_TIMEOUT = 30
 MEDIA_MIORA_CANCEL_RETRY_DELAY = 0.3
 MEDIA_MIORA_VIDEO_TIMEOUT_S = 1200
 MEDIA_DOWNLOAD_TIMEOUT = 120
 MEDIA_CAPABILITY_TIMEOUT = 15
 MEDIA_REFERENCE_TIMEOUT = 30
 MEDIA_REFERENCE_DNS_TIMEOUT = 2.5
-MEDIA_MIORA_UPLOAD_TIMEOUT = 60
-MEDIA_MIORA_SUBMIT_TIMEOUT = 60
+MEDIA_MIORA_IMAGE_UPLOAD_TIMEOUT = 60
+MEDIA_MIORA_IMAGE_SUBMIT_TIMEOUT = 60
 MEDIA_MIORA_POLL_TIMEOUT = 30
-MEDIA_MIORA_CANCEL_TIMEOUT = 10
+MEDIA_MIORA_IMAGE_CANCEL_TIMEOUT = 10
 MEDIA_MIORA_RESPONSE_LIMIT = 1024 * 1024
 MEDIA_CAPABILITY_BODY_LIMIT = 4 * 1024 * 1024
 MEDIA_REFERENCE_MAX_REDIRECTS = 3
@@ -5897,8 +5897,8 @@ MEDIA_IMAGE_GENERATE = _MediaAction("image-generate", "/v2/images/generations", 
 MEDIA_IMAGE_EDIT = _MediaAction("image-edit", "/v2/images/edits", MEDIA_IMAGE_TIMEOUT)
 MEDIA_VIDEO_SUBMIT = _MediaAction("video-submit", "/v2/videos/generations", MEDIA_VIDEO_SUBMIT_TIMEOUT)
 MEDIA_VIDEO_QUERY = _MediaAction("video-query", "/v2/videos/tasks", MEDIA_VIDEO_QUERY_TIMEOUT)
-MEDIA_MIORA_UPLOAD = _MediaAction("miora-upload", miora.UPLOADS_PATH, MEDIA_MIORA_UPLOAD_TIMEOUT)
-MEDIA_MIORA_VIDEO_SUBMIT = _MediaAction("miora-video-submit", miora.TASKS_PATH, MEDIA_MIORA_SUBMIT_TIMEOUT)
+MEDIA_MIORA_UPLOAD = _MediaAction("miora-upload", miora.UPLOADS_PATH, MEDIA_MIORA_VIDEO_UPLOAD_TIMEOUT)
+MEDIA_MIORA_VIDEO_SUBMIT = _MediaAction("miora-video-submit", miora.TASKS_PATH, MEDIA_MIORA_VIDEO_SUBMIT_TIMEOUT)
 MEDIA_MIORA_VIDEO_QUERY = _MediaAction("miora-video-query", miora.TASKS_BATCH_GET_PATH,
                                        MEDIA_VIDEO_QUERY_TIMEOUT)
 _MEDIA_ROUTE_REFUSED = re.compile(r"route config not found|model .{0,80}(?:not found|not supported|not served)", re.I)
@@ -6506,7 +6506,7 @@ async def _miora_put_upload(upload: dict, data: bytes, rid: str) -> None:
     if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
         raise _MioraAttemptFailure(_miora_upstream_error("上传地址无效"))
     try:
-        async with httpx.AsyncClient(timeout=MEDIA_MIORA_UPLOAD_TIMEOUT,
+        async with httpx.AsyncClient(timeout=MEDIA_MIORA_VIDEO_UPLOAD_TIMEOUT,
                                      follow_redirects=False) as client:
             response = await client.request(method, url, headers=headers, content=data)
     except httpx.HTTPError as error:
@@ -6535,7 +6535,7 @@ async def _miora_upload_media(cred, headers: dict, model: str, item: dict, rid: 
 
 async def _miora_cancel_task(task_id: str, cred, headers: dict, model: str, rid: str) -> bool:
     action = _MediaAction("miora-video-cancel", miora.task_cancel_path(task_id),
-                          MEDIA_MIORA_CANCEL_TIMEOUT)
+                          MEDIA_MIORA_VIDEO_CANCEL_TIMEOUT)
     for attempt in range(2):
         try:
             raw = await _miora_post_raw(action, {}, rid, cred=cred, headers=headers, model=model)
@@ -7627,7 +7627,7 @@ async def _miora_upload_reference(headers: dict, data: bytes, mime_type: str, ri
         status, raw, response_headers = await _miora_http(
             "POST", url, headers,
             body={"mime_type": mime_type, "bytes": len(data), "sha256": digest},
-            timeout=MEDIA_MIORA_UPLOAD_TIMEOUT)
+            timeout=MEDIA_MIORA_IMAGE_UPLOAD_TIMEOUT)
     except httpx.HTTPError as error:
         raise _miora_stage_transport_failure(error, replayable=True) from None
     if status != 200:
@@ -7658,7 +7658,7 @@ async def _miora_upload_reference(headers: dict, data: bytes, mime_type: str, ri
     try:
         put_status, _put_raw, _put_headers = await _miora_http(
             method, upload_url, upload["headers"], content=data,
-            timeout=MEDIA_MIORA_UPLOAD_TIMEOUT, attempt_headers=False)
+            timeout=MEDIA_MIORA_IMAGE_UPLOAD_TIMEOUT, attempt_headers=False)
     except httpx.HTTPError as error:
         raise _miora_stage_transport_failure(error, replayable=True) from None
     if not 200 <= put_status < 300:
@@ -7677,7 +7677,7 @@ async def _miora_submit_task(headers: dict, model: str | None, params: dict, rid
     body["params"] = params
     try:
         status, raw, response_headers = await _miora_http(
-            "POST", url, headers, body=body, timeout=MEDIA_MIORA_SUBMIT_TIMEOUT,
+            "POST", url, headers, body=body, timeout=MEDIA_MIORA_IMAGE_SUBMIT_TIMEOUT,
             extra_headers={"Idempotency-Key": idempotency_key})
     except httpx.HTTPError as error:
         raise _miora_stage_transport_failure(error, replayable=True) from None
@@ -7732,7 +7732,7 @@ async def _miora_cancel_image_task(headers: dict, task_id: str, rid: str) -> Non
     url = media_url_for_headers(headers, path)
     try:
         status, _raw, _headers = await _miora_http(
-            "POST", url, headers, body={}, timeout=MEDIA_MIORA_CANCEL_TIMEOUT,
+            "POST", url, headers, body={}, timeout=MEDIA_MIORA_IMAGE_CANCEL_TIMEOUT,
             raw_limit=64 * 1024)
         if status != 200:
             _log(f"[{rid}] Miora 图像任务取消失败 | HTTP {status}")
@@ -7743,7 +7743,7 @@ async def _miora_cancel_image_task(headers: dict, task_id: str, rid: str) -> Non
 async def _miora_try_cancel(headers: dict, task_id: str, rid: str) -> None:
     try:
         await asyncio.wait_for(_miora_cancel_image_task(headers, task_id, rid),
-                               timeout=MEDIA_MIORA_CANCEL_TIMEOUT + 2)
+                               timeout=MEDIA_MIORA_IMAGE_CANCEL_TIMEOUT + 2)
     except (Exception, asyncio.CancelledError):
         pass
 

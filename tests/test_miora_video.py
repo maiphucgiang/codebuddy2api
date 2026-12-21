@@ -684,7 +684,8 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
         if path == "/miora/v1/uploads":
             raw = request.read()
             body = json.loads(raw)
-            self.upload_requests.append({"headers": dict(request.headers), "body": body})
+            self.upload_requests.append({"headers": dict(request.headers), "body": body,
+                                         "timeout": request.extensions["timeout"]["read"]})
             if self.upload_replies:
                 reply = self.upload_replies.pop(0)
                 if isinstance(reply, Exception):
@@ -735,7 +736,8 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
             return httpx.Response(200, json={"code": 0, "data": {"tasks": rows}})
         if path.startswith("/miora/v1/tasks/") and path.endswith("/cancel"):
             body = json.loads(request.read())
-            self.cancels.append({"path": path, "headers": dict(request.headers), "body": body})
+            self.cancels.append({"path": path, "headers": dict(request.headers), "body": body,
+                                 "timeout": request.extensions["timeout"]["read"]})
             task_id = path.split("/")[-2]
             if self.cancel_replies:
                 reply = self.cancel_replies.pop(0)
@@ -1096,11 +1098,13 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
             "seconds": "5", "resolution": "720p", "aspect_ratio": "16:9",
             "enable_audio": True})
         self.assertEqual(submitted.status_code, 200, submitted.text)
+        self.assertEqual(self.upload_requests[-1]["timeout"], 120)
         upload = self.upload_requests[-1]["body"]
         self.assertEqual(upload, {"mime_type": "image/png", "bytes": len(PNG_BYTES),
                                   "sha256": hashlib.sha256(PNG_BYTES).hexdigest()})
         put_request, put_body = self.put_requests[-1]
         self.assertEqual(put_body, PNG_BYTES)
+        self.assertEqual(put_request.extensions["timeout"]["write"], 120)
         self.assertEqual(put_request.headers["x-upload-token"], put_request.url.path.rsplit("/", 1)[-1])
         params = self.task_submits[-1]["body"]["params"]
         self.assertEqual(params["type"], "frames")
@@ -1240,6 +1244,7 @@ class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
         self.assertIn("超时", expired.json()["error"]["message"])
         self.assertTrue(any(cancel["path"].endswith(f"/{task_id}/cancel") for cancel in self.cancels))
         self.assertEqual(self.cancels[-1]["headers"]["x-user-id"], timeout_uid)
+        self.assertEqual(self.cancels[-1]["timeout"], 30)
 
     def test_submit_no_replay_failover_and_error_envelopes(self):
         self.add_account("cn2", "cn-cli")
