@@ -142,7 +142,7 @@ def _post_json_detail(client: httpx.Client, url: str, headers: dict, body: dict)
 def _post_json(client: httpx.Client, url: str, headers: dict, body: dict) -> tuple[int, dict]:
     """POST JSON and return status/payload, raising AuthExpiredError on HTTP 401."""
     status, payload, _ = _post_json_detail(client, url, headers, body)
-    return status, payload
+    return status, payload if isinstance(payload, dict) else {}
 
 
 def _get_json(client: httpx.Client, url: str, headers: dict) -> tuple[int, dict]:
@@ -154,7 +154,7 @@ def _get_json(client: httpx.Client, url: str, headers: dict) -> tuple[int, dict]
         payload = r.json()
     except Exception:
         payload = {}
-    return r.status_code, payload
+    return r.status_code, payload if isinstance(payload, dict) else {}
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +191,7 @@ def _checkin_request(access_token, uid, domain, path):
             return 401, {"code": 401}, url
         except httpx.HTTPError:
             return 0, {"code": -1}, url
-    return status, payload if isinstance(payload, dict) else {}, url
+    return status, payload, url
 
 
 def daily_checkin(access_token: str, uid: str = "", domain: str = "") -> dict:
@@ -945,6 +945,8 @@ def fetch_request_usage(access_token: str, days: int = USAGE_MAX_DAYS,
                 raise RuntimeError("用量明细接口返回缺少 data.data/total 结构")
             rows = data["data"]
             for row in rows:
+                if not isinstance(row, dict):
+                    raise RuntimeError("用量明细接口返回的明细条目不是对象")
                 date = str(row.get("requestTime") or "")[:10]
                 model = str(row.get("model") or "unknown")
                 credit = float(row.get("credit") or 0)

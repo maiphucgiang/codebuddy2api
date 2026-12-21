@@ -589,18 +589,14 @@ def _with_client(fake, fn):
 def test_fetch_request_usage_rejects_invalid_success_payloads():
     """Reject HTTP 200 responses with business errors or missing usage structure."""
     token = _jwt("https://www.codebuddy.cn/x")
-    for pages in ([{"code": 1059, "msg": "rate limited", "data": {"total": 0, "data": []}}],
-                  [{"code": 0, "data": {}}],                      # Missing nested data and total
-                  [{"data": {"data": [], "total": 0}}],           # Valid empty structure without code
-                  ):
-        try:
-            result = _with_client(_fake_client(pages),
-                                  lambda: credits.fetch_request_usage(token))
-        except RuntimeError:
-            assert pages[0].get("code") not in (0, None) or "data" not in pages[0].get("data", {}) \
-                or "data" not in pages[0]["data"]
-        else:
-            assert pages[0].get("code") is None and result["requests"] == 0  # Preserve valid empty results.
+    for payload in (None, [], "bad", 1, {"code": 1059, "msg": "rate limited", "data": {"total": 0, "data": []}},
+                    {"code": 0, "data": {}}, {"data": {"total": 1, "data": [None]}}):
+        with TestCase().assertRaisesRegex(RuntimeError, "用量明细接口"):
+            _with_client(_fake_client([payload]), lambda: credits.fetch_request_usage(token))
+
+    empty = {"data": {"data": [], "total": 0}}
+    result = _with_client(_fake_client([empty]), lambda: credits.fetch_request_usage(token))
+    assert result["requests"] == 0 and result["total_credits"] == 0
     print("✅ test_fetch_request_usage_rejects_invalid_success_payloads")
 
 
