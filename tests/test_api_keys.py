@@ -85,6 +85,39 @@ class ApiKeyTests(unittest.TestCase):
         self.assertEqual(self.keys.authenticate(
             self.scope(limited["secret"], path="/v1/messages/count_tokens", ip="198.51.100.9"), self.config).id, limited["id"])
 
+    def test_write_returns_committed_key_even_if_deleted_before_cache_refresh(self):
+        other = sqlite3.connect(self.control.path)
+        self.addCleanup(other.close)
+        refresh = self.keys._refresh
+        key_id = "k_abcdefghijkl"
+
+        def delete_after_commit(*, force=False):
+            if force:
+                with other:
+                    deleted = other.execute("DELETE FROM api_keys WHERE id=?", (key_id,)).rowcount
+                    self.assertEqual(deleted, 1)
+            refresh(force=force)
+
+        for operation in ("create", "update", "rotate"):
+            with self.subTest(operation=operation):
+                if operation != "create":
+                    self.keys.create(name="original", kind="standard", key_id=key_id)
+                secret = None
+                with patch.object(self.keys, "_refresh", side_effect=delete_after_commit):
+                    if operation == "create":
+                        item, secret = self.keys.create(name="original", kind="standard", key_id=key_id)
+                    elif operation == "update":
+                        item = self.keys.update(key_id, 1, {"name": "updated"})
+                    else:
+                        item, secret = self.keys.rotate(key_id, 1)
+                self.assertIsNone(self.keys.get(key_id))
+                self.assertEqual(item["id"], key_id)
+                self.assertEqual(item["version"], 1 if operation == "create" else 2)
+                if secret is None:
+                    self.assertEqual(item["name"], "updated")
+                else:
+                    self.assertTrue(item["secret"] == secret)
+
     def test_other_connection_change_is_visible_within_one_second(self):
         _, secret = self.keys.create(name="cross-process", kind="standard")
         other = sqlite3.connect(self.control.path)

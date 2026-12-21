@@ -26,6 +26,8 @@ _SECRET = re.compile(r"cb-[0-9a-f]{32}\Z")
 _NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}\Z")
 _EXTERNAL_ID = "admin-external"
 _ANONYMOUS_ID = "anonymous"
+_SELECT_KEYS = ("SELECT id,name,type,secret,secret_hash,prefix,enabled,expires_at,"
+                "ip_allow,rpm,models,created_at,last_used_at,version FROM api_keys")
 api_principal: ContextVar["Principal | None"] = ContextVar("api_principal", default=None)
 
 
@@ -123,8 +125,7 @@ class KeyStore:
         self._refresh(force=True)
 
     def _query_rows(self) -> list[dict]:
-        rows = self.control._db.execute("SELECT id,name,type,secret,secret_hash,prefix,enabled,expires_at,"
-                                        "ip_allow,rpm,models,created_at,last_used_at,version FROM api_keys").fetchall()
+        rows = self.control._db.execute(_SELECT_KEYS).fetchall()
         return [_row(row) for row in rows]
 
     def _refresh(self, *, force=False) -> None:
@@ -146,11 +147,15 @@ class KeyStore:
         self._refresh()
         return bool(self._rows)
 
-    def _write(self, sql, params=()):
+    def _write(self, key_id: str, sql: str, params: tuple[object, ...]) -> dict:
+        """Capture the written version before another connection can replace or delete it."""
         with self.control._lock:
             self.control._db.execute("BEGIN IMMEDIATE")
             try:
-                result = self.control._db.execute(sql, params)
+                if self.control._db.execute(sql, params).rowcount != 1:
+                    raise RuntimeError("version_conflict")
+                row = self.control._db.execute(_SELECT_KEYS + " WHERE id=?", (key_id,)).fetchone()
+                result = _row(row)
                 self.control._db.execute("COMMIT")
             except BaseException:
                 if self.control._db.in_transaction:
@@ -193,13 +198,16 @@ class KeyStore:
                   json.dumps(list(ips)) if ips is not None else None, rpm,
                   json.dumps(list(model_list)) if model_list is not None else None, now, None, 1)
         try:
-            self._write("INSERT INTO api_keys(id,name,type,secret,secret_hash,prefix,enabled,expires_at,"
-                        "ip_allow,rpm,models,created_at,last_used_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
+            item = self._write(
+                key_id,
+                "INSERT INTO api_keys(id,name,type,secret,secret_hash,prefix,enabled,expires_at,"
+                "ip_allow,rpm,models,created_at,last_used_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                values)
         except Exception as error:
             if "UNIQUE" in str(error).upper():
                 raise ValueError("密钥名称或密钥已存在") from None
             raise
-        return self.get(key_id), secret
+        return item, secret
 
     def update(self, key_id: str, version: int, values: dict) -> dict:
         item = self.get(key_id)
@@ -228,22 +236,10 @@ class KeyStore:
         params = (clean["name"], clean["enabled"], clean["expires_at"],
                   json.dumps(list(ips)) if ips is not None else None, clean["rpm"],
                   json.dumps(list(models)) if models is not None else None, next_version, key_id, version)
-        with self.control._lock:
-            self.control._db.execute("BEGIN IMMEDIATE")
-            try:
-                changed = self.control._db.execute(
-                    "UPDATE api_keys SET name=?,enabled=?,expires_at=?,ip_allow=?,rpm=?,models=?,version=? "
-                    "WHERE id=? AND version=?", params).rowcount
-                if changed != 1:
-                    self.control._db.execute("ROLLBACK")
-                    raise RuntimeError("version_conflict")
-                self.control._db.execute("COMMIT")
-            except BaseException:
-                if self.control._db.in_transaction:
-                    self.control._db.execute("ROLLBACK")
-                raise
-        self._refresh(force=True)
-        return self.get(key_id)
+        return self._write(
+            key_id,
+            "UPDATE api_keys SET name=?,enabled=?,expires_at=?,ip_allow=?,rpm=?,models=?,version=? "
+            "WHERE id=? AND version=?", params)
 
     def rotate(self, key_id: str, version: int) -> tuple[dict, str]:
         item = self.get(key_id)
@@ -252,22 +248,11 @@ class KeyStore:
         if type(version) is not int or version != item["version"]:
             raise RuntimeError("version_conflict")
         secret = _secret()
-        with self.control._lock:
-            self.control._db.execute("BEGIN IMMEDIATE")
-            try:
-                changed = self.control._db.execute(
-                    "UPDATE api_keys SET secret=?,secret_hash=?,prefix=?,version=? WHERE id=? AND version=?",
-                    (secret if item["type"] == "standard" else None, _hash(secret), secret[:8], version + 1, key_id, version)).rowcount
-                if changed != 1:
-                    self.control._db.execute("ROLLBACK")
-                    raise RuntimeError("version_conflict")
-                self.control._db.execute("COMMIT")
-            except BaseException:
-                if self.control._db.in_transaction:
-                    self.control._db.execute("ROLLBACK")
-                raise
-        self._refresh(force=True)
-        return self.get(key_id), secret
+        updated = self._write(
+            key_id,
+            "UPDATE api_keys SET secret=?,secret_hash=?,prefix=?,version=? WHERE id=? AND version=?",
+            (secret if item["type"] == "standard" else None, _hash(secret), secret[:8], version + 1, key_id, version))
+        return updated, secret
 
     def reveal(self, key_id: str) -> str:
         item = self.get(key_id)
