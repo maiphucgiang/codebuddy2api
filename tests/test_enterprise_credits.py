@@ -150,6 +150,12 @@ class EnterprisePayloadTests(TestCase):
         usage = parse_enterprise_usage({"data": {"limitNum": 10}})
         self.assertEqual(usage["used"], 0.0)
 
+    def test_invalid_used_is_not_treated_as_zero(self):
+        for value in ("invalid", "NaN", "Infinity", "-Infinity"):
+            with self.subTest(value=value):
+                usage = parse_enterprise_usage({"data": {"limitNum": 10, "credit": value}})
+                self.assertIsNone(usage)
+
 
 class EnterpriseFetchTests(TestCase):
     """The enterprise endpoint replaces the personal package list for tenants."""
@@ -160,7 +166,7 @@ class EnterpriseFetchTests(TestCase):
         def handler(request):
             seen["url"] = str(request.url)
             seen["headers"] = dict(request.headers)
-            return httpx.Response(status, json=payload)
+            return httpx.Response(status, content=json.dumps(payload))
 
         return seen, handler
 
@@ -215,10 +221,10 @@ class EnterpriseFetchTests(TestCase):
         self.assertIn("企业配额", str(caught.exception))
 
     def test_unparsable_payload_raises_instead_of_reporting_zero(self):
-        _seen, handler = self._capture({"code": 0, "data": {"unexpected": True}})
-        with httpx.Client(transport=httpx.MockTransport(handler)):
-            with _patch_client(handler):
-                with self.assertRaises(RuntimeError):
+        for payload in (None, [], "bad", 1, {"code": 0, "data": {"unexpected": True}}):
+            _seen, handler = self._capture(payload)
+            with self.subTest(payload=payload), _patch_client(handler):
+                with self.assertRaisesRegex(RuntimeError, "企业配额数据无法解析"):
                     fetch_enterprise_credits(CN_TOKEN, uid="u", domain="www.codebuddy.cn",
                                              enterprise_id="t")
 

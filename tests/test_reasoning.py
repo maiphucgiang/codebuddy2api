@@ -118,7 +118,8 @@ class TestReplayEnvelope(unittest.TestCase):
         chunks = [json.loads(line[6:]) for line in lines if line.startswith("data: ") and line != "data: [DONE]"]
         self.assertTrue(chunks)
         ids = {c["id"] for c in chunks}
-        self.assertEqual(len(ids), 1) and next(iter(ids)).startswith("chatcmpl-")
+        self.assertEqual(len(ids), 1)
+        self.assertTrue(next(iter(ids)).startswith("chatcmpl-"))
         for c in chunks:
             self.assertEqual(c["object"], "chat.completion.chunk")
             self.assertIsInstance(c["created"], int)

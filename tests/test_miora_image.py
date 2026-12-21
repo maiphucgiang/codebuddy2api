@@ -1173,13 +1173,15 @@ class MioraImageTests(MioraFixture):
             "prompt": "edit", "images": five[:1] + [{"image_url": DATA_URI}] * 4})
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(len(self.miora_upload_requests), 5)
-        for _request, body in self.miora_upload_requests:
+        for request, body in self.miora_upload_requests:
+            self.assertEqual(request.extensions["timeout"]["read"], 60)
             self.assertEqual(body["mime_type"], "image/png")
             self.assertEqual(body["bytes"], len(PNG_BYTES))
             self.assertEqual(body["sha256"], hashlib.sha256(PNG_BYTES).hexdigest())
         self.assertEqual(len(self.miora_put_requests), 5)
         for request, content in self.miora_put_requests:
             self.assertEqual(request.method, "PUT")
+            self.assertEqual(request.extensions["timeout"]["write"], 60)
             self.assertEqual(request.headers["x-upload-token"], "synthetic-up")
             self.assertEqual(content, PNG_BYTES)
         references = self.miora_submit_requests[-1][1]["params"]["references"]
@@ -1363,6 +1365,7 @@ class MioraImageTests(MioraFixture):
         self.assertEqual(len(self.miora_cancel_requests), 1)
         cancel_request, cancel_body = self.miora_cancel_requests[0]
         self.assertEqual(cancel_request.method, "POST")
+        self.assertEqual(cancel_request.extensions["timeout"]["read"], 10)
         self.assertTrue(cancel_request.url.path.endswith("/cancel"))
         self.assertEqual(cancel_body, {})
 
