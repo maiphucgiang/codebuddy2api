@@ -17,8 +17,9 @@ uv run python -B tests/test_routing_scheduler.py    # one test file (each file i
 uv run python -B tests/test_version.py VersionTests.test_matching_tag   # one test case
 for s in tests/test_*.py; do uv run python -B "$s"; done                # full suite, as CI runs it
 uv run python -B -m pytest -q tests/                # pytest also works
+uv run --locked --no-build --group typecheck basedpyright  # check Python and prune resolved baseline entries
 python scripts/check_version.py                     # validate VERSION and the release tag
-python scripts/export_requirements.py               # regenerate requirements.txt from uv.lock
+python scripts/export_requirements.py               # export runtime and type-checker requirements
 ```
 
 Tests are offline: they mock the upstream and must never open real upstream connections. Every test file starts with `sys.path.insert(...)` so it can be run directly; keep that in new test files.
@@ -40,8 +41,8 @@ vp exec playwright test -c playwright.integration.config.ts   # against the real
 ## Releases and dependencies
 
 - `VERSION` is the source of truth. `pyproject.toml` `version` must match it, and release tags must be exactly `v<VERSION>` (stable semver only). `tests/test_version.py` and CI enforce this.
-- `requirements.txt` is generated from `uv.lock` and is hash-pinned; Docker and CI install it with `--require-hashes --only-binary=:all:`. Don't edit it by hand: change `pyproject.toml`, run `uv lock`, then run `scripts/export_requirements.py`.
-- CI (`.github/workflows/docker.yml`) runs the backend tests, then the WebUI checks and Playwright. It builds the multi-arch GHCR image only for pushes to main (`edge`) and for version tags (the version tag plus `latest`). Changes that touch only documentation skip CI.
+- `requirements.txt` and `requirements-typecheck.txt` are hash-pinned exports of `uv.lock`. Docker uses only `requirements.txt`; CI installs the `typecheck` group separately after backend tests. Change `pyproject.toml`, run `uv lock`, then run `scripts/export_requirements.py`.
+- CI (`.github/workflows/docker.yml`) runs backend tests and BasedPyright with a locked baseline, then the WebUI checks and Playwright. It builds the multi-arch GHCR image only for pushes to main (`edge`) and for version tags (the version tag plus `latest`). Changes that touch only documentation skip CI.
 
 ## Architecture
 

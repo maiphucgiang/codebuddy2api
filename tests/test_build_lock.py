@@ -27,9 +27,9 @@ def direct_requirements():
 
 
 class BuildLockTests(unittest.TestCase):
-    def test_every_resolved_dependency_has_an_exact_version_and_sha256(self):
+    def _checked_pins(self, filename):
         locked = set()
-        for line in requirement_lines(ROOT / "requirements.txt"):
+        for line in requirement_lines(ROOT / filename):
             requirement, *hashes = re.split(r"\s+--hash=", line)
             parsed = Requirement(requirement)
             with self.subTest(package=parsed.name):
@@ -42,9 +42,16 @@ class BuildLockTests(unittest.TestCase):
                 for digest in hashes:
                     self.assertRegex(digest.strip(), r"^sha256:[0-9a-f]{64}$")
                 locked.add(canonicalize_name(parsed.name))
+        return locked
+
+    def test_every_resolved_dependency_has_an_exact_version_and_sha256(self):
+        runtime = self._checked_pins("requirements.txt")
+        tools = self._checked_pins("requirements-typecheck.txt")
         direct = direct_requirements()
         self.assertTrue(direct)
-        self.assertTrue(direct <= locked)
+        self.assertTrue(direct <= runtime)
+        self.assertEqual(tools, {"basedpyright", "nodejs-wheel-binaries"})
+        self.assertTrue(runtime.isdisjoint(tools))
 
     def test_uv_metadata_and_exported_locks_stay_consistent(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
@@ -53,8 +60,13 @@ class BuildLockTests(unittest.TestCase):
                                                  for dep in project["dependencies"]})
         lock = tomllib.loads((ROOT / "uv.lock").read_text())
         packages = {p["name"]: p for p in lock["package"] if p["name"] != project["name"]}
+        runtime = self._check_lock("requirements.txt", packages)
+        tools = self._check_lock("requirements-typecheck.txt", packages)
+        self.assertEqual(runtime | tools, set(packages))
+
+    def _check_lock(self, filename, packages):
         exported = set()
-        for line in requirement_lines(ROOT / "requirements.txt"):
+        for line in requirement_lines(ROOT / filename):
             requirement, *hashes = re.split(r"\s+--hash=", line)
             parsed = Requirement(requirement)
             package = packages[canonicalize_name(parsed.name)]
@@ -64,7 +76,7 @@ class BuildLockTests(unittest.TestCase):
                 locked_hashes.add(package["sdist"]["hash"])
             self.assertTrue({value.strip() for value in hashes} <= locked_hashes)
             exported.add(canonicalize_name(parsed.name))
-        self.assertEqual(exported, set(packages))
+        return exported
 
     def test_external_images_and_build_frontend_are_pinned(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
@@ -89,11 +101,12 @@ class BuildLockTests(unittest.TestCase):
 
     def test_ci_workflow_parses_and_keeps_install_flags_in_the_run_string(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/docker.yml").read_text())
-        for job in ("test", "web"):
+        for job, filename in (("test", "requirements.txt"), ("web", "requirements.txt"),
+                              ("test", "requirements-typecheck.txt")):
             install = next(step["run"] for step in workflow["jobs"][job]["steps"]
-                           if "-r requirements.txt" in step.get("run", ""))
+                           if f"-r {filename}" in step.get("run", ""))
             self.assertEqual(shlex.split(install), ["python", "-m", "pip", "install",
-                             "--require-hashes", "--only-binary=:all:", "-r", "requirements.txt"])
+                             "--require-hashes", "--only-binary=:all:", "-r", filename])
 
 
     def test_published_image_tags_are_version_edge_and_latest(self):

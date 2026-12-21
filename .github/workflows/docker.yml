@@ -34,7 +34,9 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-typecheck.txt
       - name: Check release version
         id: version
         run: python scripts/check_version.py
@@ -45,6 +47,10 @@ jobs:
           for script in tests/test_*.py; do
             python -B "$script"
           done
+      - name: Install type checker
+        run: 'python -m pip install --require-hashes --only-binary=:all: -r requirements-typecheck.txt'
+      - name: Check Python types
+        run: basedpyright --baselinemode=lock
 
   web:
     # Tests run one after another so a backend failure stops the WebUI checks early.
