@@ -3880,7 +3880,8 @@ def _model_free(models, model: str | None, profile: str) -> bool:
                for item in models or [])
 
 
-def _model_profiles(model: str | None, region: str | None = None, configured=None, *, policy=None) -> set[str]:
+def _model_profiles(model: str | None, region: str | None = None, configured: Set[str] | None = None,
+                    *, policy=None) -> Set[str]:
     configured = _configured_profiles(region, policy) if configured is None else configured
     profiles = {profile for profile in PROFILE_ENDPOINTS if _in_region(profile, region)}
     if not model:
