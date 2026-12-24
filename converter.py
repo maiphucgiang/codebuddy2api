@@ -97,7 +97,7 @@ from app.inference_resources import (AccountCapacity, InferenceResourcesMiddlewa
 from app.request_context import SessionIdentifierError, build_attempt_headers, current_context, session_conversation_id
 from app.reasoning import catalog_default_effort, resolve_reasoning_effort, thinking_mode
 from app import model_capabilities
-from app.message_normalization import merge_intl_user_images
+from app.message_normalization import clean_empty_content, merge_intl_user_images
 from app.adapters.chat_input import normalize_chat_messages
 from app.model_catalog_view import INTERNATIONAL as SHARED_INTL_PROFILES, share_models
 from app.catalog_index import CatalogIndex
@@ -3264,6 +3264,14 @@ def _route_chat(payload, body, rid, *, tried=()):
             body = {**body, "reasoning_effort": effort}
         if routed_model != body.get("model"):
             body = {**body, "model": routed_model}
+        if isinstance(routed_model, str) and routed_model.startswith("kimi-k3.2-flash"):
+            cleaned_messages = clean_empty_content(body.get("messages") or [])
+            if cleaned_messages != body.get("messages"):
+                if not cleaned_messages:
+                    raise HTTPException(status_code=400, detail={"error": {
+                        "message": "历史消息为空内容，清洗后无有效消息，请补充有效输入",
+                        "type": "invalid_request_error", "code": "empty_messages_after_cleanup"}})
+                body = {**body, "messages": cleaned_messages}
         body, merged_runs, merged_messages = merge_intl_user_images(body, profile)
         body = apply_system_prompt_mode(body, profile, CONFIG.get("prompt_mode", "empty"))
         body = ensure_channel_system_body(body, profile)
