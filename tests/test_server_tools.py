@@ -1693,13 +1693,15 @@ class ServerToolEndpointTests(fixtures.RegionRoutingTests):
         return calls
 
     def test_request_without_server_tools_adds_no_guard_pass_in_the_fetch(self):
-        for endpoint in ("messages", "responses", "chat/completions"):
-            with self.subTest(endpoint=endpoint):
-                calls = self.guard_calls()
-                response = self.client.post("/v1/" + endpoint, json=self.payload(endpoint=endpoint))
-                self.assertEqual(response.status_code, 200, response.text)
-                # Only the preparation pass, which already runs in the threadpool.
-                self.assertEqual(calls, ["worker"])
+        for profiles, expected in ((("cn-cli",), ["worker"]), (("cn-work",), ["worker", "worker"])):
+            self.configure(profiles=profiles)
+            for endpoint in ("messages", "responses", "chat/completions"):
+                with self.subTest(profiles=profiles, endpoint=endpoint):
+                    calls = self.guard_calls()
+                    response = self.client.post("/v1/" + endpoint, json=self.payload(endpoint=endpoint))
+                    self.assertEqual(response.status_code, 200, response.text)
+                    # Preparation pass, plus post-route check only when WorkBuddy adds its minimal system; never on the loop.
+                    self.assertEqual(calls, expected)
 
     def test_only_continuation_rounds_are_measured_again_and_off_the_event_loop(self):
         calls = self.guard_calls()

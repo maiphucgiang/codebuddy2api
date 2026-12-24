@@ -147,6 +147,68 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
             self.fx.post_ok("chat/completions", body, {"intl-work"})
         self.assertEqual(sum(m["role"] == "user" for m in fixtures.request_json(self.fx.requests[-1])["messages"]), 1)
 
+    def test_workbuddy_existing_or_prepend_system_is_not_duplicated(self):
+        for mode in ("empty", "prepend"):
+            for caller_system in (None, "client rules"):
+                with self.subTest(mode=mode, caller_system=caller_system):
+                    self.fx.configure(profiles=("intl-work",))
+                    self.fx.account_catalogs({"intl-work": [model()]})
+                    self.fx.requests.clear()
+                    with patch.dict(gateway.CONFIG, prompt_mode=mode):
+                        body = image_payload(self.fx, "chat/completions")
+                        if caller_system is not None:
+                            body["messages"].insert(0, {"role": "system", "content": caller_system})
+                        self.fx.post_ok("chat/completions", body, {"intl-work"})
+                    sent = fixtures.request_json(self.fx.requests[-1])
+                    systems = [m for m in sent["messages"] if m["role"] == "system"]
+                    self.assertEqual(sent["messages"][0]["role"], "system")
+                    if mode == "empty":
+                        expected = "You are a helpful assistant." if caller_system is None else "client rules"
+                        self.assertEqual(systems, [{"role": "system", "content": expected}])
+                    else:
+                        self.assertNotIn("You are a helpful assistant.",
+                                         [m.get("content") for m in systems])
+                        self.assertIn("You are WorkBuddy", systems[0]["content"])
+                        self.assertEqual(len(systems), 2 if caller_system is not None else 1)
+                        if caller_system is not None:
+                            self.assertEqual(systems[-1]["content"], "client rules")
+
+
+    def test_workbuddy_missing_system_adds_minimal_system_across_protocols(self):
+        for profile in ("cn-work", "intl-work"):
+            self.fx.configure(profiles=(profile,))
+            self.fx.account_catalogs({profile: [model()]})
+            for protocol in fixtures.fixtures.GENERATIONS:
+                for stream in (False, True):
+                    with self.subTest(profile=profile, protocol=protocol, stream=stream):
+                        self.fx.requests.clear()
+                        with patch.dict(gateway.CONFIG, prompt_mode="empty"):
+                            self.fx.post_ok(protocol, image_payload(self.fx, protocol, stream=stream), {profile})
+                        sent = fixtures.request_json(self.fx.requests[-1])
+                        self.assertEqual(sent["messages"][0],
+                                         {"role": "system", "content": "You are a helpful assistant."})
+                        systems = [m for m in sent["messages"] if m["role"] == "system"]
+                        self.assertEqual(len(systems), 1)
+
+
+    def test_workbuddy_minimal_system_rechecks_size_budget_and_releases_lease(self):
+        for profile in ("cn-work", "intl-work"):
+            self.fx.configure(profiles=(profile,))
+            self.fx.account_catalogs({profile: [model()]})
+            with self.subTest(profile=profile):
+                self.fx.requests.clear()
+                body = {"model": "shared-model", "messages": [{"role": "user", "content": "hi"}]}
+                prepared = gateway._prepare_chat_body(deepcopy(body))
+                limit = gateway._guard_request_size(prepared) + 4
+                self.assertLess(gateway._guard_request_size(prepared), limit)
+                routed = gateway.ensure_channel_system_body(prepared, profile)
+                self.assertGreater(gateway._guard_request_size(routed), limit)
+                with patch.dict(gateway.CONFIG, {"max_request_bytes": limit, "prompt_mode": "empty"}):
+                    response = self.fx.client.post("/v1/chat/completions", json=body)
+                self.assertEqual(response.status_code, 413, response.text)
+                self.assertEqual(self.fx.requests, [])
+                self.assertEqual(self.fx.pool._capacity._counts, {})
+
     def test_all_empty_history_returns_local_400_and_releases_lease(self):
         self.fx.configure(profiles=("intl-work",))
         self.fx.account_catalogs({"intl-work": [model(id="kimi-k3.2-flash")]})

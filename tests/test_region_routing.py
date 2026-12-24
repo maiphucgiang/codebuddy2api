@@ -711,8 +711,12 @@ class RegionRoutingTests(unittest.TestCase):
                             self.assertEqual(systems, [{"role": "system", "content": system}])
                             self.assertEqual(messages[0], systems[0])
                         else:
-                            self.assertEqual(systems, [])
-                            self.assertEqual(messages[0]["role"], "user")
+                            if profile.endswith("-work"):
+                                self.assertEqual(systems, [{"role": "system", "content": "You are a helpful assistant."}])
+                                self.assertEqual(messages[0], systems[0])
+                            else:
+                                self.assertEqual(systems, [])
+                                self.assertEqual(messages[0]["role"], "user")
 
     def test_late_system_is_not_overwritten_when_intl_requires_first_system(self):
         self.configure(profiles=("intl-cli",))
