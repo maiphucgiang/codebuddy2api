@@ -54,3 +54,45 @@ def merge_intl_user_images(body, profile):
             merged_messages += len(run) - 1
         index = end
     return ({**body, "messages": result} if runs else body), runs, merged_messages
+
+
+def _is_empty_text_part(part):
+    return isinstance(part, dict) and part.get("type") == "text" and part.get("text") == ""
+
+
+def clean_empty_content(messages):
+    """Strip zero-length text blocks and empty system/assistant turns rejected by strict upstreams.
+
+    Assistants with tool_calls and non-empty whitespace text blocks are preserved.
+    """
+    result = []
+    changed = False
+    for message in messages:
+        if not isinstance(message, dict):
+            result.append(message)
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        next_message = message
+        if isinstance(content, list):
+            parts = [part for part in content if not _is_empty_text_part(part)]
+            if len(parts) != len(content):
+                changed = True
+                if parts:
+                    next_message = {**message, "content": parts}
+                elif role == "assistant" and message.get("tool_calls"):
+                    next_message = {**message, "content": None}
+                elif role in ("assistant", "system"):
+                    continue
+                else:
+                    next_message = {**message, "content": ""}
+        next_role = next_message.get("role")
+        next_content = next_message.get("content")
+        if next_role == "assistant" and not next_message.get("tool_calls") and next_content in (None, ""):
+            changed = True
+            continue
+        if next_role == "system" and next_content in (None, ""):
+            changed = True
+            continue
+        result.append(next_message)
+    return result if (changed and result) else messages
