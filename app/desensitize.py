@@ -564,6 +564,18 @@ def apply_system_prompt_mode(body: dict, profile: str, mode: str) -> dict:
     return {**body, "messages": [{"role": "system", "content": prompt}, *messages]}
 
 
+def ensure_channel_system_body(body: dict, profile: str) -> dict:
+    """Give WorkBuddy a leading system message when the caller supplied none."""
+    if profile not in ("cn-work", "intl-work"):
+        return body
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return body
+    if isinstance(messages[0], dict) and messages[0].get("role") == "system":
+        return body
+    return {**body, "messages": [{"role": "system", "content": _CHANNEL_SYSTEM_DEFAULT}, *messages]}
+
+
 # ---------------------------------------------------------------------------
 # Standalone template adaptation checks
 # ---------------------------------------------------------------------------
