@@ -283,10 +283,15 @@ class EndpointContextTests(fixtures.GatewayFixture, unittest.TestCase):
                             else:
                                 self.assertNotIn(expected, [m.get("content") for m in systems])
                                 if not has_system:
-                                    self.assertEqual(systems, [])
+                                    if profile.endswith("-work"):
+                                        self.assertEqual(systems, [{"role": "system", "content": "You are a helpful assistant."}])
+                                        self.assertEqual(messages[0], systems[0])
+                                    else:
+                                        self.assertEqual(systems, [])
                             if has_system:
                                 self.assertIn("client rules", [m.get("content") for m in systems])
-                            self.assertNotIn("You are a helpful assistant.", [m.get("content") for m in systems])
+                            if not (mode == "empty" and not has_system and profile.endswith("-work")):
+                                self.assertNotIn("You are a helpful assistant.", [m.get("content") for m in systems])
 
         original = {"messages": [{"role": "user", "content": "hi"}]}
         once = desensitize_module.apply_system_prompt_mode(original, "cn-work", "prepend")
