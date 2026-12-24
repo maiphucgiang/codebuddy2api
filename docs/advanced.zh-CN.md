@@ -284,7 +284,7 @@ WebUI 可以直接上传文件；以下限制针对 `POST /admin/credentials` �
 
 `/v1/chat/completions` 接受 `max_completion_tokens` 或 `max_tokens`，发往国内和国际上游时都只用 `max_tokens`。非空值必须是 1 到 2^53−1 之间的 JSON 整数；两项都有值时必须相等。即使关闭能力检查，无效值或冲突值仍返回 `400 invalid_request_error`。省略字段或传 `null` 都视为未提供；两项都未提供时，网关不发送输出上限。
 
-两种国际产品在选路后归并含图的连续 `user` 段，保留内容顺序和图片数据；国内请求、纯文本段及 system/assistant/tool 边界不变。消息级属性冲突或内容无法无损表达时返回 `400 / image_user_run_not_mergeable`，最终字节限制仍生效。图片兼容不随能力开关关闭，不增加重试，也不让文本模型获得原生视觉。
+两种国际产品在选路后归并含图的连续 `user` 段，保留内容顺序和图片数据。归并段内会省略空串或纯空白的 `text` 块，相邻文本块用 `\n\n` 合并为一个非空块，不再插入独立分隔块。Anthropic 和 Responses 适配器在构造内容数组时同样省略 `text: ""` 块，避免 `kimi-k3.2-flash` 等严格模型触发 `11151` 空内容拒收。国内请求、纯文本段及 system/assistant/tool 边界不变。消息级属性冲突或内容无法无损表达时返回 `400 / image_user_run_not_mergeable`，最终字节限制仍生效。图片兼容不随能力开关关闭，不增加重试，也不让文本模型获得原生视觉。
 
 ### 实测计费与输出上限
 

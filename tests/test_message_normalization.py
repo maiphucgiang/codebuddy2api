@@ -39,11 +39,42 @@ class NormalizationTests(unittest.TestCase):
                 self.assertEqual(len(result["messages"]), 1)
                 self.assertEqual(body, original)
                 blocks = result["messages"][0]["content"]
-                self.assertEqual(sum(part.get("text") == "\n\n" for part in blocks), 2)
+                texts = [part["text"] for part in blocks if part.get("type") == "text"]
+                self.assertFalse(any(not text.strip() for text in texts))
+                expected_texts = [part["text"] for item in original["messages"]
+                                  for part in ([{"type": "text", "text": item["content"]}]
+                                               if isinstance(item["content"], str) else item["content"])
+                                  if part.get("type") == "text"]
+                self.assertEqual("\n\n".join(texts), "\n\n".join(expected_texts))
                 next(part for part in blocks if part["type"] == "image_url")["image_url"]["detail"] = "high"
                 self.assertEqual(body, original)
         body = {"messages": [user([deepcopy(IMAGE)]), user([deepcopy(IMAGE)])]}
         self.assertEqual(len(images(merge_intl_user_images(body, "intl-work")[0])), 2)
+
+    def test_merged_runs_omit_blank_text_and_join_adjacent_text(self):
+        body = {"messages": [
+            user("alpha"),
+            user([{"type": "text", "text": "beta"}, deepcopy(IMAGE)]),
+            user(""),
+            user([{"type": "text", "text": "   "}, deepcopy(IMAGE)]),
+            user([{"type": "text", "text": "omega"}]),
+        ]}
+        original = deepcopy(body)
+        for profile in ("intl-cli", "intl-work"):
+            result, runs, removed = merge_intl_user_images(body, profile)
+            self.assertEqual((runs, removed), (1, 4))
+            merged = result["messages"]
+            self.assertEqual(len(merged), 1)
+            blocks = merged[0]["content"]
+            self.assertEqual(images(result), images(original))
+            texts = [part["text"] for part in blocks if part.get("type") == "text"]
+            self.assertTrue(all(text.strip() for text in texts))
+            self.assertEqual(texts, ["alpha\n\nbeta", "omega"])
+            self.assertEqual(body, original)
+        only_images = {"messages": [user([deepcopy(IMAGE)]), user([deepcopy(IMAGE)])]}
+        merged_only, runs, _ = merge_intl_user_images(only_images, "intl-work")
+        self.assertEqual(runs, 1)
+        self.assertEqual(merged_only["messages"][0]["content"], [IMAGE, IMAGE])
 
     def test_domestic_and_text_only_runs_are_unchanged(self):
         body = {"messages": [user([deepcopy(IMAGE)]), user("question")]}
@@ -121,8 +152,9 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
         body["messages"].append(user("question"))
         prepared = gateway._prepare_chat_body(deepcopy(body))
         limit = gateway._guard_request_size(prepared)
-        self.assertGreater(gateway._guard_request_size(merge_intl_user_images(prepared, "intl-work")[0]), limit)
-        with patch.dict(gateway.CONFIG, max_request_bytes=limit):
+        merged = merge_intl_user_images(prepared, "intl-work")[0]
+        self.assertLess(gateway._guard_request_size(merged), limit)
+        with patch.dict(gateway.CONFIG, max_request_bytes=limit - 1):
             response = self.fx.client.post("/v1/chat/completions", json=body)
         self.assertEqual(response.status_code, 413, response.text)
         self.assertEqual(self.fx.requests, [])

@@ -302,7 +302,9 @@ def _extract_content(content) -> str | list[dict]:
             if isinstance(p, dict):
                 kind = p.get("type")
                 if kind in ("input_text", "text", "output_text"):
-                    parts.append({"type": "text", "text": p.get("text", "")})
+                    text = p.get("text", "")
+                    if isinstance(text, str) and text:
+                        parts.append({"type": "text", "text": text})
                 elif kind == "encrypted_content":
                     text = p.get("encrypted_content") or p.get("text", "")
                     if isinstance(text, str) and text:
@@ -321,7 +323,7 @@ def _extract_content(content) -> str | list[dict]:
                 elif kind == "image_url":
                     parts.append(p)
                     has_image = True
-            elif isinstance(p, str):
+            elif isinstance(p, str) and p:
                 parts.append({"type": "text", "text": p})
         if has_image:
             return parts
