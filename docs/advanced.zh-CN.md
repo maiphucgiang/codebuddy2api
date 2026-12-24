@@ -284,7 +284,7 @@ WebUI 可以直接上传文件；以下限制针对 `POST /admin/credentials` �
 
 `/v1/chat/completions` 接受 `max_completion_tokens` 或 `max_tokens`，发往国内和国际上游时都只用 `max_tokens`。非空值必须是 1 到 2^53−1 之间的 JSON 整数；两项都有值时必须相等。即使关闭能力检查，无效值或冲突值仍返回 `400 invalid_request_error`。省略字段或传 `null` 都视为未提供；两项都未提供时，网关不发送输出上限。
 
-两种国际产品在选路后归并含图的连续 `user` 段，保留内容顺序和图片数据；国内请求、纯文本段及 system/assistant/tool 边界不变。消息级属性冲突或内容无法无损表达时返回 `400 / image_user_run_not_mergeable`，最终字节限制仍生效。图片兼容不随能力开关关闭，不增加重试，也不让文本模型获得原生视觉。
+两种国际产品在选路后归并含图的连续 `user` 段，保留内容顺序和图片数据。归并段内会省略不含额外字段的空串或纯空白纯 `text` 块，相邻纯文本块用 `\n\n` 合并为一个非空块，不再插入独立分隔块；带额外元数据的文本块和非字符串 `text` 值保持原样不丢。Anthropic 和 Responses 适配器在构造内容数组时同样省略 `text: ""` 块，避免 `kimi-k3.2-flash` 等严格模型触发 `11151` 空内容拒收。国内请求、纯文本段及 system/assistant/tool 边界不变。消息级属性冲突或内容无法无损表达时返回 `400 / image_user_run_not_mergeable`，最终字节限制仍生效。图片兼容不随能力开关关闭，不增加重试，也不让文本模型获得原生视觉。
 
 路由到 `kimi-k3.2-flash` 系列（含 `kimi-k3.2-flash-paid`）的请求，在选定账号后、国际图片段归并前会清理 Chat 历史中的空内容：移除 `content` 数组内长度为 0 的 `text: ""` 块，丢弃内容为空的 `system` 消息，并丢弃无工具调用（`tool_calls` 或 `function_call`）且 `content` 为空（`""`、`null` 或 `[]`）的 `assistant` 消息（包括带 `reasoning_content` 的纯思考中断轮次——Responses 适配器处理只有 `reasoning` 没有正文的轮次时也会生成这种 `content: ""` 结构）。这类内容会被上游拒收为 `11151`（`a message has empty content`）。长度非零的空白文本块、带 `tool_calls` 的 assistant 和顶层 `content: ""` 的 `user`/`tool` 消息都会保留；其他模型原有的纯思考历史轮次保持不变。
 

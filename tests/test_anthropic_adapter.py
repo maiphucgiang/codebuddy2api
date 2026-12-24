@@ -445,6 +445,31 @@ def test_tool_result_is_error_is_preserved():
     print("✅ test_tool_result_is_error_is_preserved")
 
 
+def test_image_content_drops_empty_text_blocks():
+    """Omit empty text blocks from image arrays while leaving text-only strings unchanged."""
+    req = {"model": "auto", "max_tokens": 64, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": ""},
+        {"type": "image", "source": {"type": "url", "url": "https://synthetic.invalid/a.png"}},
+        {"type": "text", "text": ""},
+        {"type": "text", "text": "describe"},
+    ]}]}
+    content = anthropic_request_to_chat(req)["messages"][0]["content"]
+    assert content == [
+        {"type": "image_url", "image_url": {"url": "https://synthetic.invalid/a.png"}},
+        {"type": "text", "text": "describe"},
+    ]
+    image_only = {"model": "auto", "max_tokens": 64, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": ""},
+        {"type": "image", "source": {"type": "url", "url": "https://synthetic.invalid/a.png"}},
+    ]}]}
+    assert len(anthropic_request_to_chat(image_only)["messages"][0]["content"]) == 1
+    text_only = {"model": "auto", "max_tokens": 64, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": ""}, {"type": "text", "text": "hello"},
+    ]}]}
+    assert anthropic_request_to_chat(text_only)["messages"][0]["content"] == "hello"
+    print("✅ test_image_content_drops_empty_text_blocks")
+
+
 if __name__ == "__main__":
     test_simple_text_request()
     test_system_array()
@@ -462,4 +487,5 @@ if __name__ == "__main__":
     test_disable_parallel_tool_use_is_mapped()
     test_stop_sequences_are_mapped()
     test_tool_result_is_error_is_preserved()
-    print(f"\n🎉 All {16} tests passed!")
+    test_image_content_drops_empty_text_blocks()
+    print(f"\n🎉 All {17} tests passed!")

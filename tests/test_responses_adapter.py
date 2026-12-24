@@ -662,6 +662,17 @@ def test_tool_registry_and_identity_mapping():
     print("✅ test_tool_registry_and_identity_mapping")
 
 
+def test_empty_text_only_responses_input_returns_empty_string():
+    """Pure empty input_text blocks yield an empty string instead of str(content)."""
+    req = {"model": "auto", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": ""}, ""]},
+    ]}
+    chat = responses_request_to_chat(req)
+    user_msg = next(m for m in chat["messages"] if m["role"] == "user")
+    assert user_msg["content"] == ""
+    print("✅ test_empty_text_only_responses_input_returns_empty_string")
+
+
 def test_responses_multiagent_request_conversion_and_schema_sanitization():
     """Verify responses_request_to_chat converts tools, strips encrypted markers, and maps tool_choice and history."""
     req = {
@@ -810,6 +821,35 @@ def test_responses_multiagent_request_conversion_and_schema_sanitization():
     print("✅ test_responses_multiagent_request_conversion_and_schema_sanitization")
 
 
+def test_image_content_drops_empty_text_blocks():
+    """Omit empty text blocks from image arrays while leaving text-only strings unchanged."""
+    req = {"model": "auto", "input": [{"role": "user", "content": [
+        {"type": "input_text", "text": ""},
+        {"type": "input_image", "image_url": "https://example.invalid/a.png"},
+        "",
+        {"type": "input_text", "text": "describe"},
+    ]}]}
+    chat = responses_request_to_chat(req)
+    content = next(m for m in chat["messages"] if m["role"] == "user")["content"]
+    assert content == [
+        {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}},
+        {"type": "text", "text": "describe"},
+    ]
+    image_only = {"model": "auto", "input": [{"role": "user", "content": [
+        {"type": "input_text", "text": ""},
+        {"type": "input_image", "image_url": "https://example.invalid/a.png"},
+    ]}]}
+    chat_only = responses_request_to_chat(image_only)
+    only_parts = next(m for m in chat_only["messages"] if m["role"] == "user")["content"]
+    assert len(only_parts) == 1 and only_parts[0]["type"] == "image_url"
+    text_only = {"model": "auto", "input": [{"role": "user", "content": [
+        {"type": "input_text", "text": ""}, {"type": "input_text", "text": "hello"},
+    ]}]}
+    chat_text = responses_request_to_chat(text_only)
+    assert next(m for m in chat_text["messages"] if m["role"] == "user")["content"] == "hello"
+    print("✅ test_image_content_drops_empty_text_blocks")
+
+
 if __name__ == "__main__":
     test_simple_text_request()
     test_array_input_request()
@@ -836,4 +876,6 @@ if __name__ == "__main__":
     test_parallel_tool_calls_roundtrip()
     test_tool_registry_and_identity_mapping()
     test_responses_multiagent_request_conversion_and_schema_sanitization()
-    print(f"\n🎉 All {22} tests passed!")
+    test_image_content_drops_empty_text_blocks()
+    test_empty_text_only_responses_input_returns_empty_string()
+    print(f"\n🎉 All {24} tests passed!")
