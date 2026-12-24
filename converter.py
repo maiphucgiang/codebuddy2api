@@ -3263,6 +3263,10 @@ def _route_chat(payload, body, rid, *, tried=()):
         if isinstance(routed_model, str) and routed_model.startswith("kimi-k3.2-flash"):
             cleaned_messages = clean_empty_content(body.get("messages") or [])
             if cleaned_messages != body.get("messages"):
+                if not cleaned_messages:
+                    raise HTTPException(status_code=400, detail={"error": {
+                        "message": "历史消息为空内容，清洗后无有效消息，请补充有效输入",
+                        "type": "invalid_request_error", "code": "empty_messages_after_cleanup"}})
                 body = {**body, "messages": cleaned_messages}
         body, merged_runs, merged_messages = merge_intl_user_images(body, profile)
         body = apply_system_prompt_mode(body, profile, CONFIG.get("prompt_mode", "empty"))

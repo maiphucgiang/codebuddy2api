@@ -84,6 +84,10 @@ class NormalizationTests(unittest.TestCase):
             {"role": "system", "content": "keep rules"},
             {"role": "assistant", "content": "", "reasoning_content": "thought"},
             {"role": "assistant", "content": None},
+            {"role": "system", "content": []},
+            {"role": "assistant", "content": [], "reasoning_content": "x"},
+            {"role": "assistant", "content": "", "function_call": {"name": "legacy_f", "arguments": "{}"}},
+            {"role": "function", "name": "legacy_f", "content": "ok"},
             {"role": "assistant", "content": None, "tool_calls": tool_calls},
             {"role": "tool", "tool_call_id": "c1", "content": ""},
             {"role": "user", "content": [
@@ -101,6 +105,8 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(messages, original)
         expected = [
             {"role": "system", "content": "keep rules"},
+            {"role": "assistant", "content": "", "function_call": {"name": "legacy_f", "arguments": "{}"}},
+            {"role": "function", "name": "legacy_f", "content": "ok"},
             {"role": "assistant", "content": None, "tool_calls": tool_calls},
             {"role": "tool", "tool_call_id": "c1", "content": ""},
             {"role": "user", "content": [deepcopy(IMAGE), {"type": "text", "text": " "}]},
@@ -111,7 +117,7 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(out, expected)
         self.assertIs(clean_empty_content(out), out)
         degenerate = [{"role": "assistant", "content": ""}]
-        self.assertIs(clean_empty_content(degenerate), degenerate)
+        self.assertEqual(clean_empty_content(degenerate), [])
 
 
 class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
@@ -141,6 +147,19 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
             self.fx.post_ok("chat/completions", body, {"intl-work"})
         self.assertEqual(sum(m["role"] == "user" for m in fixtures.request_json(self.fx.requests[-1])["messages"]), 1)
 
+    def test_all_empty_history_returns_local_400_and_releases_lease(self):
+        self.fx.configure(profiles=("intl-work",))
+        self.fx.account_catalogs({"intl-work": [model(id="kimi-k3.2-flash")]})
+        self.fx.requests.clear()
+        body = {"model": "kimi-k3.2-flash",
+                "messages": [{"role": "system", "content": ""}, {"role": "assistant", "content": []}]}
+        with patch.dict(gateway.CONFIG, prompt_mode="empty"):
+            response = self.fx.client.post("/v1/chat/completions", json=body)
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["code"], "empty_messages_after_cleanup")
+        self.assertEqual(self.fx.requests, [])
+        self.assertEqual(self.fx.pool._capacity._counts, {})
+
     def test_three_protocols_strip_empty_assistant_and_empty_text_blocks(self):
         for profile in ("cn-cli", "intl-work"):
             catalog = [model(id="kimi-k3.2-flash"), model()]
@@ -166,7 +185,8 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
                             empty_text = {"type": "input_text", "text": ""}
                         image_item = body[key][0]
                         body[key] = [
-                            {"role": "user", "content": "before"},
+                            {"role": "system", "content": []}
+                            if protocol == "chat/completions" else {"role": "user", "content": "before"},
                             ghost,
                             image_item,
                             {"role": "user", "content": [empty_text, {"type": "text", "text": "after"}]
@@ -182,7 +202,7 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
                                 and message.get("content") in (None, ""),
                                 sent_messages,
                             )
-                            if profile == "cn-cli" and isinstance(message.get("content"), list):
+                            if isinstance(message.get("content"), list):
                                 for part in message["content"]:
                                     self.assertFalse(part.get("type") == "text" and part.get("text") == "", part)
                         self.assertGreaterEqual(len(images(sent)), 1)

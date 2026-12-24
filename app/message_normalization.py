@@ -43,7 +43,7 @@ def merge_intl_user_images(body, profile):
                     raise _invalid()
                 content = item.get("content")
                 if isinstance(content, str):
-                    content = [{"type": "text", "text": content}]
+                    content = [{"type": "text", "text": content}] if content else []
                 if not isinstance(content, list) or any(not isinstance(part, dict) for part in content):
                     raise _invalid()
                 if offset:
@@ -63,7 +63,7 @@ def _is_empty_text_part(part):
 def clean_empty_content(messages):
     """Strip zero-length text blocks and empty system/assistant turns rejected by strict upstreams.
 
-    Assistants with tool_calls and non-empty whitespace text blocks are preserved.
+    Assistants with tool_calls or function_call and non-empty whitespace text blocks are preserved.
     """
     result = []
     changed = False
@@ -80,7 +80,7 @@ def clean_empty_content(messages):
                 changed = True
                 if parts:
                     next_message = {**message, "content": parts}
-                elif role == "assistant" and message.get("tool_calls"):
+                elif role == "assistant" and (message.get("tool_calls") or message.get("function_call")):
                     next_message = {**message, "content": None}
                 elif role in ("assistant", "system"):
                     continue
@@ -88,11 +88,13 @@ def clean_empty_content(messages):
                     next_message = {**message, "content": ""}
         next_role = next_message.get("role")
         next_content = next_message.get("content")
-        if next_role == "assistant" and not next_message.get("tool_calls") and next_content in (None, ""):
+        next_empty = next_content is None or next_content == "" or next_content == []
+        has_calls = bool(next_message.get("tool_calls") or next_message.get("function_call"))
+        if next_role == "assistant" and not has_calls and next_empty:
             changed = True
             continue
-        if next_role == "system" and next_content in (None, ""):
+        if next_role == "system" and next_empty:
             changed = True
             continue
         result.append(next_message)
-    return result if (changed and result) else messages
+    return result if changed else messages
