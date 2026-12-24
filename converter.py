@@ -44,7 +44,8 @@ import uvicorn as uvicorn  # Keep the existing embedding/test hook.
 
 try:
     from app.desensitize import (apply_system_prompt_mode, desensitize_body,
-                                 desensitize_channel_body, system_as_user_body)
+                                 desensitize_channel_body, ensure_channel_system_body,
+                                 system_as_user_body)
 except ImportError:  # Disable desensitization when its module is unavailable.
     def desensitize_body(body, roles=("system",), desensitize_harness_user=False,
                          desensitize_tools=False, compact_harness=False,
@@ -58,6 +59,9 @@ except ImportError:  # Disable desensitization when its module is unavailable.
         return body
 
     def apply_system_prompt_mode(body, profile, mode):
+        return body
+
+    def ensure_channel_system_body(body, profile):
         return body
 
 from app.adapters.responses_adapter import (
@@ -3262,6 +3266,7 @@ def _route_chat(payload, body, rid, *, tried=()):
             body = {**body, "model": routed_model}
         body, merged_runs, merged_messages = merge_intl_user_images(body, profile)
         body = apply_system_prompt_mode(body, profile, CONFIG.get("prompt_mode", "empty"))
+        body = ensure_channel_system_body(body, profile)
         if body is not canonical:
             _guard_request_size(body)
         if merged_runs:
