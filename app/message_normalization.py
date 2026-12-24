@@ -44,7 +44,7 @@ def merge_intl_user_images(body, profile):
                     raise _invalid()
                 content = item.get("content")
                 if isinstance(content, str):
-                    content = [{"type": "text", "text": content}]
+                    content = [{"type": "text", "text": content}] if content else []
                 if not isinstance(content, list) or any(not isinstance(part, dict) for part in content):
                     raise _invalid()
                 for part in content:
@@ -64,3 +64,47 @@ def merge_intl_user_images(body, profile):
             merged_messages += len(run) - 1
         index = end
     return ({**body, "messages": result} if runs else body), runs, merged_messages
+
+
+def _is_empty_text_part(part):
+    return isinstance(part, dict) and part.get("type") == "text" and part.get("text") == ""
+
+
+def clean_empty_content(messages):
+    """Strip zero-length text blocks and empty system/assistant turns rejected by strict upstreams.
+
+    Assistants with tool_calls or function_call and non-empty whitespace text blocks are preserved.
+    """
+    result = []
+    changed = False
+    for message in messages:
+        if not isinstance(message, dict):
+            result.append(message)
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        next_message = message
+        if isinstance(content, list):
+            parts = [part for part in content if not _is_empty_text_part(part)]
+            if len(parts) != len(content):
+                changed = True
+                if parts:
+                    next_message = {**message, "content": parts}
+                elif role == "assistant" and (message.get("tool_calls") or message.get("function_call")):
+                    next_message = {**message, "content": None}
+                elif role in ("assistant", "system"):
+                    continue
+                else:
+                    next_message = {**message, "content": ""}
+        next_role = next_message.get("role")
+        next_content = next_message.get("content")
+        next_empty = next_content is None or next_content == "" or next_content == []
+        has_calls = bool(next_message.get("tool_calls") or next_message.get("function_call"))
+        if next_role == "assistant" and not has_calls and next_empty:
+            changed = True
+            continue
+        if next_role == "system" and next_empty:
+            changed = True
+            continue
+        result.append(next_message)
+    return result if changed else messages
