@@ -297,7 +297,7 @@ def _convert_content_blocks(blocks: list) -> str | list[dict]:
             continue
         if block.get("type") == "text":
             text = block.get("text", "")
-            if isinstance(text, str) and text:
+            if text != "":
                 parts.append({"type": "text", "text": text})
         elif block.get("type") == "image":
             source = block.get("source")

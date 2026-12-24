@@ -46,6 +46,24 @@ class NormalizationTests(unittest.TestCase):
                                                if isinstance(item["content"], str) else item["content"])
                                   if part.get("type") == "text"]
                 self.assertEqual("\n\n".join(texts), "\n\n".join(expected_texts))
+                expected_blocks = []
+                pending_text = []
+                for item in original["messages"]:
+                    parts_list = ([{"type": "text", "text": item["content"]}]
+                                  if isinstance(item["content"], str) else item["content"])
+                    for part in parts_list:
+                        if part.get("type") == "text" and part.get("text", "").strip():
+                            pending_text.append(part["text"])
+                        elif part.get("type") == "text":
+                            continue
+                        else:
+                            if pending_text:
+                                expected_blocks.append({"type": "text", "text": "\n\n".join(pending_text)})
+                                pending_text = []
+                            expected_blocks.append(deepcopy(part))
+                if pending_text:
+                    expected_blocks.append({"type": "text", "text": "\n\n".join(pending_text)})
+                self.assertEqual(blocks, expected_blocks)
                 next(part for part in blocks if part["type"] == "image_url")["image_url"]["detail"] = "high"
                 self.assertEqual(body, original)
         body = {"messages": [user([deepcopy(IMAGE)]), user([deepcopy(IMAGE)])]}
@@ -71,6 +89,21 @@ class NormalizationTests(unittest.TestCase):
             self.assertTrue(all(text.strip() for text in texts))
             self.assertEqual(texts, ["alpha\n\nbeta", "omega"])
             self.assertEqual(body, original)
+        self.assertEqual(blocks, [{"type": "text", "text": "alpha\n\nbeta"},
+                                  deepcopy(IMAGE), deepcopy(IMAGE),
+                                  {"type": "text", "text": "omega"}])
+        cached = {"type": "text", "text": "cached", "cache_control": {"type": "ephemeral"}}
+        with_meta = {"messages": [
+            user([{"type": "text", "text": "first"}, deepcopy(cached)]),
+            user([{"type": "text", "text": "last"}, deepcopy(IMAGE)]),
+        ]}
+        merged_meta, runs, _ = merge_intl_user_images(with_meta, "intl-work")
+        self.assertEqual(runs, 1)
+        self.assertEqual(merged_meta["messages"][0]["content"], [
+            {"type": "text", "text": "first"}, cached,
+            {"type": "text", "text": "last"}, deepcopy(IMAGE),
+        ])
+        self.assertIsNot(merged_meta["messages"][0]["content"][1], cached)
         only_images = {"messages": [user([deepcopy(IMAGE)]), user([deepcopy(IMAGE)])]}
         merged_only, runs, _ = merge_intl_user_images(only_images, "intl-work")
         self.assertEqual(runs, 1)
@@ -158,6 +191,14 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
             response = self.fx.client.post("/v1/chat/completions", json=body)
         self.assertEqual(response.status_code, 413, response.text)
         self.assertEqual(self.fx.requests, [])
+        self.assertEqual(self.fx.pool._capacity._counts, {})
+
+        self.fx.requests.clear()
+        with patch.object(gateway, "_guard_request_size", wraps=gateway._guard_request_size) as guard:
+            self.fx.post_ok("chat/completions", body, {"intl-work"})
+        self.assertEqual(guard.call_count, 2)
+        self.assertEqual(guard.call_args_list[-1].args[0]["messages"],
+                         fixtures.request_json(self.fx.requests[-1])["messages"])
         self.assertEqual(self.fx.pool._capacity._counts, {})
 
     def test_international_to_domestic_failover_uses_the_unmerged_canonical_body(self):

@@ -662,6 +662,17 @@ def test_tool_registry_and_identity_mapping():
     print("✅ test_tool_registry_and_identity_mapping")
 
 
+def test_empty_text_only_responses_input_returns_empty_string():
+    """Pure empty input_text blocks yield an empty string instead of str(content)."""
+    req = {"model": "auto", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": ""}, ""]},
+    ]}
+    chat = responses_request_to_chat(req)
+    user_msg = next(m for m in chat["messages"] if m["role"] == "user")
+    assert user_msg["content"] == ""
+    print("✅ test_empty_text_only_responses_input_returns_empty_string")
+
+
 def test_responses_multiagent_request_conversion_and_schema_sanitization():
     """Verify responses_request_to_chat converts tools, strips encrypted markers, and maps tool_choice and history."""
     req = {
@@ -866,4 +877,5 @@ if __name__ == "__main__":
     test_tool_registry_and_identity_mapping()
     test_responses_multiagent_request_conversion_and_schema_sanitization()
     test_image_content_drops_empty_text_blocks()
-    print(f"\n🎉 All {23} tests passed!")
+    test_empty_text_only_responses_input_returns_empty_string()
+    print(f"\n🎉 All {24} tests passed!")

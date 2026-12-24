@@ -38,6 +38,7 @@ def merge_intl_user_images(body, profile):
         else:
             attributes = {key: value for key, value in run[0].items() if key not in ("role", "content")}
             parts = []
+            text_parts = []
             for item in run:
                 if {key: value for key, value in item.items() if key not in ("role", "content")} != attributes:
                     raise _invalid()
@@ -47,17 +48,17 @@ def merge_intl_user_images(body, profile):
                 if not isinstance(content, list) or any(not isinstance(part, dict) for part in content):
                     raise _invalid()
                 for part in content:
-                    part_type = part.get("type")
-                    if part_type == "text":
-                        text = part.get("text")
-                        if not isinstance(text, str) or not text.strip():
-                            continue
-                        if parts and parts[-1].get("type") == "text":
-                            parts[-1]["text"] += "\n\n" + text
-                        else:
-                            parts.append(deepcopy(part))
-                    else:
-                        parts.append(deepcopy(part))
+                    if (part.get("type") == "text" and set(part.keys()) == {"type", "text"}
+                            and isinstance(part.get("text"), str)):
+                        if part["text"].strip():
+                            text_parts.append(part["text"])
+                        continue
+                    if text_parts:
+                        parts.append({"type": "text", "text": "\n\n".join(text_parts)})
+                        text_parts = []
+                    parts.append(deepcopy(part))
+            if text_parts:
+                parts.append({"type": "text", "text": "\n\n".join(text_parts)})
             result.append({**deepcopy(attributes), "role": "user", "content": parts})
             runs += 1
             merged_messages += len(run) - 1
