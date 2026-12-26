@@ -5681,7 +5681,7 @@ async def _routed_fetch(payload, canonical, model_name, rid, t0, fetch, routed, 
     while True:
         try:
             collected = await fetch(routed, cred, headers, url)
-            if tried:
+            if recovered is not None:
                 # Recover the earlier attempt without erasing a newer failure.
                 observe_recovery(recovered)
             return collected

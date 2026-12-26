@@ -610,6 +610,52 @@ class StreamFailoverTests(fixtures.RegionRoutingTests):
         self.assertEqual(len(self.failover_lines()), 1, self.failover_lines())
         self.stream = True
 
+    def configure_model_routes(self):
+        """Bind an aggregate model with two routes served by different profiles."""
+        self.configure(profiles=("cn-cli", "intl-work"),
+                       tables={"cn-cli": [fixtures.model("route-first")],
+                               "intl-work": [fixtures.model("route-second")]})
+        self.enterContext(patch.object(converter.model_policy, "resolve", return_value="route-first"))
+        self.enterContext(patch.object(converter.model_policy, "route_candidates",
+                                       return_value=["route-first", "route-second"]))
+
+    def test_route_failover_recovery_is_audited_as_success(self):
+        """Audit non-streaming model-route recovery as success rather than keeping the first error."""
+        self.configure_model_routes()
+        store, client = self.audited_client()
+        self.poison_with_status(429)
+        response = client.post("/v1/chat/completions",
+                               json=self.payload(selected_model="route-alias", stream=False))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["choices"][0]["message"]["content"], "ok")
+        sent = [request for request in self.requests if request.url.path == "/v2/chat/completions"]
+        self.assertEqual(len(sent), 2, sent)
+        self.assertEqual(fixtures.request_json(sent[0])["model"], "route-first")
+        self.assertEqual(fixtures.request_json(sent[1])["model"], "route-second")
+        record = self.only_record(store)
+        self.assertEqual(record["outcome"], "success", record)
+        self.assertFalse(record.get("error_code"), record)
+        markers = [attempt for attempt in record["attempts"]
+                   if attempt.get("stage") == "failover_recovered"]
+        self.assertEqual([attempt.get("code") for attempt in markers], ["upstream_429"],
+                         record["attempts"])
+
+    def test_route_failover_with_newer_filter_failure_keeps_filter_error(self):
+        """Do not clear a replacement route's content-filter failure when recovering the first error."""
+        self.configure_model_routes()
+        store, client = self.audited_client()
+        with patch.object(fixtures, "success_sse", filtered_sse):
+            self.poison_once = True
+            self.poison_with_status(429)
+            response = client.post("/v1/chat/completions",
+                                   json=self.payload(selected_model="route-alias", stream=False))
+        self.assertEqual(response.status_code, 200, response.text)
+        record = self.only_record(store)
+        self.assertEqual(record["outcome"], "error", record)
+        self.assertEqual(record["error_code"], "content_filter", record)
+        self.assertNotIn("failover_recovered",
+                         json.dumps(record["attempts"], ensure_ascii=False), record["attempts"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
