@@ -97,7 +97,7 @@ from app.inference_resources import (AccountCapacity, InferenceResourcesMiddlewa
 from app.request_context import SessionIdentifierError, build_attempt_headers, current_context, session_conversation_id
 from app.reasoning import catalog_default_effort, resolve_reasoning_effort, thinking_mode
 from app import model_capabilities
-from app.message_normalization import clean_empty_content, merge_intl_user_images
+from app.message_normalization import backfill_reasoning, clean_empty_content, merge_intl_user_images
 from app.adapters.chat_input import normalize_chat_messages
 from app.model_catalog_view import INTERNATIONAL as SHARED_INTL_PROFILES, share_models
 from app.catalog_index import CatalogIndex
@@ -4189,9 +4189,12 @@ def _prepare_chat_body(body: dict, *, region=None, session_payload=None) -> dict
 
 
 def _upstream_chat_body(body: dict) -> dict:
-    """Exclude process-local metadata from both wire JSON and its byte budget."""
-    return {key: value for key, value in body.items()
+    """Build wire JSON with ingested reasoning and without process-local metadata."""
+    wire = {key: value for key, value in body.items()
             if key is not _REQUEST_POLICY_KEY and not (isinstance(key, str) and key.startswith("_"))}
+    if isinstance(wire.get("messages"), list):
+        wire["messages"] = backfill_reasoning(wire["messages"])
+    return wire
 
 
 def _guard_request_size(body: dict) -> int:

@@ -1,5 +1,6 @@
 """Verify international image-run normalization without changing domestic requests or replay policy."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -9,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
 from fastapi import HTTPException
 import converter as gateway
-from app.message_normalization import clean_empty_content, merge_intl_user_images
+from app.message_normalization import backfill_reasoning, clean_empty_content, merge_intl_user_images
 from app.request_context import RequestContext
 import test_api_flow as fixtures
 from test_model_capabilities import IMAGE, image_payload, model
@@ -163,12 +164,15 @@ class NormalizationTests(unittest.TestCase):
             {"role": "assistant", "content": [{"type": "text", "text": ""}], "tool_calls": tool_calls},
             {"role": "user", "content": ""},
             {"role": "assistant", "content": [{"type": "text", "text": ""}]},
+            {"role": "assistant", "content": "", "reasoning": ""},
         ]
         original = deepcopy(messages)
         out = clean_empty_content(messages)
         self.assertEqual(messages, original)
         expected = [
             {"role": "system", "content": "keep rules"},
+            {"role": "assistant", "content": "", "reasoning_content": "thought"},
+            {"role": "assistant", "content": [], "reasoning_content": "x"},
             {"role": "assistant", "content": "", "function_call": {"name": "legacy_f", "arguments": "{}"}},
             {"role": "function", "name": "legacy_f", "content": "ok"},
             {"role": "assistant", "content": None, "tool_calls": tool_calls},
@@ -183,6 +187,100 @@ class NormalizationTests(unittest.TestCase):
         degenerate = [{"role": "assistant", "content": ""}]
         self.assertEqual(clean_empty_content(degenerate), [])
 
+    def test_clean_empty_content_keeps_reasoning_only_turns_with_cleaned_blocks(self):
+        messages = [
+            {"role": "assistant", "content": [{"type": "text", "text": ""}], "reasoning_content": "rc"},
+            {"role": "assistant", "content": [{"type": "text", "text": ""}], "reasoning": "r"},
+        ]
+        out = clean_empty_content(messages)
+        self.assertEqual(out, [
+            {"role": "assistant", "content": None, "reasoning_content": "rc"},
+            {"role": "assistant", "content": None, "reasoning": "r"},
+        ])
+
+    def test_backfill_reasoning_moves_only_missing_empty_or_null_assistant_reasoning(self):
+        messages = [
+            {"role": "assistant", "content": "a", "reasoning": "EXPLICIT", "reasoning_content": "RC_KEEP"},
+            {"role": "assistant", "content": "b", "reasoning": "", "reasoning_content": "FILL_EMPTY"},
+            {"role": "assistant", "content": "c", "reasoning": None, "reasoning_content": "FILL_NULL"},
+            {"role": "assistant", "content": None, "reasoning_content": "ONLY_RC"},
+            {"role": "assistant", "content": "d", "reasoning_content": ""},
+            {"role": "assistant", "content": "e"},
+            {"role": "user", "content": "u", "reasoning_content": "user_rc"},
+            {"role": "assistant", "content": "f", "reasoning": {}, "reasoning_content": "KEEP_INVALID_DICT"},
+            {"role": "assistant", "content": "g", "reasoning": False, "reasoning_content": "KEEP_FALSE"},
+            {"role": "assistant", "content": "h", "reasoning": 0, "reasoning_content": "KEEP_ZERO"},
+            {"role": "assistant", "content": "i", "reasoning": ["x"], "reasoning_content": "KEEP_LIST"},
+        ]
+        original = deepcopy(messages)
+        out = backfill_reasoning(messages)
+        self.assertEqual(messages, original)
+        self.assertIsNot(out, messages)
+        self.assertEqual(out[0], messages[0])
+        for idx, expected in ((1, "FILL_EMPTY"), (2, "FILL_NULL"), (3, "ONLY_RC")):
+            self.assertEqual(out[idx]["reasoning"], expected)
+            self.assertNotIn("reasoning_content", out[idx])
+        self.assertEqual(out[4:7], messages[4:7])
+        self.assertEqual(out[7:], messages[7:])
+        self.assertIs(backfill_reasoning(out), out)
+        passthrough = [{"role": "user", "content": "only user"}]
+        self.assertIs(backfill_reasoning(passthrough), passthrough)
+
+    def test_upstream_chat_body_backfills_wire_only_and_strips_private_keys(self):
+        body: dict = {
+            "model": "kimi-k3.2-flash",
+            "_private": {"keep": False},
+            "_request_policy_test": {"budget": 1},
+            "messages": [
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": "", "reasoning_content": "thought"},
+                {"role": "user", "content": "q2"},
+            ],
+        }
+        body[gateway._REQUEST_POLICY_KEY] = object()
+        original = deepcopy(body["messages"])
+        wire = gateway._upstream_chat_body(body)
+        self.assertEqual(body["messages"], original)
+        self.assertFalse(any(isinstance(k, str) and k.startswith("_") for k in wire))
+        wire_assistant = next(m for m in wire["messages"] if m["role"] == "assistant")
+        self.assertEqual(wire_assistant["reasoning"], "thought")
+        self.assertNotIn("reasoning_content", wire_assistant)
+        self.assertEqual(wire_assistant["content"], "")
+        self.assertNotIn("reasoning", wire["messages"][0])
+
+    def test_backfilled_reasoning_counts_toward_request_size_budget(self):
+        stripped = {
+            "model": "kimi-k3.2-flash",
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "thinking text"},
+                {"role": "user", "content": "next"},
+            ],
+        }
+        body = deepcopy(stripped)
+        body["messages"][1]["reasoning_content"] = "长思考内容" * 500
+        stripped_size = gateway._guard_request_size(stripped)
+        wire_size = gateway._guard_request_size(body)
+        self.assertGreater(wire_size, stripped_size + 1000)
+        encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        expected_wire = gateway._upstream_chat_body(body)
+        expected_assistant = expected_wire["messages"][1]
+        self.assertEqual(expected_assistant["reasoning"], "长思考内容" * 500)
+        self.assertNotIn("reasoning_content", expected_assistant)
+        self.assertEqual(wire_size, len(encoder.encode(expected_wire).encode("utf-8")))
+        double_body = deepcopy(body)
+        double_body["messages"][1]["reasoning"] = double_body["messages"][1]["reasoning_content"]
+        double_size = len(encoder.encode(double_body).encode("utf-8"))
+        self.assertGreater(double_size, wire_size)
+        limit = (wire_size + double_size) // 2
+        with patch.dict(gateway.CONFIG, {"max_request_bytes": limit}):
+            self.assertEqual(gateway._guard_request_size(body), wire_size)
+            with self.assertRaises(HTTPException) as ctx:
+                gateway._guard_request_size(double_body)
+            self.assertEqual(ctx.exception.status_code, 413)
+            detail = getattr(ctx.exception, "detail")
+            self.assertIsInstance(detail, dict)
+            self.assertEqual(detail["error"]["code"], "request_too_large")
 
 class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
     def test_three_protocols_both_modes_only_international_bodies_are_merged(self):
@@ -286,68 +384,88 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
         self.assertEqual(self.fx.requests, [])
         self.assertEqual(self.fx.pool._capacity._counts, {})
 
-    def test_three_protocols_strip_empty_assistant_and_empty_text_blocks(self):
+    def test_three_protocols_keep_reasoning_turns_and_backfill_wire_reasoning(self):
         for profile in ("cn-cli", "intl-work"):
             catalog = [model(id="kimi-k3.2-flash"), model()]
             self.fx.configure(profiles=(profile,), tables={profile: catalog})
             self.fx.account_catalogs({profile: catalog})
-            for protocol in fixtures.fixtures.GENERATIONS:
-                for stream in (False, True):
-                    with self.subTest(profile=profile, protocol=protocol, stream=stream):
-                        self.fx.requests.clear()
-                        body = image_payload(self.fx, protocol, stream=stream)
-                        body["model"] = "kimi-k3.2-flash"
-                        if protocol == "chat/completions":
-                            key = "messages"
-                            ghost = {"role": "assistant", "content": "", "reasoning_content": "thought"}
-                            empty_text = {"type": "text", "text": ""}
-                        elif protocol == "messages":
-                            key = "messages"
-                            ghost = {"role": "assistant", "content": [{"type": "thinking", "thinking": "thought"}]}
-                            empty_text = {"type": "text", "text": ""}
-                        else:
-                            key = "input"
-                            ghost = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought"}]}
-                            empty_text = {"type": "input_text", "text": ""}
-                        image_item = body[key][0]
-                        body[key] = [
-                            {"role": "system", "content": []}
-                            if protocol == "chat/completions" else {"role": "user", "content": "before"},
-                            ghost,
-                            image_item,
-                            {"role": "user", "content": [empty_text, {"type": "text", "text": "after"}]
-                             if protocol == "chat/completions" else [empty_text]},
-                        ]
-                        self.fx.post_ok(protocol, body, {profile})
-                        sent = fixtures.request_json(self.fx.requests[-1])
-                        sent_messages = sent["messages"]
-                        for message in sent_messages:
-                            self.assertFalse(
-                                message["role"] in ("system", "assistant")
-                                and not message.get("tool_calls")
-                                and message.get("content") in (None, ""),
-                                sent_messages,
-                            )
-                            if isinstance(message.get("content"), list):
-                                for part in message["content"]:
-                                    self.assertFalse(part.get("type") == "text" and part.get("text") == "", part)
-                        self.assertGreaterEqual(len(images(sent)), 1)
-        for model_id, expected_kept in (("kimi-k3.2-flash", False), ("shared-model", True)):
-            with self.subTest(scoped_model=model_id):
-                self.fx.requests.clear()
-                body = {
-                    "model": model_id,
-                    "stream": False,
-                    "messages": [
-                        {"role": "user", "content": "q1"},
-                        {"role": "assistant", "content": "", "reasoning_content": "r"},
-                        {"role": "user", "content": "q2"},
-                    ],
-                }
-                self.fx.post_ok("chat/completions", body, {"intl-work"})
-                sent = fixtures.request_json(self.fx.requests[-1])
-                assistants = [m for m in sent["messages"] if m["role"] == "assistant"]
-                self.assertEqual(len(assistants), 1 if expected_kept else 0)
+            for model_id in ("kimi-k3.2-flash", "shared-model"):
+                for protocol in fixtures.fixtures.GENERATIONS:
+                    for stream in (False, True):
+                        with self.subTest(profile=profile, model=model_id, protocol=protocol, stream=stream):
+                            self.fx.requests.clear()
+                            body = image_payload(self.fx, protocol, stream=stream)
+                            body["model"] = model_id
+                            key = "input" if protocol == "responses" else "messages"
+                            if protocol == "chat/completions":
+                                ghost = {"role": "assistant", "content": "", "reasoning_content": "thought"}
+                            elif protocol == "messages":
+                                ghost = {"role": "assistant", "content": [{"type": "thinking", "thinking": "thought"}]}
+                            else:
+                                ghost = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought"}]}
+                            image_item = body[key][0]
+                            if model_id == "kimi-k3.2-flash":
+                                empty_text = {"type": "input_text", "text": ""} if protocol == "responses" else {"type": "text", "text": ""}
+                                tail_text = {"type": "input_text", "text": "after"} if protocol == "responses" else {"type": "text", "text": "after"}
+                                user_tail = {"role": "user", "content": [empty_text, tail_text]}
+                            else:
+                                user_tail = {"role": "user", "content": "after"}
+                            body[key] = [ghost, image_item, user_tail]
+                            original = deepcopy(body)
+                            self.fx.post_ok(protocol, body, {profile})
+                            self.assertEqual(body, original)
+                            sent = fixtures.request_json(self.fx.requests[-1])
+                            sent_messages = sent["messages"]
+                            assistants = [m for m in sent_messages if m["role"] == "assistant"]
+                            thought_turns = [m for m in assistants if m.get("reasoning") == "thought"]
+                            self.assertEqual(len(thought_turns), 1, sent_messages)
+                            self.assertNotIn("reasoning_content", thought_turns[0])
+                            if model_id == "kimi-k3.2-flash":
+                                for message in assistants:
+                                    if not message.get("tool_calls") and message.get("content") in (None, "", []):
+                                        self.assertTrue(message.get("reasoning"), sent_messages)
+                                for message in sent_messages:
+                                    if isinstance(message.get("content"), list):
+                                        for part in message["content"]:
+                                            self.assertFalse(part.get("type") == "text" and part.get("text") == "", part)
+                            self.assertGreaterEqual(len(images(sent)), 1)
+
+    def test_kimi_cleans_only_reasoningless_empty_assistant_turns(self):
+        self.fx.configure(profiles=("cn-cli",), tables={"cn-cli": [model(id="kimi-k3.2-flash"), model()]})
+        catalog = [model(id="kimi-k3.2-flash"), model()]
+        self.fx.account_catalogs({"cn-cli": catalog})
+        self.fx.requests.clear()
+        body = {"model": "kimi-k3.2-flash", "stream": False, "messages": [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "", "reasoning_content": "thought"},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": "已有正文", "reasoning_content": ""},
+            {"role": "user", "content": "q3"},
+            {"role": "assistant", "content": "", "reasoning": "explicit-r"},
+            {"role": "user", "content": "q4"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "q5"},
+        ]}
+        self.fx.post_ok("chat/completions", body, {"cn-cli"})
+        sent = fixtures.request_json(self.fx.requests[-1])
+        assistants = [m for m in sent["messages"] if m["role"] == "assistant"]
+        self.assertEqual([m.get("reasoning") for m in assistants], ["thought", None, "explicit-r"])
+        self.assertEqual(assistants[1]["content"], "已有正文")
+
+    def test_non_string_reasoning_passes_to_wire_for_upstream_validation(self):
+        self.fx.configure(profiles=("cn-cli",))
+        self.fx.account_catalogs({"cn-cli": [model(id="kimi-k3.2-flash"), model()]})
+        self.fx.requests.clear()
+        body = {"model": "kimi-k3.2-flash", "stream": False, "messages": [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "ok", "reasoning": {}, "reasoning_content": "rc"},
+            {"role": "user", "content": "q2"},
+        ]}
+        self.fx.post_ok("chat/completions", body, {"cn-cli"})
+        sent = fixtures.request_json(self.fx.requests[-1])
+        assistants = [m for m in sent["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistants), 1)
+        self.assertEqual(assistants[0]["reasoning"], {})
 
     def test_unmergeable_runs_release_capacity_without_calling_upstream(self):
         self.fx.configure(profiles=("intl-work",))

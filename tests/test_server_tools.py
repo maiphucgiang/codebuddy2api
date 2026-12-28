@@ -993,6 +993,36 @@ class ServerToolEndpointTests(fixtures.RegionRoutingTests):
         self.assertIn("WebSearch", [t["function"]["name"] for t in self.posted_tools()[0]])
         self.assertEqual(fixtures.request_json(self.tool_requests[0])["max_results"], 3)
 
+    def test_chat_web_search_continuation_wire_carries_reasoning(self):
+        first = sse([
+            {"id": "r1", "choices": [{"index": 0, "delta": {
+                "role": "assistant", "reasoning_content": "thinking-1"}, "finish_reason": None}]},
+            {"id": "r1", "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function",
+                 "function": {"name": "WebSearch", "arguments": json.dumps({"query": QUERY})}}]},
+                "finish_reason": None}]},
+            {"id": "r1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+             "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}},
+        ])
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.chat_rounds = [first, final_round()]
+                self.chat_requests.clear()
+                self.tool_requests.clear()
+                payload = self.payload(stream=stream)
+                payload["web_search_options"] = {"search_context_size": "low"}
+                original = copy.deepcopy(payload)
+                response = self.client.post("/v1/chat/completions", json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(payload, original)
+                self.assertEqual(len(self.chat_requests), 2)
+                sent = fixtures.request_json(self.chat_requests[1])
+                called = next(m for m in sent["messages"]
+                              if m.get("role") == "assistant" and m.get("tool_calls"))
+                self.assertEqual(called["reasoning"], "thinking-1")
+                self.assertNotIn("reasoning_content", called)
+                self.assertEqual(sent["messages"][-1]["role"], "tool")
+
     def assert_valid_chat_sse(self, text):
         """Events must be framed by blank lines and the stream must end with [DONE]."""
         self.assertTrue(text.endswith("data: [DONE]\n\n"), text[-80:])

@@ -241,6 +241,73 @@ class UpstreamTests(Isolated):
         _, called = self.chat("[preview:tool=Read]", tools=tools)
         self.assertEqual(called[-1]["choices"][0]["finish_reason"], "tool_calls")
 
+    def test_chat_upstream_reads_reasoning_not_reasoning_content(self):
+        filler = "很长的历史思考内容" * 50
+
+        def prompt_tokens(extra):
+            messages = [
+                {"role": "user", "content": "查一下"},
+                {"role": "assistant", "content": "收到", **extra},
+                {"role": "user", "content": "继续"},
+            ]
+            response, events = self.chat("继续", messages=messages)
+            self.assertEqual(response.status_code, 200, response.text)
+            return events[-1]["usage"]["prompt_tokens"]
+
+        baseline = prompt_tokens({})
+        rc_only = prompt_tokens({"reasoning_content": filler})
+        r_only = prompt_tokens({"reasoning": filler})
+        self.assertEqual(rc_only, baseline)
+        self.assertGreater(r_only, baseline + 100)
+
+    def test_kimi_preview_11151_and_reasoning_type_contract(self):
+        base: list[dict] = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "next"},
+        ]
+        response, _ = self.chat("next", model="kimi-k3.2-flash", messages=base)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["code"], 11151)
+
+        rc_only = list(base)
+        rc_only[1] = {"role": "assistant", "content": "", "reasoning_content": "thought"}
+        response, _ = self.chat("next", model="kimi-k3.2-flash", messages=rc_only)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["code"], 11151)
+
+        r_ok = list(base)
+        r_ok[1] = {"role": "assistant", "content": "", "reasoning": "thought"}
+        response, _ = self.chat("next", model="kimi-k3.2-flash", messages=r_ok)
+        self.assertEqual(response.status_code, 200, response.text)
+
+        non_str_r = list(base)
+        non_str_r[1] = {"role": "assistant", "content": "ok", "reasoning": {}}
+        response, _ = self.chat("next", model="glm-5.1", messages=non_str_r)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["code"], 11101)
+
+        for bad in (
+            [{"role": "user", "content": "hi", "reasoning": {}}, {"role": "user", "content": "next"}],
+            [{"role": "user", "content": "hi"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function",
+                                                                 "function": {"name": "f", "arguments": "{}"}}]},
+             {"role": "tool", "tool_call_id": "t1", "content": "ok", "reasoning": False}],
+        ):
+            response, _ = self.chat("next", model="glm-5.1", messages=bad)
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(response.json()["code"], 11101)
+
+        filler = "非助手消息上的思考字段不应计入提示词长度" * 40
+        base_tokens = self._prompt_tokens([{"role": "user", "content": "hi"}])
+        rc_tokens = self._prompt_tokens([{"role": "user", "content": "hi", "reasoning_content": filler}])
+        self.assertEqual(rc_tokens, base_tokens)
+
+    def _prompt_tokens(self, messages):
+        response, events = self.chat("hi", model="glm-5.1", messages=messages)
+        self.assertEqual(response.status_code, 200, response.text)
+        return events[-1]["usage"]["prompt_tokens"]
+
     def test_oauth_signs_in_a_new_synthetic_account(self):
         manager = auth_oauth.OAuthManager()
         started = manager.start("cn")

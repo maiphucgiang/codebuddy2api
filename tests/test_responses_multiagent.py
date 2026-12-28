@@ -553,7 +553,7 @@ class ResponsesMultiAgentInterfaceTests(unittest.TestCase):
                         self.assertNotEqual(previous_name, active_name)
                         if prior[0] is None:
                             self.assertEqual(previous_name, prior[1])
-                        self.assertEqual(previous["reasoning_content"], "prior thought")
+                        self.assertEqual(previous["reasoning"], "prior thought")
                         self.assertEqual(sent["messages"][-1]["content"], "next task")
                         self.assertFalse(any(key.startswith("_") for key in sent))
                         data = (next(event["response"] for event in _parse_responses_sse_events(response.text)

@@ -187,7 +187,7 @@ class ReasoningEndpointTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 assistants = [m for m in sent[0]["messages"] if m["role"] == "assistant"]
                 self.assertEqual(len(assistants), 1)
-                self.assertEqual(assistants[0]["reasoning_content"], "firstsecond")
+                self.assertEqual(assistants[0]["reasoning"], "firstsecond")
                 self.assertNotIn("first", json.dumps(assistants[0]["content"]))
                 self.assertNotIn("signature-canary", json.dumps(sent))
 
@@ -213,7 +213,7 @@ class ReasoningEndpointTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 messages = sent[0]["messages"]
                 assistant = next(m for m in messages if m["role"] == "assistant")
-                self.assertEqual(assistant["reasoning_content"], "firstsecond")
+                self.assertEqual(assistant["reasoning"], "firstsecond")
                 self.assertEqual(assistant["tool_calls"][0]["id"], "call_shared")
                 self.assertEqual(messages[messages.index(assistant) + 1], {"role": "tool", "tool_call_id": "call_shared", "content": "43"})
 
@@ -237,7 +237,7 @@ class ReasoningEndpointTests(unittest.TestCase):
         messages = sent[0]["messages"]
         assistants = [m for m in messages if m["role"] == "assistant"]
         self.assertEqual(len(assistants), 1)
-        self.assertEqual(assistants[0]["reasoning_content"], "late reasoning")
+        self.assertEqual(assistants[0]["reasoning"], "late reasoning")
         self.assertEqual(assistants[0]["content"], "after tool")
         self.assertEqual(assistants[0]["tool_calls"][0]["id"], "call_first")
         self.assertEqual(messages[messages.index(assistants[0]) + 1]["tool_call_id"], "call_first")
@@ -264,7 +264,7 @@ class ReasoningEndpointTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 assistants = [m for m in sent[0]["messages"] if m["role"] == "assistant"]
                 self.assertEqual(len(assistants), 1)
-                self.assertEqual(assistants[0]["reasoning_content"], "same turn")
+                self.assertEqual(assistants[0]["reasoning"], "same turn")
                 self.assertEqual(assistants[0]["content"], "answer")
                 self.assertEqual(assistants[0]["tool_calls"][0]["id"], "call_1")
 
@@ -281,7 +281,7 @@ class ReasoningEndpointTests(unittest.TestCase):
         response, sent = self.post("responses", body)
         self.assertEqual(response.status_code, 200, response.text)
         assistants = [m for m in sent[0]["messages"] if m["role"] == "assistant"]
-        self.assertEqual([m["reasoning_content"] for m in assistants], ["before answer", "before tool", "after tool"])
+        self.assertEqual([m["reasoning"] for m in assistants], ["before answer", "before tool", "after tool"])
         self.assertEqual([m["content"] for m in assistants], ["answer", "", "done"])
 
     def test_responses_prefers_readable_content_over_its_summary(self):
@@ -291,7 +291,7 @@ class ReasoningEndpointTests(unittest.TestCase):
         response, sent = self.post("responses", body)
         self.assertEqual(response.status_code, 200, response.text)
         assistant = next(m for m in sent[0]["messages"] if m["role"] == "assistant")
-        self.assertEqual(assistant["reasoning_content"], "full content")
+        self.assertEqual(assistant["reasoning"], "full content")
 
     def test_opaque_or_malformed_reasoning_is_rejected_without_upstream(self):
         blocks = [{"type": "redacted_thinking", "data": "opaque-canary"}, {"type": "thinking", "thinking": 7},
