@@ -656,6 +656,22 @@ def install_admin(app, config, gateway):
             return JSONResponse({"revision": snapshot["revision"], "model": {"id": source, **rule}}, status_code=201)
         return await run_in_threadpool(apply)
 
+    @route("POST", "/admin/models/bulk-enabled")
+    async def models_bulk_enabled(request):
+        data = await _body(request)
+        if set(data) != {"revision", "ids", "enabled"}:
+            raise ValueError("批量启停只接受 revision、ids 和 enabled")
+        revision, ids, enabled = data["revision"], data["ids"], data["enabled"]
+        def apply():
+            with mutation_lock:
+                snapshot = control.update_models_enabled(ids, enabled, revision, known_models())
+            event("model.bulk_enabled", {"enabled": enabled, "count": len(ids)})
+            return JSONResponse({
+                "revision": snapshot["revision"], "ok": True,
+                "count": len(ids), "enabled": enabled,
+            })
+        return await run_in_threadpool(apply)
+
     @route("POST", "/admin/models/preview")
     async def models_create_preview(request):
         data = await _body(request)

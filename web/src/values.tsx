@@ -297,6 +297,7 @@ const eventActions: Record<string, MessageKey> = {
   "model.created": "logs.action.model_created",
   "model.updated": "logs.action.model_updated",
   "model.deleted": "logs.action.model_deleted",
+  "model.bulk_enabled": "logs.action.model_bulk_enabled",
   "session.revoke_failed": "logs.action.session_revoke_failed",
   account_changed: "logs.action.account_changed",
   key_created: "logs.action.key_created",

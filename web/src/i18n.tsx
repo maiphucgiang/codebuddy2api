@@ -450,6 +450,7 @@ const zh = {
   "logs.action.settings_updated": "设置已更新",
   "logs.action.model_created": "模型已创建",
   "logs.action.model_updated": "模型已更新",
+  "logs.action.model_bulk_enabled": "批量启停模型",
   "logs.action.model_deleted": "模型已删除",
   "logs.action.session_revoke_failed": "会话吊销失败",
   "logs.action.account_changed": "管理账户已修改",
@@ -712,6 +713,16 @@ const zh = {
   "models.routes.invalidId": "路由上游 ID 必须非空且不重复",
   "models.routes.invalidWeight": "路由权重必须是 0–1000 的有限数字",
   "models.routes.invalidPositive": "加权路由至少需要一条正权重路线",
+  "models.batch.mode": "多选",
+  "models.batch.selectAll": "全选",
+  "models.batch.selected": "已选 {count} 个",
+  "models.batch.enable": "批量打开",
+  "models.batch.disable": "批量关闭",
+  "models.batch.clear": "清空",
+  "models.batch.selectRow": "选择模型 {id}",
+  "models.batch.doneEnable": "已批量打开 {count} 个模型",
+  "models.batch.doneDisable": "已批量关闭 {count} 个模型",
+  "models.batch.unconfirmed": "后端未确认批量修改，请刷新后核验",
 } satisfies Record<string, string>;
 export type MessageKey = keyof typeof zh;
 
@@ -1173,6 +1184,7 @@ const en: Record<MessageKey, string> = {
   "logs.action.settings_updated": "Settings updated",
   "logs.action.model_created": "Model created",
   "logs.action.model_updated": "Model updated",
+  "logs.action.model_bulk_enabled": "Batch enable/disable models",
   "logs.action.model_deleted": "Model deleted",
   "logs.action.session_revoke_failed": "Session revoke failed",
   "logs.action.account_changed": "Admin account changed",
@@ -1446,6 +1458,16 @@ const en: Record<MessageKey, string> = {
   "models.routes.invalidWeight": "Route weights must be finite numbers from 0 to 1000.",
   "models.routes.invalidPositive":
     "A weighted route list needs at least one enabled positive weight.",
+  "models.batch.mode": "Multi-select",
+  "models.batch.selectAll": "Select all",
+  "models.batch.selected": "{count} selected",
+  "models.batch.enable": "Batch enable",
+  "models.batch.disable": "Batch disable",
+  "models.batch.clear": "Clear selection",
+  "models.batch.selectRow": "Select model {id}",
+  "models.batch.doneEnable": "Enabled {count} model(s)",
+  "models.batch.doneDisable": "Disabled {count} model(s)",
+  "models.batch.unconfirmed": "Backend did not confirm the batch update; refresh to verify",
 };
 
 const messages: Record<Lang, Record<string, string>> = { zh, en };

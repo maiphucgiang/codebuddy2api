@@ -119,6 +119,42 @@ class ControlStoreTests(unittest.TestCase):
         self.assertEqual(reopened.snapshot()["revision"], 1)
 
 
+    def test_bulk_enabled_updates_only_flag_atomically(self):
+        self.store.update_model("a", {"public_id": "alias-a", "keep_original": True,
+                                      "credential_ids": ["fp"]}, 0, ["a", "b"])
+        legacy = {"public_id": "legacy", "enabled": True, "keep_original": False,
+                  "region": "cn", "profile": None, "credential_ids": ["cn-account"]}
+        self.store._update(1, lambda state: state["models"].update({"legacy": legacy}))
+
+        state = self.store.update_models_enabled(["a", "b", "legacy"], False, 2, ["a", "b", "legacy"])
+        self.assertEqual(state["revision"], 3)  # One bump for the whole batch.
+        self.assertFalse(state["models"]["a"]["enabled"])
+        self.assertEqual(state["models"]["a"]["public_id"], "alias-a")
+        self.assertTrue(state["models"]["a"]["keep_original"])
+        self.assertEqual(state["models"]["a"]["credential_ids"], ["fp"])
+        self.assertEqual(state["models"]["b"], {
+            "public_id": "b", "upstream_id": "b", "custom": False, "enabled": False,
+            "keep_original": False, "region": None, "profile": None, "credential_ids": [],
+        })
+        # Legacy scope intersections survive toggling enabled.
+        self.assertFalse(state["models"]["legacy"]["enabled"])
+        self.assertEqual(state["models"]["legacy"]["region"], "cn")
+        self.assertEqual(state["models"]["legacy"]["credential_ids"], ["cn-account"])
+
+        # An unknown id aborts the batch with no partial writes and no revision bump.
+        with self.assertRaises(ValueError):
+            self.store.update_models_enabled(["a", "ghost"], True, 3, ["a", "b", "legacy"])
+        self.assertEqual(self.store.snapshot()["revision"], 3)
+        self.assertFalse(self.store.snapshot()["models"]["a"]["enabled"])
+
+        with self.assertRaises(ConflictError):
+            self.store.update_models_enabled(["a"], True, 2, ["a"])
+        for bad_sources, bad_enabled in (([], False), (["a", "a"], False), (("a",), False),
+                                         (["a"], 1), (["a"], "false")):
+            with self.assertRaises(ValueError):
+                self.store.update_models_enabled(bad_sources, bad_enabled, 3, ["a"])
+        self.assertEqual(self.store.snapshot()["revision"], 3)
+
     def test_unbind_credential_removes_only_the_target_identity(self):
         self.store.update_model("real", {"public_id": "public", "credential_ids": ["fingerprint", "other"]}, 0)
         self.store.update_model("second", {"credential_ids": ["fingerprint"]}, 1)
