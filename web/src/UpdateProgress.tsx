@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { api, object } from "./api";
 import { ErrorNotice } from "./components";
 import { useT } from "./i18n";
 import s from "./ui.module.scss";
@@ -25,75 +24,84 @@ export const UPDATE_STEPS = [
 ];
 // The download dominates the wall time, so it fills most of the bar.
 const DOWNLOAD_SHARE = 70;
-const POLL_INTERVAL = 1500;
-const RESTART_TIMEOUT = 3 * 60 * 1000;
+const SLOW_RESTART_AFTER = 3 * 60 * 1000;
 const RELOAD_DELAY = 1500;
 
 function megabytes(value: number): string {
   return (value / 1024 / 1024).toFixed(1);
 }
 
-/** Poll until the restarted process reports the target version, then load its WebUI. */
-function useRestartWatch(target: string | null) {
-  const [phase, setPhase] = useState<"waiting" | "ready" | "timeout">("waiting");
-  useEffect(() => {
-    if (!target) return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const started = Date.now();
-    const poll = () => {
-      void api
-        .get<unknown>("/update", { timeout: 5000 })
-        .then((response) => {
-          if (stopped || object(response.data).current !== target) return;
-          stopped = true;
-          setPhase("ready");
-          timer = setTimeout(() => window.location.reload(), RELOAD_DELAY);
-        })
-        .catch(() => undefined) // The gateway is expected to be unreachable while restarting.
-        .finally(() => {
-          if (stopped) return;
-          if (Date.now() - started > RESTART_TIMEOUT) setPhase("timeout");
-          else timer = setTimeout(poll, POLL_INTERVAL);
-        });
-    };
-    timer = setTimeout(poll, POLL_INTERVAL);
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [target]);
-  return phase;
-}
-
-export function UpdateProgress({ job }: { job: UpdateJob }) {
+/** Render progress driven by the page's polling loop; only reload once the new release answers. */
+export function UpdateProgress({
+  job,
+  recovering = false,
+  readyVersion = null,
+  mismatch = null,
+}: {
+  job: UpdateJob;
+  recovering?: boolean;
+  readyVersion?: string | null;
+  mismatch?: { current: string; target: string } | null;
+}) {
   const t = useT();
   const restarting = job.status === "restarting";
-  const phase = useRestartWatch(restarting ? job.target : null);
-  if (job.status === "failed")
+  const waiting = recovering || restarting;
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!waiting) return;
+    const timer = setTimeout(() => setSlow(true), SLOW_RESTART_AFTER);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+
+  useEffect(() => {
+    if (!readyVersion) return;
+    const timer = setTimeout(() => window.location.reload(), RELOAD_DELAY);
+    return () => clearTimeout(timer);
+  }, [readyVersion]);
+
+  const ready = readyVersion !== null;
+  if (mismatch && !ready && job.status !== "failed" && !recovering) {
+    return (
+      <ErrorNotice
+        message={t("updates.versionMismatch", {
+          current: `v${mismatch.current}`,
+          target: `v${mismatch.target}`,
+        })}
+      />
+    );
+  }
+  if (job.status === "failed" && !ready && !recovering)
     return <ErrorNotice message={t("updates.failed", { message: job.message ?? "—" })} />;
-  if (job.status !== "running" && !restarting) return null;
-  const tag = `v${job.target ?? ""}`;
-  const index = Math.max(0, UPDATE_STEPS.indexOf(job.step ?? "download"));
-  const downloading = !restarting && index === 0;
+  if (!ready && !recovering && job.status !== "running" && !restarting) return null;
+  const tag = `v${readyVersion ?? job.target ?? ""}`;
+  const stepIndex = restarting
+    ? UPDATE_STEPS.length - 1
+    : UPDATE_STEPS.indexOf(job.step ?? "download");
+  const index = Math.max(0, Math.min(UPDATE_STEPS.length - 1, stepIndex));
+  const downloading = !restarting && !ready && index === 0;
   const fraction =
     downloading && job.total
       ? Math.min(1, (job.received ?? 0) / job.total)
       : downloading
         ? null
         : 1;
-  const ready = phase === "ready";
   const percent = ready
     ? 100
     : downloading
       ? Math.round((fraction ?? 0) * DOWNLOAD_SHARE)
       : Math.round(DOWNLOAD_SHARE + ((100 - DOWNLOAD_SHARE) * index) / UPDATE_STEPS.length);
   const indeterminate = downloading && fraction === null;
-  const title = ready
-    ? t("updates.ready", { tag })
-    : restarting
-      ? t("updates.restarting", { tag })
-      : t("updates.stepActive", { step: t(`updates.step.${UPDATE_STEPS[index]}`), tag });
+  let title: string;
+  if (ready) {
+    title = t("updates.ready", { tag });
+  } else if (recovering) {
+    title = t("updates.reconnecting", { tag });
+  } else if (restarting) {
+    title = t("updates.restarting", { tag });
+  } else {
+    title = t("updates.stepActive", { step: t(`updates.step.${UPDATE_STEPS[index]}`), tag });
+  }
   const received = job.received ?? 0;
   return (
     <section className={s.updateProgress} aria-live="polite">
@@ -141,7 +149,7 @@ export function UpdateProgress({ job }: { job: UpdateJob }) {
           {t("updates.backupCreated", { file: job.backup })}
         </small>
       )}
-      <ErrorNotice message={phase === "timeout" ? t("updates.restartTimeout") : null} />
+      <ErrorNotice message={slow ? t("updates.restartTimeout") : null} />
     </section>
   );
 }

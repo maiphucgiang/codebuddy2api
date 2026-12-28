@@ -90,7 +90,7 @@ Any release with an archive installs in one click: a newer version updates and a
 5. Swap each top-level entry of the archive in with same-volume atomic renames, rolling every step back on failure; `.env`, the data directory, `.venv` and anything else outside the archive stay untouched.
 6. Shut down gracefully (in-flight requests get up to 30 seconds), then restart in place with the original command line, environment and working directory, keeping the PID.
 
-The page shows downloaded bytes, the current step and overall progress live; after the restart it polls until the new version answers, says so and reloads.
+The page shows downloaded bytes, the current step and overall progress live; it retries automatically through restart connection drops (no manual refresh needed) and reloads once the new version answers.
 
 - **Git checkouts:** tracked files follow the release and uncommitted edits are overwritten, so commit or stash them first; untracked and ignored files inside replaced directories (such as `web/node_modules` or `docs/plans`) move into the new tree. HEAD does not move, so `git status` then shows the difference from the current commit.
 - **Containers:** program files are written to the container's writable layer. Directories the image layer cannot rename are copied out and removed instead; later updates rename atomically again.

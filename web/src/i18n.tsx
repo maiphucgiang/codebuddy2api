@@ -130,8 +130,10 @@ const zh = {
   "updates.downloaded": "已下载 {received} / {total} MB",
   "updates.downloadedUnknown": "已下载 {received} MB",
   "updates.restarting": "已替换为 {tag}，正在按原启动参数重启…",
+  "updates.reconnecting": "连接暂时中断，正在自动重连并确认更新进度…",
   "updates.ready": "已更新到 {tag}，即将刷新页面…",
   "updates.restartTimeout": "等待重启超时，请检查网关进程与终端输出。",
+  "updates.versionMismatch": "网关当前版本为 {current}，未更新到目标版本 {target}，请重试。",
   "updates.failed": "更新未完成：{message}",
   "updates.backupCreated": "已创建备份 {file}，可在存储管理中下载或删除。",
   "updates.step.download": "下载发布包",
@@ -848,9 +850,12 @@ const en: Record<MessageKey, string> = {
   "updates.downloaded": "Downloaded {received} / {total} MB",
   "updates.downloadedUnknown": "Downloaded {received} MB",
   "updates.restarting": "Installed {tag}; restarting with the original arguments…",
+  "updates.reconnecting": "Connection interrupted; reconnecting and checking update progress…",
   "updates.ready": "Updated to {tag}; reloading the page…",
   "updates.restartTimeout":
     "Timed out waiting for the restart; check the gateway process and its output.",
+  "updates.versionMismatch":
+    "Gateway is running {current} instead of target {target}; please retry.",
   "updates.failed": "Update not completed: {message}",
   "updates.backupCreated": "Backup {file} created; download or delete it under Storage.",
   "updates.step.download": "Downloading archive",
