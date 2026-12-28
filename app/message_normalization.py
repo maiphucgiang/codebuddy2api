@@ -76,7 +76,7 @@ def _has_reasoning(message):
 
 
 def backfill_reasoning(messages):
-    """Copy non-empty reasoning_content into assistant reasoning when reasoning is missing or empty."""
+    """Move non-empty reasoning_content into missing or empty ("" or None) assistant reasoning on wire bodies."""
     if not isinstance(messages, list):
         return messages
     result = []
@@ -85,8 +85,10 @@ def backfill_reasoning(messages):
         if isinstance(message, dict) and message.get("role") == "assistant":
             rc = message.get("reasoning_content")
             existing = message.get("reasoning")
-            if isinstance(rc, str) and rc and not (isinstance(existing, str) and existing):
-                result.append({**message, "reasoning": rc})
+            if isinstance(rc, str) and rc and (existing is None or existing == ""):
+                converted = {key: value for key, value in message.items() if key != "reasoning_content"}
+                converted["reasoning"] = rc
+                result.append(converted)
                 changed = True
                 continue
         result.append(message)

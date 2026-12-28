@@ -197,26 +197,30 @@ class NormalizationTests(unittest.TestCase):
             {"role": "assistant", "content": None, "reasoning": "r"},
         ])
 
-    def test_backfill_reasoning_copies_only_missing_or_empty_assistant_reasoning(self):
+    def test_backfill_reasoning_moves_only_missing_empty_or_null_assistant_reasoning(self):
         messages = [
-            {"role": "assistant", "content": "a", "reasoning": "EXPLICIT", "reasoning_content": "RC"},
+            {"role": "assistant", "content": "a", "reasoning": "EXPLICIT", "reasoning_content": "RC_KEEP"},
             {"role": "assistant", "content": "b", "reasoning": "", "reasoning_content": "FILL_EMPTY"},
-            {"role": "assistant", "content": "c", "reasoning": {}, "reasoning_content": "FIX_DICT"},
+            {"role": "assistant", "content": "c", "reasoning": None, "reasoning_content": "FILL_NULL"},
             {"role": "assistant", "content": None, "reasoning_content": "ONLY_RC"},
             {"role": "assistant", "content": "d", "reasoning_content": ""},
             {"role": "assistant", "content": "e"},
             {"role": "user", "content": "u", "reasoning_content": "user_rc"},
+            {"role": "assistant", "content": "f", "reasoning": {}, "reasoning_content": "KEEP_INVALID_DICT"},
+            {"role": "assistant", "content": "g", "reasoning": False, "reasoning_content": "KEEP_FALSE"},
+            {"role": "assistant", "content": "h", "reasoning": 0, "reasoning_content": "KEEP_ZERO"},
+            {"role": "assistant", "content": "i", "reasoning": ["x"], "reasoning_content": "KEEP_LIST"},
         ]
         original = deepcopy(messages)
         out = backfill_reasoning(messages)
         self.assertEqual(messages, original)
         self.assertIsNot(out, messages)
-        self.assertEqual([m.get("reasoning") for m in out[:3]],
-                         ["EXPLICIT", "FILL_EMPTY", "FIX_DICT"])
-        self.assertEqual(out[3]["reasoning"], "ONLY_RC")
-        self.assertNotIn("reasoning", out[4])
-        self.assertNotIn("reasoning", out[5])
-        self.assertNotIn("reasoning", out[6])
+        self.assertEqual(out[0], messages[0])
+        for idx, expected in ((1, "FILL_EMPTY"), (2, "FILL_NULL"), (3, "ONLY_RC")):
+            self.assertEqual(out[idx]["reasoning"], expected)
+            self.assertNotIn("reasoning_content", out[idx])
+        self.assertEqual(out[4:7], messages[4:7])
+        self.assertEqual(out[7:], messages[7:])
         self.assertIs(backfill_reasoning(out), out)
         passthrough = [{"role": "user", "content": "only user"}]
         self.assertIs(backfill_reasoning(passthrough), passthrough)
@@ -239,7 +243,7 @@ class NormalizationTests(unittest.TestCase):
         self.assertFalse(any(isinstance(k, str) and k.startswith("_") for k in wire))
         wire_assistant = next(m for m in wire["messages"] if m["role"] == "assistant")
         self.assertEqual(wire_assistant["reasoning"], "thought")
-        self.assertEqual(wire_assistant["reasoning_content"], "thought")
+        self.assertNotIn("reasoning_content", wire_assistant)
         self.assertEqual(wire_assistant["content"], "")
         self.assertNotIn("reasoning", wire["messages"][0])
 
@@ -402,9 +406,9 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
                             sent = fixtures.request_json(self.fx.requests[-1])
                             sent_messages = sent["messages"]
                             assistants = [m for m in sent_messages if m["role"] == "assistant"]
-                            thought_turns = [m for m in assistants if m.get("reasoning_content") == "thought"]
+                            thought_turns = [m for m in assistants if m.get("reasoning") == "thought"]
                             self.assertEqual(len(thought_turns), 1, sent_messages)
-                            self.assertEqual(thought_turns[0].get("reasoning"), "thought")
+                            self.assertNotIn("reasoning_content", thought_turns[0])
                             if model_id == "kimi-k3.2-flash":
                                 for message in assistants:
                                     if not message.get("tool_calls") and message.get("content") in (None, "", []):
@@ -436,6 +440,21 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
         assistants = [m for m in sent["messages"] if m["role"] == "assistant"]
         self.assertEqual([m.get("reasoning") for m in assistants], ["thought", None, "explicit-r"])
         self.assertEqual(assistants[1]["content"], "已有正文")
+
+    def test_non_string_reasoning_passes_to_wire_for_upstream_validation(self):
+        self.fx.configure(profiles=("cn-cli",))
+        self.fx.account_catalogs({"cn-cli": [model(id="kimi-k3.2-flash"), model()]})
+        self.fx.requests.clear()
+        body = {"model": "kimi-k3.2-flash", "stream": False, "messages": [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "ok", "reasoning": {}, "reasoning_content": "rc"},
+            {"role": "user", "content": "q2"},
+        ]}
+        self.fx.post_ok("chat/completions", body, {"cn-cli"})
+        sent = fixtures.request_json(self.fx.requests[-1])
+        assistants = [m for m in sent["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistants), 1)
+        self.assertEqual(assistants[0]["reasoning"], {})
 
     def test_unmergeable_runs_release_capacity_without_calling_upstream(self):
         self.fx.configure(profiles=("intl-work",))

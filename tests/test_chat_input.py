@@ -267,7 +267,8 @@ class ChatInputEndpointTests(unittest.TestCase):
                 assistant_index = next(index for index, message in enumerate(body["messages"])
                                        if message["role"] == "assistant" and message.get("tool_calls"))
                 assistant = body["messages"][assistant_index]
-                self.assertEqual(assistant.get("reasoning_content"), "synthetic reasoning" if thinking else None)
+                self.assertEqual(assistant.get("reasoning"), "synthetic reasoning" if thinking else None)
+                self.assertNotIn("reasoning_content", assistant)
                 self.assertEqual(assistant["tool_calls"][0]["id"], body["messages"][assistant_index + 1]["tool_call_id"])
                 self.assertEqual(body["tools"][0]["function"]["name"], "lookup")
 

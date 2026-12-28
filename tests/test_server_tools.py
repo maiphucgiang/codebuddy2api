@@ -412,7 +412,7 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(len(wire_rounds), 2)
         assistants = [m for m in wire_rounds[1] if m.get("role") == "assistant"]
         self.assertEqual(assistants[0]["reasoning"], "thinking-1")
-        self.assertEqual(assistants[0]["reasoning_content"], "thinking-1")
+        self.assertNotIn("reasoning_content", assistants[0])
         self.assertEqual(body["messages"], [{"role": "user", "content": "q"}])
 
     def test_tool_turns_never_reach_the_callers_message_list(self):
