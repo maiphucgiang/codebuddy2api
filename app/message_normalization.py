@@ -1,4 +1,4 @@
-"""Preserve image-bearing user runs on international chat backends."""
+"""Chat message normalization for image runs, empty turns and upstream reasoning ingestion."""
 from copy import deepcopy
 
 from fastapi import HTTPException
@@ -70,10 +70,33 @@ def _is_empty_text_part(part):
     return isinstance(part, dict) and part.get("type") == "text" and part.get("text") == ""
 
 
-def clean_empty_content(messages):
-    """Strip zero-length text blocks and empty system/assistant turns rejected by strict upstreams.
+def _has_reasoning(message):
+    return any(isinstance(message.get(key), str) and bool(message.get(key))
+               for key in ("reasoning", "reasoning_content"))
 
-    Assistants with tool_calls or function_call and non-empty whitespace text blocks are preserved.
+
+def backfill_reasoning(messages):
+    """Copy non-empty reasoning_content into assistant reasoning when reasoning is missing or empty."""
+    if not isinstance(messages, list):
+        return messages
+    result = []
+    changed = False
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            rc = message.get("reasoning_content")
+            existing = message.get("reasoning")
+            if isinstance(rc, str) and rc and not (isinstance(existing, str) and existing):
+                result.append({**message, "reasoning": rc})
+                changed = True
+                continue
+        result.append(message)
+    return result if changed else messages
+
+
+def clean_empty_content(messages):
+    """Strip zero-length text blocks and empty system/assistant turns without reasoning.
+
+    Assistants with tool_calls, function_call or non-empty reasoning are preserved.
     """
     result = []
     changed = False
@@ -92,6 +115,8 @@ def clean_empty_content(messages):
                     next_message = {**message, "content": parts}
                 elif role == "assistant" and (message.get("tool_calls") or message.get("function_call")):
                     next_message = {**message, "content": None}
+                elif role == "assistant" and _has_reasoning(message):
+                    next_message = {**message, "content": None}
                 elif role in ("assistant", "system"):
                     continue
                 else:
@@ -100,7 +125,7 @@ def clean_empty_content(messages):
         next_content = next_message.get("content")
         next_empty = next_content is None or next_content == "" or next_content == []
         has_calls = bool(next_message.get("tool_calls") or next_message.get("function_call"))
-        if next_role == "assistant" and not has_calls and next_empty:
+        if next_role == "assistant" and not has_calls and next_empty and not _has_reasoning(next_message):
             changed = True
             continue
         if next_role == "system" and next_empty:

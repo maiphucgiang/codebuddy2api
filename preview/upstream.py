@@ -426,6 +426,10 @@ class Upstream:
 
     def chat(self, request, body, state):
         messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+        model = str(body.get("model") or "")
+        protocol_error = _history_protocol_error(messages, model)
+        if protocol_error is not None:
+            return protocol_error
         prompt = _last_text(messages, "user")
         directive = dict(DIRECTIVE.findall(prompt))
         if "429" in directive:
@@ -433,13 +437,12 @@ class Upstream:
             return fail(429, f"请求过于频繁，额度将于 {reset} UTC+0 恢复")
         if "500" in directive:
             return fail(500, "预览环境模拟的上游错误")
-        model = str(body.get("model") or "")
         spec = MODELS.get(model, {})
         tools = body.get("tools") if isinstance(body.get("tools"), list) else []
         call = _tool_call(tools, directive) if messages and messages[-1].get("role") == "user" else None
         text = "" if call else _answer(prompt, messages, model, "long" in directive)
         reasoning = "先确认请求内容，再组织一段简短的模拟回复。" if spec.get("supportsReasoning") else ""
-        prompt_tokens = max(1, len(json.dumps(messages, ensure_ascii=False)) // 3)
+        prompt_tokens = _prompt_tokens(messages)
         completion_tokens = max(1, len(text or call["arguments"]) // 2 + len(reasoning) // 2)
         credit = round((prompt_tokens + completion_tokens) / 1000 * float(spec.get("credits", "x0")[1:]), 4)
         self._charge(state, credit)
@@ -1170,6 +1173,41 @@ def _last_text(messages, role):
             if isinstance(content, list):
                 return " ".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
     return ""
+
+
+def _empty_message_content(content) -> bool:
+    if content is None or content == "" or content == []:
+        return True
+    return isinstance(content, list) and all(
+        isinstance(part, dict) and part.get("type") == "text" and part.get("text") == ""
+        for part in content)
+
+
+def _history_protocol_error(messages, model: str):
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        reasoning = message.get("reasoning")
+        if reasoning is not None and not isinstance(reasoning, str):
+            return fail(400, "Unmarshal chat params failed with error: json: cannot unmarshal into Go string field",
+                        code=11101)
+        has_calls = bool(message.get("tool_calls") or message.get("function_call"))
+        if (model.startswith("kimi-k3.2-flash") and not has_calls
+                and _empty_message_content(message.get("content")) and not reasoning):
+            return fail(400, "a message has empty content, please check the conversation history and retry",
+                        code=11151)
+    return None
+
+
+def _prompt_tokens(messages) -> int:
+    # Upstream ingests assistant history thinking from "reasoning" and ignores "reasoning_content".
+    counted = [
+        {key: value for key, value in message.items()
+         if not (message.get("role") == "assistant" and key == "reasoning_content")}
+        if isinstance(message, dict) else message
+        for message in messages
+    ]
+    return max(1, len(json.dumps(counted, ensure_ascii=False)) // 3)
 
 
 def _answer(prompt: str, messages, model: str, long: bool) -> str:

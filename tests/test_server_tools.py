@@ -382,6 +382,39 @@ class LoopTests(unittest.TestCase):
             search_fn=search_fn, fetch_fn=fetch_fn))
         self.assertEqual(sent[1][1]["reasoning_content"], "thinking")
 
+    def test_continuation_rounds_carry_backfilled_reasoning_on_wire(self):
+        body = {"messages": [{"role": "user", "content": "q"}], "tools": []}
+        state = {"rounds": [
+            {"choices": [{"index": 0, "message": {
+                "role": "assistant", "content": None, "reasoning_content": "thinking-1",
+                "tool_calls": [{"id": "call_1", "type": "function",
+                                "function": {"name": "WebSearch",
+                                             "arguments": json.dumps({"query": QUERY})}}]},
+                "finish_reason": "tool_calls"}]},
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}]}
+
+        wire_rounds = []
+
+        async def fetch_chat(tool_body):
+            wire_rounds.append(converter._upstream_chat_body(tool_body)["messages"])
+            return state["rounds"].pop(0)
+
+        async def search_fn(query, count, allowed, freshness):
+            return [dict(SEARCH_RESULT)]
+
+        async def fetch_fn(url, prompt, max_length):
+            return {"url": url, "content": "body"}
+
+        _run(server_tools.run_chat_tool_loop(
+            fetch_chat, body, {"WebSearch": {"max_uses": None, "allowed_domains": None,
+                                             "blocked_domains": None, "max_results": 5}},
+            search_fn=search_fn, fetch_fn=fetch_fn))
+        self.assertEqual(len(wire_rounds), 2)
+        assistants = [m for m in wire_rounds[1] if m.get("role") == "assistant"]
+        self.assertEqual(assistants[0]["reasoning"], "thinking-1")
+        self.assertEqual(assistants[0]["reasoning_content"], "thinking-1")
+        self.assertEqual(body["messages"], [{"role": "user", "content": "q"}])
+
     def test_tool_turns_never_reach_the_callers_message_list(self):
         original = [{"role": "user", "content": "q"}]
         body = {"messages": original, "tools": []}
