@@ -1,5 +1,6 @@
 """Verify international image-run normalization without changing domestic requests or replay policy."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -261,11 +262,21 @@ class NormalizationTests(unittest.TestCase):
         stripped_size = gateway._guard_request_size(stripped)
         wire_size = gateway._guard_request_size(body)
         self.assertGreater(wire_size, stripped_size + 1000)
-        limit = (wire_size + stripped_size) // 2
+        encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        expected_wire = gateway._upstream_chat_body(body)
+        expected_assistant = expected_wire["messages"][1]
+        self.assertEqual(expected_assistant["reasoning"], "长思考内容" * 500)
+        self.assertNotIn("reasoning_content", expected_assistant)
+        self.assertEqual(wire_size, len(encoder.encode(expected_wire).encode("utf-8")))
+        double_body = deepcopy(body)
+        double_body["messages"][1]["reasoning"] = double_body["messages"][1]["reasoning_content"]
+        double_size = len(encoder.encode(double_body).encode("utf-8"))
+        self.assertGreater(double_size, wire_size)
+        limit = (wire_size + double_size) // 2
         with patch.dict(gateway.CONFIG, {"max_request_bytes": limit}):
-            gateway._guard_request_size(stripped)
+            self.assertEqual(gateway._guard_request_size(body), wire_size)
             with self.assertRaises(HTTPException) as ctx:
-                gateway._guard_request_size(body)
+                gateway._guard_request_size(double_body)
             self.assertEqual(ctx.exception.status_code, 413)
             detail = getattr(ctx.exception, "detail")
             self.assertIsInstance(detail, dict)

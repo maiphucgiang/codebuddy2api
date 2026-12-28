@@ -382,39 +382,6 @@ class LoopTests(unittest.TestCase):
             search_fn=search_fn, fetch_fn=fetch_fn))
         self.assertEqual(sent[1][1]["reasoning_content"], "thinking")
 
-    def test_continuation_rounds_carry_backfilled_reasoning_on_wire(self):
-        body = {"messages": [{"role": "user", "content": "q"}], "tools": []}
-        state = {"rounds": [
-            {"choices": [{"index": 0, "message": {
-                "role": "assistant", "content": None, "reasoning_content": "thinking-1",
-                "tool_calls": [{"id": "call_1", "type": "function",
-                                "function": {"name": "WebSearch",
-                                             "arguments": json.dumps({"query": QUERY})}}]},
-                "finish_reason": "tool_calls"}]},
-            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}]}
-
-        wire_rounds = []
-
-        async def fetch_chat(tool_body):
-            wire_rounds.append(converter._upstream_chat_body(tool_body)["messages"])
-            return state["rounds"].pop(0)
-
-        async def search_fn(query, count, allowed, freshness):
-            return [dict(SEARCH_RESULT)]
-
-        async def fetch_fn(url, prompt, max_length):
-            return {"url": url, "content": "body"}
-
-        _run(server_tools.run_chat_tool_loop(
-            fetch_chat, body, {"WebSearch": {"max_uses": None, "allowed_domains": None,
-                                             "blocked_domains": None, "max_results": 5}},
-            search_fn=search_fn, fetch_fn=fetch_fn))
-        self.assertEqual(len(wire_rounds), 2)
-        assistants = [m for m in wire_rounds[1] if m.get("role") == "assistant"]
-        self.assertEqual(assistants[0]["reasoning"], "thinking-1")
-        self.assertNotIn("reasoning_content", assistants[0])
-        self.assertEqual(body["messages"], [{"role": "user", "content": "q"}])
-
     def test_tool_turns_never_reach_the_callers_message_list(self):
         original = [{"role": "user", "content": "q"}]
         body = {"messages": original, "tools": []}
@@ -1025,6 +992,36 @@ class ServerToolEndpointTests(fixtures.RegionRoutingTests):
         self.assertNotIn("tool_calls", data["choices"][0]["message"])
         self.assertIn("WebSearch", [t["function"]["name"] for t in self.posted_tools()[0]])
         self.assertEqual(fixtures.request_json(self.tool_requests[0])["max_results"], 3)
+
+    def test_chat_web_search_continuation_wire_carries_reasoning(self):
+        first = sse([
+            {"id": "r1", "choices": [{"index": 0, "delta": {
+                "role": "assistant", "reasoning_content": "thinking-1"}, "finish_reason": None}]},
+            {"id": "r1", "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function",
+                 "function": {"name": "WebSearch", "arguments": json.dumps({"query": QUERY})}}]},
+                "finish_reason": None}]},
+            {"id": "r1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+             "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}},
+        ])
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.chat_rounds = [first, final_round()]
+                self.chat_requests.clear()
+                self.tool_requests.clear()
+                payload = self.payload(stream=stream)
+                payload["web_search_options"] = {"search_context_size": "low"}
+                original = copy.deepcopy(payload)
+                response = self.client.post("/v1/chat/completions", json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(payload, original)
+                self.assertEqual(len(self.chat_requests), 2)
+                sent = fixtures.request_json(self.chat_requests[1])
+                called = next(m for m in sent["messages"]
+                              if m.get("role") == "assistant" and m.get("tool_calls"))
+                self.assertEqual(called["reasoning"], "thinking-1")
+                self.assertNotIn("reasoning_content", called)
+                self.assertEqual(sent["messages"][-1]["role"], "tool")
 
     def assert_valid_chat_sse(self, text):
         """Events must be framed by blank lines and the stream must end with [DONE]."""
