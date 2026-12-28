@@ -84,9 +84,18 @@ for (const width of [1440, 375]) {
 
     await page.getByRole("button", { name: "清空" }).click();
     await expect(page.getByText("已选 0 个")).toBeVisible();
+    await page.getByRole("checkbox", { name: "选择模型 alpha" }).click();
+    await expect(page.getByText("已选 1 个")).toBeVisible();
     await modeSwitch.click();
     await expect(page.getByRole("button", { name: "批量打开" })).toHaveCount(0);
+    await modeSwitch.click();
+    await expect(page.getByText("已选 0 个")).toBeVisible();
+    await expect(page.getByRole("checkbox", { name: "选择模型 alpha" })).not.toBeChecked();
     expect(bodies).toHaveLength(2);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+    ).toBe(true);
+    await modeSwitch.click();
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
     ).toBe(true);

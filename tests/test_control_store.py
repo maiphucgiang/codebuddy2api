@@ -155,6 +155,19 @@ class ControlStoreTests(unittest.TestCase):
                 self.store.update_models_enabled(bad_sources, bad_enabled, 3, ["a"])
         self.assertEqual(self.store.snapshot()["revision"], 3)
 
+        # Catalog-only alias collisions and restart reload must not block an enabled-only toggle.
+        self.store.update_model("my-upstream", {"public_id": "new-model"}, 3, ["my-upstream"])
+        state = self.store.update_models_enabled(["my-upstream"], False, 4, ["my-upstream", "new-model"])
+        self.assertFalse(state["models"]["my-upstream"]["enabled"])
+        self.assertEqual(state["models"]["my-upstream"]["public_id"], "new-model")
+        reopened = ControlStore(self.path)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.snapshot()["models"]["my-upstream"]["public_id"], "new-model")
+        self.assertFalse(reopened.snapshot()["models"]["my-upstream"]["enabled"])
+        with self.assertRaises(ValueError):
+            self.store.update_models_enabled(["a" * 161], False, 5, ["a" * 161])
+        self.assertEqual(self.store.snapshot()["revision"], 5)
+
     def test_unbind_credential_removes_only_the_target_identity(self):
         self.store.update_model("real", {"public_id": "public", "credential_ids": ["fingerprint", "other"]}, 0)
         self.store.update_model("second", {"credential_ids": ["fingerprint"]}, 1)

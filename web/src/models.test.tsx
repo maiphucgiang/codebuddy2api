@@ -235,6 +235,8 @@ describe("catalog multi-select batch toggle", () => {
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
     expect(screen.getByText("已选 0 个")).toBeTruthy();
 
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择模型 alpha" }));
+    expect(screen.getByText("已选 1 个")).toBeTruthy();
     fireEvent.click(screen.getByRole("switch", { name: "多选" }));
     expect(screen.queryByRole("button", { name: "批量打开" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: "选择模型 alpha" })).toBeNull();
@@ -242,6 +244,10 @@ describe("catalog multi-select batch toggle", () => {
 
     fireEvent.click(screen.getByRole("switch", { name: "多选" }));
     expect(screen.getByText("已选 0 个")).toBeTruthy();
+    expect(
+      (screen.getByRole("checkbox", { name: "选择模型 alpha" }) as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(post).toHaveBeenCalledTimes(2);
   });
 
   it("scopes select-all to filtered rows and keeps selections across filters", async () => {
