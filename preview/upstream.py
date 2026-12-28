@@ -1185,12 +1185,14 @@ def _empty_message_content(content) -> bool:
 
 def _history_protocol_error(messages, model: str):
     for message in messages:
-        if not isinstance(message, dict) or message.get("role") != "assistant":
+        if not isinstance(message, dict):
             continue
         reasoning = message.get("reasoning")
         if reasoning is not None and not isinstance(reasoning, str):
             return fail(400, "Unmarshal chat params failed with error: json: cannot unmarshal into Go string field",
                         code=11101)
+        if message.get("role") != "assistant":
+            continue
         has_calls = bool(message.get("tool_calls") or message.get("function_call"))
         if (model.startswith("kimi-k3.2-flash") and not has_calls
                 and _empty_message_content(message.get("content")) and not reasoning):
@@ -1200,15 +1202,13 @@ def _history_protocol_error(messages, model: str):
 
 
 def _prompt_tokens(messages) -> int:
-    # Upstream ingests assistant history thinking from "reasoning" and ignores "reasoning_content".
+    # Upstream ignores "reasoning_content" on every role and counts assistant history thinking from "reasoning".
     counted = [
-        {key: value for key, value in message.items()
-         if not (message.get("role") == "assistant" and key == "reasoning_content")}
+        {key: value for key, value in message.items() if key != "reasoning_content"}
         if isinstance(message, dict) else message
         for message in messages
     ]
     return max(1, len(json.dumps(counted, ensure_ascii=False)) // 3)
-
 
 def _answer(prompt: str, messages, model: str, long: bool) -> str:
     if messages and messages[-1].get("role") == "tool":

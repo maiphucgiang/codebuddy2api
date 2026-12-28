@@ -286,7 +286,7 @@ WebUI 可以直接上传文件；以下限制针对 `POST /admin/credentials` �
 
 两种国际产品在选路后归并含图的连续 `user` 段，保留内容顺序和图片数据。归并段内会省略不含额外字段的空串或纯空白纯 `text` 块，相邻纯文本块用 `\n\n` 合并为一个非空块，不再插入独立分隔块；带额外元数据的文本块和非字符串 `text` 值保持原样不丢。Anthropic 和 Responses 适配器在构造内容数组时同样省略 `text: ""` 块，避免 `kimi-k3.2-flash` 等严格模型触发 `11151` 空内容拒收。国内请求、纯文本段及 system/assistant/tool 边界不变。消息级属性冲突或内容无法无损表达时返回 `400 / image_user_run_not_mergeable`，最终字节限制仍生效。图片兼容不随能力开关关闭，不增加重试，也不让文本模型获得原生视觉。
 
-路由到 `kimi-k3.2-flash` 系列（含 `kimi-k3.2-flash-paid`）的请求，在选定账号后、国际图片段归并前会清理 Chat 历史中的空内容：移除 `content` 数组内长度为 0 的 `text: ""` 块，丢弃内容为空的 `system` 消息，并丢弃无工具调用（`tool_calls` 或 `function_call`）且 `content` 为空（`""`、`null` 或 `[]`）的 `assistant` 消息（包括带 `reasoning_content` 的纯思考中断轮次——Responses 适配器处理只有 `reasoning` 没有正文的轮次时也会生成这种 `content: ""` 结构）。这类内容会被上游拒收为 `11151`（`a message has empty content`）。长度非零的空白文本块、带 `tool_calls` 的 assistant 和顶层 `content: ""` 的 `user`/`tool` 消息都会保留；其他模型原有的纯思考历史轮次保持不变。
+路由到 `kimi-k3.2-flash` 系列（含 `kimi-k3.2-flash-paid`）的请求，在选定账号后、国际图片段归并前会清理 Chat 历史中的空内容：移除 `content` 数组内长度为 0 的 `text: ""` 块，丢弃内容为空的 `system` 消息，并丢弃无工具调用（`tool_calls` 或 `function_call`）、`content` 为空（`""`、`null` 或 `[]`）且没有非空字符串 `reasoning` 或 `reasoning_content` 的 `assistant` 消息（单独的非字符串非法 `reasoning` 不会让空轮次保留下来）。这类无思考的空内容会被上游拒收为 `11151`（`a message has empty content`）；带有非空思考字符串的轮次会保留，并在发往上游时转换为 `reasoning`。长度非零的空白文本块、带 `tool_calls` 的 assistant 和顶层 `content: ""` 的 `user`/`tool` 消息都会保留；其他模型原有的纯思考历史轮次保持不变。
 
 ### 实测计费与输出上限
 
@@ -319,7 +319,7 @@ Messages 的 `enabled` / `adaptive` 启用 Chat 推理，`output_config.effort` 
 
 手工 `enabled` 要求整数 `budget_tokens >= 1024`，但该预算不等于上游精确 token 限额，`max_tokens` 原样转发；兼容映射不模拟原生自适应调度。仅支持 `display: summarized`。
 
-可读历史统一放入 `reasoning_content`，不混入普通正文。Responses 优先使用可读 `content`，其次使用 `summary`；摘要不能还原原生隐藏推理。签名不转发，`redacted_thinking`、仅含加密签名的思考及非空 Responses `encrypted_content` 在选路前返回 400；上游自行决定使用哪些可读历史。
+可读历史统一放入 `reasoning_content`，不混入普通正文。Responses 优先使用可读 `content`，其次使用 `summary`；摘要不能还原原生隐藏推理。签名不转发，`redacted_thinking`、仅含加密签名的思考及非空 Responses `encrypted_content` 在选路前返回 400；上游自行决定使用哪些可读历史。发往上游的 Chat wire body 中，若 assistant 的 `reasoning` 缺失、为 `null` 或为 `""` 且 `reasoning_content` 为非空字符串，会把该思考文本移到 `reasoning` 并在该 wire 消息上省略 `reasoning_content`，因为上游读取的是 `reasoning` 并忽略输入中的 `reasoning_content`。
 
 ## 请求边界
 

@@ -287,6 +287,27 @@ class UpstreamTests(Isolated):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["code"], 11101)
 
+        for bad in (
+            [{"role": "user", "content": "hi", "reasoning": {}}, {"role": "user", "content": "next"}],
+            [{"role": "user", "content": "hi"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function",
+                                                                 "function": {"name": "f", "arguments": "{}"}}]},
+             {"role": "tool", "tool_call_id": "t1", "content": "ok", "reasoning": False}],
+        ):
+            response, _ = self.chat("next", model="glm-5.1", messages=bad)
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(response.json()["code"], 11101)
+
+        filler = "非助手消息上的思考字段不应计入提示词长度" * 40
+        base_tokens = self._prompt_tokens([{"role": "user", "content": "hi"}])
+        rc_tokens = self._prompt_tokens([{"role": "user", "content": "hi", "reasoning_content": filler}])
+        self.assertEqual(rc_tokens, base_tokens)
+
+    def _prompt_tokens(self, messages):
+        response, events = self.chat("hi", model="glm-5.1", messages=messages)
+        self.assertEqual(response.status_code, 200, response.text)
+        return events[-1]["usage"]["prompt_tokens"]
+
     def test_oauth_signs_in_a_new_synthetic_account(self):
         manager = auth_oauth.OAuthManager()
         started = manager.start("cn")

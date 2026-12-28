@@ -96,9 +96,10 @@ def backfill_reasoning(messages):
 
 
 def clean_empty_content(messages):
-    """Strip zero-length text blocks and empty system/assistant turns without reasoning.
+    """Strip zero-length text blocks and empty system/assistant turns without non-empty string reasoning.
 
-    Assistants with tool_calls, function_call or non-empty reasoning are preserved.
+    Assistants with tool_calls, function_call or non-empty string reasoning/reasoning_content are preserved;
+    malformed non-string reasoning alone never protects an otherwise empty assistant turn from cleanup.
     """
     result = []
     changed = False
