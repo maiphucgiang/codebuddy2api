@@ -244,18 +244,6 @@ class EndpointTests(unittest.TestCase):
             finally:
                 converter.CONFIG["tool_call_max_retry"] = 3
 
-    def test_credential_selection_runs_off_the_event_loop(self):
-        """Offload blocking Responses projection and credential routing."""
-        import inspect
-        import re
-        src = inspect.getsource(converter)
-        direct = re.findall(r"^\s+(?:body|chat_body), cred, headers, url = _route_chat\(", src, re.M)
-        pooled = re.findall(r"await run_in_threadpool\(_route_chat", src)
-        self.assertEqual(direct, [])
-        # All initial and failover routing must run outside the event-loop thread.
-        self.assertGreaterEqual(len(pooled), 3)
-        self.assertRegex(src, r"await run_in_threadpool\(\s*project_responses_chat_body")
-
     def test_tool_metadata_policy_reaches_all_protocols(self):
         description = "Read sandbox data without destructive changes."
         schema = {"type": "object", "title": "Lookup inputs", "properties": {

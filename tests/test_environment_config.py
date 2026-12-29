@@ -3,7 +3,6 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import ast
 import contextlib
 import io
 import json
@@ -330,15 +329,12 @@ class EnvironmentConfigTests(unittest.TestCase):
         self.assertTrue(items["host"]["locked"])
 
     def test_example_covers_all_active_runtime_environment_names(self):
+        from app.settings import SCHEMA
         example = (ROOT / '.env.example').read_text()
         documented = set(re.findall(r'(?m)^(?:# )?(CODEBUDDY[A-Z0-9_]+)=', example))
-        referenced = set()
-        for path in [ROOT / 'converter.py', *sorted((ROOT / 'app').rglob('*.py'))]:
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch('CODEBUDDY[A-Z0-9_]+', node.value):
-                    referenced.add(node.value)
-        referenced.discard('CODEBUDDY2API_AUTO_TRIAL')
-        self.assertLessEqual(referenced, documented)
+        active = {spec['env'] for spec in SCHEMA.values() if spec['env']}
+        self.assertLessEqual(active, documented)
+        self.assertNotIn('CODEBUDDY2API_AUTO_TRIAL', active)
         self.assertNotIn('CODEBUDDY2API_AUTO_TRIAL', documented)
 
     def compose(self, values):

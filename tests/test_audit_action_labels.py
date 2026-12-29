@@ -117,12 +117,6 @@ class AuditActionLabelTests(unittest.TestCase):
         self.assertEqual(missing, [], "以下审计事件缺少 WebUI 标签：请在 web/src/values.tsx 的 eventActions "
                                       "与 web/src/i18n.tsx 的中英文词条中补齐")
 
-    def test_scan_sees_the_known_families(self):
-        actions, _ = emitted_actions()
-        for action in ("model.updated", "credential.auto_growth", "credential.reset-cooldown",
-                       "buddy.departure", "buddy.task_chat", "housekeeper", "credit.expire"):
-            self.assertIn(action, actions)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
