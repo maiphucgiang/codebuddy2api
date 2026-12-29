@@ -2,7 +2,7 @@ target-version = "py312"
 
 # Restrict checks to first-party Python code regardless of extra directories in the repo root.
 include = [
-    "*.py",
+    "./converter.py",
     "app/**/*.py",
     "tests/**/*.py",
     "preview/**/*.py",
