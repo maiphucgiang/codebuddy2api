@@ -43,14 +43,13 @@ jobs:
       - name: Install test dependencies
         run: 'python -m pip install --require-hashes --only-binary=:all: -r requirements.txt'
       - name: Run regression tests
-        run: |
-          for script in tests/test_*.py; do
-            python -B "$script"
-          done
+        run: python -B -m pytest -q -n 4 tests
       - name: Install type checker
         run: 'python -m pip install --require-hashes --only-binary=:all: -r requirements-typecheck.txt'
       - name: Check Python types
         run: basedpyright --baselinemode=lock
+      - name: Check lint rules
+        run: ruff check
 
   web:
     # Tests run one after another so a backend failure stops the WebUI checks early.

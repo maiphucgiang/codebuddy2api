@@ -7,13 +7,14 @@ dependencies = [
     "fastapi>=0.141.1",
     "httpx>=0.28.1",
     "pytest>=9.1.1",
+    "pytest-xdist>=3.9.0",
     "python-dotenv>=1.2.3",
     "python-multipart>=0.0.18",
     "uvicorn[standard]>=0.52.4",
 ]
 
 [dependency-groups]
-typecheck = ["basedpyright==1.39.9"]
+typecheck = ["basedpyright==1.39.9", "ruff==0.15.20"]
 
 [tool.uv]
 # Run from source, without building/installing the gateway as a Python package.

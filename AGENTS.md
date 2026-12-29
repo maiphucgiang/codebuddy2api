@@ -15,9 +15,9 @@ uv run --locked --no-build converter.py             # serve on 127.0.0.1:8787 (s
 uv run --locked --no-build python -B -m preview     # real gateway + simulated upstream + synthetic accounts on :8790, key "preview"
 uv run python -B tests/test_routing_scheduler.py    # one test file (each file is a standalone unittest script)
 uv run python -B tests/test_version.py VersionTests.test_matching_tag   # one test case
-for s in tests/test_*.py; do uv run python -B "$s"; done                # full suite, as CI runs it
-uv run python -B -m pytest -q tests/                # pytest also works
+uv run python -B -m pytest -q -n auto                                 # full suite locally (CI runs pytest -q -n 4)
 uv run --locked --no-build --group typecheck basedpyright  # check Python and prune resolved baseline entries
+ruff check                                                          # lint rules and paths fixed in ruff.toml
 python scripts/check_version.py                     # validate VERSION and the release tag
 python scripts/export_requirements.py               # export runtime and type-checker requirements
 ```

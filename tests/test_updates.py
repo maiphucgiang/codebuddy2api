@@ -394,7 +394,8 @@ class InstallTests(UpdaterFixture):
 
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
     def test_git_checkouts_keep_untracked_and_ignored_files(self):
-        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+               "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
         (self.root / ".gitignore").write_text("node_modules/\n__pycache__/\nauth/\n.env\n")
         for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
             subprocess.run([*git, *command], cwd=self.root, check=True, capture_output=True)
@@ -578,7 +579,8 @@ class MirrorTests(UpdaterFixture):
 
 class BuildProvenanceTests(UpdaterFixture):
     def test_a_git_checkout_reports_whether_it_is_exactly_the_tagged_release(self):
-        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+               "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
         (self.root / ".gitignore").write_text("auth/\n.env\n")
         for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
             subprocess.run([*git, *command], cwd=self.root, check=True, capture_output=True)
