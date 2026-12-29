@@ -134,6 +134,7 @@ const zh = {
   "updates.ready": "已更新到 {tag}，即将刷新页面…",
   "updates.restartTimeout": "等待重启超时，请检查网关进程与终端输出。",
   "updates.versionMismatch": "网关当前版本为 {current}，未更新到目标版本 {target}，请重试。",
+  "updates.invalidJobStatus": "无法识别的更新状态：{status}",
   "updates.failed": "更新未完成：{message}",
   "updates.backupCreated": "已创建备份 {file}，可在存储管理中下载或删除。",
   "updates.step.download": "下载发布包",
@@ -856,6 +857,7 @@ const en: Record<MessageKey, string> = {
     "Timed out waiting for the restart; check the gateway process and its output.",
   "updates.versionMismatch":
     "Gateway is running {current} instead of target {target}; please retry.",
+  "updates.invalidJobStatus": "Unrecognized update status: {status}",
   "updates.failed": "Update not completed: {message}",
   "updates.backupCreated": "Backup {file} created; download or delete it under Storage.",
   "updates.step.download": "Downloading archive",

@@ -331,12 +331,24 @@ describe("updates page", () => {
       phase = "running";
       return { data: {} };
     });
+    let inFlight = 0;
+    let maxInFlight = 0;
     vi.spyOn(api, "get").mockImplementation(
       (_url, config) =>
         new Promise((resolve, reject) => {
           const signal = config?.signal as AbortSignal | undefined;
+          let finished = false;
+          const finish = () => {
+            if (!finished) {
+              finished = true;
+              inFlight -= 1;
+            }
+          };
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
           const delay = phase === "running" ? 1200 : 0;
           const timer = setTimeout(() => {
+            finish();
             if (signal?.aborted) {
               abortedCount += 1;
               reject(new Error("aborted"));
@@ -360,16 +372,20 @@ describe("updates page", () => {
               }),
             });
           }, delay);
-          signal?.addEventListener("abort", () => clearTimeout(timer));
+          signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            finish();
+          });
         }),
     );
     mount();
     fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
     fireEvent.click(await screen.findByRole("button", { name: "确认" }));
 
-    // At least two 1.2s responses must finish even though JOB_POLL is 800ms.
+    // At least two 1.2s responses must finish serially (never overlapping) even though JOB_POLL is 800ms.
     await waitFor(() => expect(slowCompleted).toBeGreaterThanOrEqual(2), { timeout: 6000 });
     expect(abortedCount).toBe(0);
+    expect(maxInFlight).toBe(1);
 
     phase = "up";
     expect(
@@ -418,6 +434,59 @@ describe("updates page", () => {
     expect(pollsAfter404).toBe(countAtPause);
   });
 
+  it("retries the initial page load automatically when opened during a gateway restart", async () => {
+    let phase: "down" | "up" = "down";
+    vi.spyOn(api, "get").mockImplementation(async () => {
+      if (phase === "down") {
+        throw new axios.AxiosError("connect ECONNREFUSED", "ECONNREFUSED");
+      }
+      return { data: payload() };
+    });
+    mount();
+    // Initial load fails while gateway is restarting and shows the network error banner.
+    expect(await screen.findByText(/无法连接管理 API/, undefined, { timeout: 5000 })).toBeTruthy();
+
+    // Gateway comes back before the 2s retry; page recovers without clicking retry or reloading.
+    phase = "up";
+    expect(
+      await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }, { timeout: 8000 }),
+    ).toBeTruthy();
+  }, 10000);
+
+  it("treats HTTP 408 as a transient polling drop and keeps retrying", async () => {
+    let phase: "idle" | "running" | "408" = "idle";
+    let count408 = 0;
+    vi.spyOn(api, "post").mockImplementation(async () => {
+      phase = "running";
+      return { data: {} };
+    });
+    vi.spyOn(api, "get").mockImplementation(async () => {
+      if (phase === "408") {
+        count408 += 1;
+        throw {
+          isAxiosError: true,
+          response: { status: 408, data: { detail: "request timeout" } },
+        };
+      }
+      return {
+        data: payload({
+          job:
+            phase === "running"
+              ? { status: "running", step: "replace", target: "1.5.0" }
+              : { status: "idle" },
+        }),
+      };
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
+    expect(await screen.findByText("正在替换程序文件…", undefined, { timeout: 5000 })).toBeTruthy();
+
+    phase = "408";
+    await waitFor(() => expect(count408).toBeGreaterThanOrEqual(2), { timeout: 5000 });
+    expect(screen.getByText("连接暂时中断，正在自动重连并确认更新进度…")).toBeTruthy();
+    expect(screen.queryByText("request timeout")).toBeNull();
+  });
   it("reloads when opening mid-update with a failed first poll and a settled restart", async () => {
     let phase: "initial" | "down" | "up" = "initial";
     vi.spyOn(api, "get").mockImplementation(async () => {

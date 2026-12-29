@@ -252,7 +252,10 @@ function isTransientPollError(error: unknown): boolean {
   if (!axios.isAxiosError(error)) return false;
   if (!error.response) return true; // Connection refused, reset socket or client timeout.
   return (
-    error.response.status === 502 || error.response.status === 503 || error.response.status === 504
+    error.response.status === 408 ||
+    error.response.status === 502 ||
+    error.response.status === 503 ||
+    error.response.status === 504
   );
 }
 
@@ -281,11 +284,43 @@ export function Updates() {
   // responses are never aborted and repeated network drops during restart keep retrying.
   const polling = jobActive || watching;
   const busy = polling;
-  const autoPoll = polling && watchError === null;
+  const [invalidJobStatus, setInvalidJobStatus] = useState<string | null>(null);
+  const autoPoll = polling && watchError === null && invalidJobStatus === null;
+  // If the page itself was opened during the restart outage, retry the initial load
+  // for a bounded window (15 attempts, 2s apart) before leaving manual retry to the user.
+  const initialLoadFailed = d === null && resource.error !== null;
+  useEffect(() => {
+    if (!initialLoadFailed) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+    const retry = async (attempt: number) => {
+      try {
+        const response = await api.get<unknown>("/update", { signal: controller.signal });
+        if (stopped) return;
+        setData(normalize(response.data));
+      } catch (error: unknown) {
+        if (stopped || controller.signal.aborted) return;
+        if (isTransientPollError(error)) {
+          if (attempt < 15) timer = setTimeout(() => void retry(attempt + 1), 2000);
+          return;
+        }
+        setWatchError(errorMessage(error));
+      }
+    };
+    timer = setTimeout(() => void retry(1), 2000);
+    return () => {
+      stopped = true;
+      controller.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [initialLoadFailed, setData]);
+
   useEffect(() => {
     if (!autoPoll) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let transientFailures = 0;
     const controller = new AbortController();
 
     const tick = async () => {
@@ -294,6 +329,16 @@ export function Updates() {
         const response = await api.get<unknown>("/update", { signal: controller.signal });
         if (stopped) return;
         const next = normalize(response.data);
+        if (
+          next.job.status !== "idle" &&
+          next.job.status !== "running" &&
+          next.job.status !== "restarting" &&
+          next.job.status !== "failed"
+        ) {
+          setInvalidJobStatus(next.job.status || "—");
+          return;
+        }
+        transientFailures = 0;
         setUnreachable(false);
         setWatchError(null);
         setData(next);
@@ -315,8 +360,10 @@ export function Updates() {
       } catch (error: unknown) {
         if (stopped || controller.signal.aborted) return;
         if (isTransientPollError(error)) {
+          transientFailures += 1;
           setUnreachable(true);
-          timer = setTimeout(tick, JOB_POLL);
+          const delay = transientFailures <= 15 ? JOB_POLL : 4000;
+          timer = setTimeout(tick, delay);
           return;
         }
         setWatchError(errorMessage(error));
@@ -336,6 +383,7 @@ export function Updates() {
     setReadyVersion(null);
     setMismatch(null);
     setWatchError(null);
+    setInvalidJobStatus(null);
     setUnreachable(false);
     setWatching(true);
   };
@@ -372,7 +420,7 @@ export function Updates() {
                   body: <span>{t("updates.upToDateBody", { version: `v${result.current}` })}</span>,
                 },
         );
-        setData(result);
+        reload();
       })
       .catch((err: unknown) =>
         notify({
@@ -400,8 +448,19 @@ export function Updates() {
       <PageTitle title={t("updates.title")} description={t("updates.desc")} />
       <ResourceState
         loading={resource.loading}
-        error={watchError ?? (unreachable && polling ? null : resource.error)}
-        reload={() => (watchError ? setWatchError(null) : reload())}
+        error={
+          watchError ??
+          (invalidJobStatus !== null
+            ? t("updates.invalidJobStatus", { status: invalidJobStatus })
+            : unreachable && polling
+              ? null
+              : resource.error)
+        }
+        reload={() => {
+          setWatchError(null);
+          setInvalidJobStatus(null);
+          if (!polling) reload();
+        }}
       />
       {buildWarning && (
         <div className={s.warning} role="status">
