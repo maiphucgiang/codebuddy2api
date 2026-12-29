@@ -23,7 +23,7 @@ def credentials(password):
     return {"username": "admin", "password": password, "remember": False}
 
 
-class AdminApiTests(unittest.TestCase):
+class AdminApiBase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = ControlStore(self.root / "control.sqlite3")
@@ -92,6 +92,16 @@ class AdminApiTests(unittest.TestCase):
     def login(self, client=None):
         return session_login(client or self.client)
 
+    def credential(self):
+        return {"account": {"uid": "u"}, "auth": {"accessToken": "synthetic-token", "domain": "https://www.codebuddy.cn", "expiresAt": 1}}
+
+    def refresh_token(self, uid):
+        import base64
+        claims = base64.urlsafe_b64encode(json.dumps({"sub": uid}).encode()).decode().rstrip("=")
+        return f"header.{claims}.signature"
+
+
+class AdminApiTests(AdminApiBase):
     def test_header_cookie_isolation_csrf_and_no_cache(self):
         anonymous = TestClient(self.app)
         self.assertEqual(anonymous.post("/admin/legacy").status_code, 401)
@@ -143,7 +153,6 @@ class AdminApiTests(unittest.TestCase):
                                    "server": ("testserver", 80), "path": "/admin/oauth/poll", "query_string": b"",
                                    "headers": [(key.lower().encode(), value.encode()) for key, value in headers.items()]})
                 self.assertIs(same_origin(request), expected)
-
 
     def test_same_origin_allowlist_matches_exact_origin_only(self):
         from starlette.requests import Request
@@ -208,6 +217,7 @@ class AdminApiTests(unittest.TestCase):
                           "values": {"admin_allowed_origins": invalid}})
                 self.assertEqual(rejected.status_code, 400)
         self.assertEqual(self.store.snapshot()["settings"]["admin_allowed_origins"], "")
+
     def test_lan_oauth_poll_uses_referer_without_disabling_csrf(self):
         origin = "http://192.168.1.10:8787"
         client = self.enterContext(TestClient(self.app, base_url=origin))
@@ -421,7 +431,6 @@ class AdminApiTests(unittest.TestCase):
         self.assertEqual(self.config["max_images"], 16)
         self.assertEqual(self.store.snapshot()["settings"]["max_images"], 3)
 
-
     def test_external_key_rotation_does_not_change_pending_session_oauth(self):
         started = self.client.post("/admin/oauth/start?site=cn", headers=self.headers)
         self.assertEqual(started.status_code, 200)
@@ -434,7 +443,6 @@ class AdminApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.gateway._OAUTH.poll.assert_called_once()
         self.gateway._save_oauth_credential.assert_called_once()
-
 
     def test_tool_metadata_setting_is_hot_persisted_and_respects_locks(self):
         key = "keep_tool_metadata"
@@ -505,7 +513,6 @@ class AdminApiTests(unittest.TestCase):
         self.assertEqual(response.json()["revision"], 1)
         self.assertEqual(response.json()["models"][0]["public_id"], "synced-model")
 
-
     def test_catalog_scan_routes_require_session_and_delegate(self):
         anonymous = TestClient(self.app)
         self.assertEqual(anonymous.post("/admin/models/scan").status_code, 401)
@@ -529,7 +536,6 @@ class AdminApiTests(unittest.TestCase):
         self.audit.dashboard.assert_called_with(1, granularity="hour")
         for value in ("week", "minute", "unknown"):
             self.assertEqual(self.client.get("/admin/dashboard?days=1&granularity=" + value, headers=self.headers).status_code, 400)
-
 
     def test_model_rules_preview_and_credential_constraints(self):
         response = self.client.put("/admin/models/upstream", headers=self.headers,
@@ -649,9 +655,6 @@ class AdminApiTests(unittest.TestCase):
         self.assertNotIn("NEVER-ECHO", result.text)
         self.gateway._store_credential.assert_not_called()
 
-    def credential(self):
-        return {"account": {"uid": "u"}, "auth": {"accessToken": "synthetic-token", "domain": "https://www.codebuddy.cn", "expiresAt": 1}}
-
     def test_valid_upload_and_replace_confirmation(self):
         content = json.dumps(self.credential())
         payload = {"files": [{"name": "first.info", "content": content}]}
@@ -678,11 +681,6 @@ class AdminApiTests(unittest.TestCase):
         self.assertNotIn("access_token", saved["auth"])
         self.assertNotIn("refresh_token", saved["auth"])
         self.assertNotIn("token", saved["auth"])
-
-    def refresh_token(self, uid):
-        import base64
-        claims = base64.urlsafe_b64encode(json.dumps({"sub": uid}).encode()).decode().rstrip("=")
-        return f"header.{claims}.signature"
 
     def test_refresh_import_rejects_bad_endpoint_and_batches(self):
         def post(body):
@@ -861,7 +859,7 @@ class AdminApiTests(unittest.TestCase):
         self.assertNotIn("synthetic-secret-token", response.text)
 
 
-class StorageAdminTests(AdminApiTests):
+class StorageAdminTests(AdminApiBase):
     def test_storage_reports_sizes_and_archive_listing(self):
         self.audit.storage.return_value = {"db_bytes": 10, "wal_bytes": 0, "reclaimable_bytes": 4096,
                                            "degraded": False}

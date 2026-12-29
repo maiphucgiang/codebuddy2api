@@ -274,7 +274,7 @@ class SSERepairerTests(unittest.TestCase):
         self.assertIn("tool_calls:opensource", "".join(out))   # 原样透出，不吞字节
 
 
-class DSHGatewayTests(fixtures.RegionRoutingTests):
+class DSHGatewayTests(fixtures.RegionRoutingBase):
     """Feed DSML-markup SSE through the mocked upstream and assert repaired client output."""
 
     def setUp(self):

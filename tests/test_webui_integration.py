@@ -23,7 +23,7 @@ from app.observability import AuditMiddleware
 from tests import test_region_routing as fixtures
 
 
-class ManagedRoutingTests(fixtures.RegionRoutingTests):
+class ManagedRoutingTests(fixtures.RegionRoutingBase):
     def setUp(self):
         super().setUp()
         self.control = ControlStore(self.root / "control.sqlite3")

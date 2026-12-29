@@ -590,7 +590,7 @@ class ContractTests(unittest.TestCase):
             asyncio.run(backend.connect_tcp("other.example.com", 443))
 
 
-class MioraVideoRoutingTests(fixtures.RegionRoutingTests):
+class MioraVideoRoutingTests(fixtures.RegionRoutingBase):
     def setUp(self):
         super().setUp()
         self.allowed_profiles = {"cn-cli"}

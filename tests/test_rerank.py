@@ -58,7 +58,7 @@ class RerankContractTests(unittest.TestCase):
         self.assertEqual(caught.exception.upstream_code, 10001)
 
 
-class RerankRoutingTests(fixtures.RegionRoutingTests):
+class RerankRoutingTests(fixtures.RegionRoutingBase):
     def setUp(self):
         super().setUp()
         self.allowed_profiles = {"cn-cli", "cn-work"}

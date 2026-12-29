@@ -19,13 +19,15 @@ from tests.admin_session import credentials, login as session_login
 from tests import test_region_routing as fixtures
 
 
-class CredentialActionTests(unittest.TestCase):
-    add_account = fixtures.RegionRoutingTests.add_account
-    configure = fixtures.RegionRoutingTests.configure
-    handle_upstream = fixtures.RegionRoutingTests.handle_upstream
+class CredentialActionBase(unittest.TestCase):
+    add_account = fixtures.RegionRoutingBase.add_account
+
+    configure = fixtures.RegionRoutingBase.configure
+
+    handle_upstream = fixtures.RegionRoutingBase.handle_upstream
 
     def setUp(self):
-        fixtures.RegionRoutingTests.setUp(self)
+        fixtures.RegionRoutingBase.setUp(self)
         self.control = ControlStore(self.root / "control.sqlite3")
         admin_account.save(self.control, admin_account.new("admin", "synthetic-management-key", "user"))
         self.audit = AuditStore(self.root / "audit.sqlite3")
@@ -51,6 +53,8 @@ class CredentialActionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["results"][0]
 
+
+class CredentialActionTests(CredentialActionBase):
     def test_single_checkin_is_idempotent_and_does_not_sync(self):
         with patch.object(converter.credits_mod, "daily_checkin", return_value={"ok": True}) as checkin, \
              patch.object(converter, "_sync_credits") as sync:
@@ -148,7 +152,6 @@ class CredentialActionTests(unittest.TestCase):
             checkin.assert_not_called()
             trial.assert_not_called()
 
-
     def test_busy_and_missing_actions_fail_without_upstream_calls(self):
         with converter._HOUSEKEEP_LOCK:
             self.assertEqual(self.client.post(self.url + "/sync").status_code, 409)
@@ -188,12 +191,12 @@ class CredentialActionTests(unittest.TestCase):
 class ResetCooldownTests(unittest.TestCase):
     """The admin reset is the supported replacement for restarting the gateway to clear one."""
 
-    add_account = fixtures.RegionRoutingTests.add_account
-    configure = fixtures.RegionRoutingTests.configure
-    handle_upstream = fixtures.RegionRoutingTests.handle_upstream
+    add_account = fixtures.RegionRoutingBase.add_account
+    configure = fixtures.RegionRoutingBase.configure
+    handle_upstream = fixtures.RegionRoutingBase.handle_upstream
 
     def setUp(self):
-        fixtures.RegionRoutingTests.setUp(self)
+        fixtures.RegionRoutingBase.setUp(self)
         converter.CONFIG.update(api_key="synthetic-management-key", usage_daily_accounts={},
                                 usage_daily={}, cooldowns_path=self.root / "cooldowns.json")
         self.control = ControlStore(self.root / "control.sqlite3")

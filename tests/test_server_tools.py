@@ -867,7 +867,7 @@ class HistoryEchoTests(unittest.TestCase):
             self.assertEqual([m["role"] for m in convert(empty)], ["user", "user"])
 
 
-class ServerToolEndpointTests(fixtures.RegionRoutingTests):
+class ServerToolEndpointTests(fixtures.RegionRoutingBase):
     """Drive the three protocol endpoints with declared server web tools."""
 
     def setUp(self):

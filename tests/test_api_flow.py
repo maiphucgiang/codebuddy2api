@@ -47,7 +47,7 @@ class RetryAfterParsingTests(unittest.TestCase):
 class GatewayFixture:
     def setUp(self):
         super().setUp()
-        self.fx = fixtures.RegionRoutingTests()
+        self.fx = fixtures.RegionRoutingBase()
         self.addCleanup(self.fx.doCleanups)
         self.fx.setUp()
         self.fx.allowed_profiles = set(fixtures.PROFILES)

@@ -35,7 +35,7 @@ def rpc(identifier, method, params=None):
     return message
 
 
-class WebSearchTests(fixtures.RegionRoutingTests):
+class WebSearchTests(fixtures.RegionRoutingBase):
     """Route search traffic to the four synthetic profiles through a mocked upstream."""
 
     def setUp(self):

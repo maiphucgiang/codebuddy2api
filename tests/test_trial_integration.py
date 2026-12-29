@@ -21,13 +21,13 @@ from tests.test_trial_rewards import headers, mock_http
 
 
 class TrialIntegrationTests(unittest.TestCase):
-    add_account = fixtures.CredentialActionTests.add_account
-    configure = fixtures.CredentialActionTests.configure
-    handle_upstream = fixtures.CredentialActionTests.handle_upstream
-    post = fixtures.CredentialActionTests.post
+    add_account = fixtures.CredentialActionBase.add_account
+    configure = fixtures.CredentialActionBase.configure
+    handle_upstream = fixtures.CredentialActionBase.handle_upstream
+    post = fixtures.CredentialActionBase.post
 
     def setUp(self):
-        fixtures.CredentialActionTests.setUp(self)
+        fixtures.CredentialActionBase.setUp(self)
         self.entry = self.entries['intl-work']
         self.url = '/admin/credentials/' + self.entry['account_key']
         self.trials = trial_rewards.TrialLedger(self.root / 'trial-ledger.json')

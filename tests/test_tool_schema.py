@@ -188,7 +188,7 @@ class ToolSchemaTests(unittest.TestCase):
 
 class ToolSchemaEndpointTests(unittest.TestCase):
     def setUp(self):
-        self.fx = fixtures.RegionRoutingTests()
+        self.fx = fixtures.RegionRoutingBase()
         self.addCleanup(self.fx.doCleanups)
         self.fx.setUp()
         self.enterContext(patch.object(converter, "_log"))

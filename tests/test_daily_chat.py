@@ -121,13 +121,13 @@ class FakeChannel:
         self.closed = True
 
 
-class DailyChatTests(fixtures.CredentialActionTests):
-    add_account = fixtures.CredentialActionTests.add_account
-    configure = fixtures.CredentialActionTests.configure
-    handle_upstream = fixtures.CredentialActionTests.handle_upstream
+class DailyChatTests(fixtures.CredentialActionBase):
+    add_account = fixtures.CredentialActionBase.add_account
+    configure = fixtures.CredentialActionBase.configure
+    handle_upstream = fixtures.CredentialActionBase.handle_upstream
 
     def setUp(self):
-        fixtures.CredentialActionTests.setUp(self)
+        fixtures.CredentialActionBase.setUp(self)
         self.intl = self.entries["intl-work"]
         self.console = FakeConsole()
         self.console.install(self)
