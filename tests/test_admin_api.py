@@ -16,7 +16,7 @@ from app import admin_account
 from app.admin_api import CLEAR_CONFIRMATION, install_admin
 from app.admin_auth import COOKIE_NAME, origin_allowlist, same_origin
 from app.control_store import MAX_BULK_BODY_BYTES, MAX_BULK_MODELS, ControlStore
-from tests.admin_session import login as session_login
+from tests.admin_session import fast_password_hash, login as session_login
 
 
 def credentials(password):
@@ -25,6 +25,7 @@ def credentials(password):
 
 class AdminApiBase(unittest.TestCase):
     def setUp(self):
+        self.enterContext(fast_password_hash())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = ControlStore(self.root / "control.sqlite3")
         self.addCleanup(self.store.close)

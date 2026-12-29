@@ -888,6 +888,10 @@ class AudioEndpointTests(AudioFixture):
             self.assertEqual(rejected.json()["error"]["code"], "request_too_large")
 
     def test_merge_layers_upload_task_response_and_validation(self):
+        real_sleep = asyncio.sleep
+        async def no_wait(_delay):
+            await real_sleep(0)
+        self.enterContext(patch("asyncio.sleep", new=no_wait))
         payload = {
             "width": 640, "height": 480, "background": "#fff",
             "layers": [
@@ -961,6 +965,10 @@ class AudioEndpointTests(AudioFixture):
         self.assertEqual(len(self.calls), before)
 
     def test_merge_layers_failover_and_no_replay(self):
+        real_sleep = asyncio.sleep
+        async def no_wait(_delay):
+            await real_sleep(0)
+        self.enterContext(patch("asyncio.sleep", new=no_wait))
         self.add_account("cn2", "cn-cli")
         self.configure_audio(profiles=("cn2", "cn-cli"))
         self.enterContext(patch.dict(converter.CONFIG, {"failover_max": 2}))

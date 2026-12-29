@@ -1,5 +1,7 @@
 """Shared management-session helpers for offline tests."""
-from unittest.mock import AsyncMock
+import contextlib
+import hashlib
+from unittest.mock import AsyncMock, patch
 
 from fastapi import Request
 
@@ -36,3 +38,15 @@ def direct_request(body=None, *, identity="key:offline-test", method="POST", pat
     request = Request(scope)
     request.json = AsyncMock(return_value=body)
     return request
+
+
+
+@contextlib.contextmanager
+def fast_password_hash():
+    # Keep salt/hash encoding and comparison real while skipping slow scrypt in tests.
+    from app import admin_account
+
+    def derive(password, salt):
+        return hashlib.sha256(salt + password.encode("utf-8")).digest()
+    with patch.object(admin_account, "_derive", new=derive):
+        yield

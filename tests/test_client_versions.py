@@ -36,7 +36,7 @@ from app.client_versions import (
 )
 from app.control_store import ControlStore
 from app.updates import REPOSITORY_URL
-from tests.admin_session import login as session_login
+from tests.admin_session import fast_password_hash, login as session_login
 
 DEFAULTS = {
     "schema": 1,
@@ -871,6 +871,7 @@ class SyncTests(unittest.TestCase):
 
 class AdminClientVersionTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(fast_password_hash())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.defaults_path = write_json(self.root / "defaults.json", DEFAULTS)
         self.override_path = self.root / "auth" / "client_versions.local.json"

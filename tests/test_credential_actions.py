@@ -15,7 +15,7 @@ from app.admin_api import install_admin
 from app.audit_store import AuditStore
 from app.control_store import ControlStore
 from app.gateway_management import Management
-from tests.admin_session import credentials, login as session_login
+from tests.admin_session import credentials, fast_password_hash, login as session_login
 from tests import test_region_routing as fixtures
 
 
@@ -27,6 +27,7 @@ class CredentialActionBase(unittest.TestCase):
     handle_upstream = fixtures.RegionRoutingBase.handle_upstream
 
     def setUp(self):
+        self.enterContext(fast_password_hash())
         fixtures.RegionRoutingBase.setUp(self)
         self.control = ControlStore(self.root / "control.sqlite3")
         admin_account.save(self.control, admin_account.new("admin", "synthetic-management-key", "user"))
@@ -196,6 +197,7 @@ class ResetCooldownTests(unittest.TestCase):
     handle_upstream = fixtures.RegionRoutingBase.handle_upstream
 
     def setUp(self):
+        self.enterContext(fast_password_hash())
         fixtures.RegionRoutingBase.setUp(self)
         converter.CONFIG.update(api_key="synthetic-management-key", usage_daily_accounts={},
                                 usage_daily={}, cooldowns_path=self.root / "cooldowns.json")
