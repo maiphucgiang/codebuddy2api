@@ -43,10 +43,10 @@ def direct_request(body=None, *, identity="key:offline-test", method="POST", pat
 
 @contextlib.contextmanager
 def fast_password_hash():
-    # Keep salt/hash encoding and comparison real while skipping slow scrypt in tests.
+    # Keep real scrypt derivation, salt framing, and comparison at minimal CPU cost.
     from app import admin_account
 
     def derive(password, salt):
-        return hashlib.sha256(salt + password.encode("utf-8")).digest()
+        return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2, r=8, p=1, dklen=32)
     with patch.object(admin_account, "_derive", new=derive):
         yield

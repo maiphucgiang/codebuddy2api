@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import ast
 import contextlib
 import io
 import json
@@ -333,6 +334,19 @@ class EnvironmentConfigTests(unittest.TestCase):
         example = (ROOT / '.env.example').read_text()
         documented = set(re.findall(r'(?m)^(?:# )?(CODEBUDDY[A-Z0-9_]+)=', example))
         active = {spec['env'] for spec in SCHEMA.values() if spec['env']}
+        # Include variables read directly from the environment outside SCHEMA as well.
+        env_getters = ('os.environ.get', 'os.environ.pop', 'os.environ.setdefault', 'os.getenv', 'environ.get', 'getenv')
+        files = [ROOT / 'converter.py'] + sorted((ROOT / 'app').rglob('*.py')) + sorted((ROOT / 'scripts').glob('*.py'))
+        for path in files:
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if isinstance(node, ast.Call) and ast.unparse(node.func) in env_getters and node.args:
+                    value = node.args[0]
+                elif isinstance(node, ast.Subscript) and ast.unparse(node.value) in ('os.environ', 'environ'):
+                    value = node.slice
+                else:
+                    continue
+                if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.startswith('CODEBUDDY'):
+                    active.add(value.value)
         self.assertLessEqual(active, documented)
         self.assertNotIn('CODEBUDDY2API_AUTO_TRIAL', active)
         self.assertNotIn('CODEBUDDY2API_AUTO_TRIAL', documented)
