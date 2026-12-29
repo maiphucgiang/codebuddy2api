@@ -160,6 +160,10 @@ class DeploymentTests(unittest.TestCase):
                 from app import client_profiles
                 from app import site_routing
 
+                version = Path("VERSION").read_text(encoding="utf-8").strip()
+                assert converter.APP_VERSION == version
+                assert converter.app.version == version
+                assert converter.app.openapi()["info"]["version"] == version
                 assert converter.health() == {"status": "ok"}
                 routes = {(route.path, method) for route in converter.app.routes
                           for method in getattr(route, "methods", ())}
