@@ -2,6 +2,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import axios from "axios";
 import { AppRoutes } from "./App";
 import { api, useSession } from "./api";
 import { Markdown } from "./markdown";
@@ -231,6 +232,295 @@ describe("updates page", () => {
     releaseView = payload({ current: "1.5.0" });
     expect(
       await screen.findByText("已更新到 v1.5.0，即将刷新页面…", undefined, { timeout: 4000 }),
+    ).toBeTruthy();
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("100");
+  });
+
+  it("keeps polling through restart connection failures and recovers without manual reload", async () => {
+    let phase: "idle" | "running" | "down" | "up" = "idle";
+    let failedPolls = 0;
+    vi.spyOn(api, "post").mockImplementation(async () => {
+      phase = "running";
+      return { data: {} };
+    });
+    const getSpy = vi.spyOn(api, "get").mockImplementation(async () => {
+      if (phase === "down") {
+        failedPolls += 1;
+        throw new axios.AxiosError("Network Error", "ERR_NETWORK");
+      }
+      if (phase === "running") {
+        return {
+          data: payload({
+            job: {
+              status: "running",
+              step: "replace",
+              target: "1.5.0",
+              message: null,
+              backup: null,
+              received: null,
+              total: null,
+            },
+          }),
+        };
+      }
+      if (phase === "idle") return { data: payload() };
+      return {
+        data: payload({
+          current: "1.5.0",
+          latest: "1.5.0",
+          update_available: false,
+          job: { status: "idle" },
+        }),
+      };
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
+    expect(await screen.findByText("正在替换程序文件…", undefined, { timeout: 5000 })).toBeTruthy();
+
+    phase = "down";
+    // Survive at least three consecutive failed polls; previously polling died on the first one.
+    await waitFor(() => expect(failedPolls).toBeGreaterThanOrEqual(3), { timeout: 5000 });
+    expect(screen.getByText("连接暂时中断，正在自动重连并确认更新进度…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    phase = "up";
+    expect(
+      await screen.findByText("已更新到 v1.5.0，即将刷新页面…", undefined, { timeout: 5000 }),
+    ).toBeTruthy();
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("100");
+    expect(screen.queryByText("连接暂时中断，正在自动重连并确认更新进度…")).toBeNull();
+    expect(getSpy.mock.calls.length).toBeGreaterThan(0);
+  });
+
+  it("stops polling once a settled failure job is reported", async () => {
+    let phase: "idle" | "running" | "failed" = "idle";
+    vi.spyOn(api, "post").mockImplementation(async () => {
+      phase = "running";
+      return { data: {} };
+    });
+    const getSpy = vi.spyOn(api, "get").mockImplementation(async () => {
+      const job =
+        phase === "idle"
+          ? { status: "idle" }
+          : phase === "running"
+            ? { status: "running", step: "verify", target: "1.5.0" }
+            : { status: "failed", message: "checksum mismatch", target: "1.5.0" };
+      return { data: payload({ job }) };
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
+    expect(await screen.findByText("正在校验 SHA-256…", undefined, { timeout: 5000 })).toBeTruthy();
+
+    phase = "failed";
+    expect(
+      await screen.findByText(/更新未完成：checksum mismatch/, undefined, { timeout: 5000 }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    const callsAtFailure = getSpy.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 1800));
+    expect(getSpy.mock.calls.length).toBe(callsAtFailure);
+  });
+
+  it("lets slow polls slower than the poll interval finish without aborting them", async () => {
+    let phase: "idle" | "running" | "up" = "idle";
+    let slowCompleted = 0;
+    let abortedCount = 0;
+    vi.spyOn(api, "post").mockImplementation(async () => {
+      phase = "running";
+      return { data: {} };
+    });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    vi.spyOn(api, "get").mockImplementation(
+      (_url, config) =>
+        new Promise((resolve, reject) => {
+          const signal = config?.signal as AbortSignal | undefined;
+          let finished = false;
+          const finish = () => {
+            if (!finished) {
+              finished = true;
+              inFlight -= 1;
+            }
+          };
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          const delay = phase === "running" ? 1200 : 0;
+          const timer = setTimeout(() => {
+            finish();
+            if (signal?.aborted) {
+              abortedCount += 1;
+              reject(new Error("aborted"));
+              return;
+            }
+            if (phase === "running") {
+              slowCompleted += 1;
+              resolve({
+                data: payload({
+                  job: { status: "running", step: "replace", target: "1.5.0" },
+                }),
+              });
+              return;
+            }
+            resolve({
+              data: payload({
+                current: phase === "up" ? "1.5.0" : "1.4.0",
+                latest: "1.5.0",
+                update_available: phase !== "up",
+                job: { status: "idle" },
+              }),
+            });
+          }, delay);
+          signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            finish();
+          });
+        }),
+    );
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
+
+    // At least two 1.2s responses must finish serially (never overlapping) even though JOB_POLL is 800ms.
+    await waitFor(() => expect(slowCompleted).toBeGreaterThanOrEqual(2), { timeout: 6000 });
+    expect(abortedCount).toBe(0);
+    expect(maxInFlight).toBe(1);
+
+    phase = "up";
+    expect(
+      await screen.findByText("已更新到 v1.5.0，即将刷新页面…", undefined, { timeout: 5000 }),
+    ).toBeTruthy();
+  }, 12000);
+
+  it("shows non-transient HTTP poll errors with a retry instead of treating them as restart drops", async () => {
+    let phase: "idle" | "running" | "http404" = "idle";
+    let pollsAfter404 = 0;
+    vi.spyOn(api, "post").mockImplementation(async () => {
+      phase = "running";
+      return { data: {} };
+    });
+    vi.spyOn(api, "get").mockImplementation(async () => {
+      if (phase === "http404") {
+        pollsAfter404 += 1;
+        throw {
+          isAxiosError: true,
+          response: { status: 404, data: { detail: "update endpoint not found" } },
+        };
+      }
+      return {
+        data: payload({
+          job:
+            phase === "running"
+              ? { status: "running", step: "replace", target: "1.5.0" }
+              : { status: "idle" },
+        }),
+      };
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
+    expect(await screen.findByText("正在替换程序文件…", undefined, { timeout: 5000 })).toBeTruthy();
+
+    phase = "http404";
+    expect(
+      await screen.findByText("update endpoint not found", undefined, { timeout: 5000 }),
+    ).toBeTruthy();
+    expect(screen.queryByText("连接暂时中断，正在自动重连并确认更新进度…")).toBeNull();
+    expect(screen.getByRole("button", { name: "重试" })).toBeTruthy();
+
+    const countAtPause = pollsAfter404;
+    await new Promise((r) => setTimeout(r, 1800));
+    expect(pollsAfter404).toBe(countAtPause);
+  });
+
+  it("retries the initial page load automatically when opened during a gateway restart", async () => {
+    let phase: "down" | "up" = "down";
+    vi.spyOn(api, "get").mockImplementation(async () => {
+      if (phase === "down") {
+        throw new axios.AxiosError("connect ECONNREFUSED", "ECONNREFUSED");
+      }
+      return { data: payload() };
+    });
+    mount();
+    // Initial load fails while gateway is restarting and shows the network error banner.
+    expect(await screen.findByText(/无法连接管理 API/, undefined, { timeout: 5000 })).toBeTruthy();
+
+    // Gateway comes back before the 2s retry; page recovers without clicking retry or reloading.
+    phase = "up";
+    expect(
+      await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }, { timeout: 8000 }),
+    ).toBeTruthy();
+  }, 10000);
+
+  it("treats HTTP 408 as a transient polling drop and keeps retrying", async () => {
+    let phase: "idle" | "running" | "408" = "idle";
+    let count408 = 0;
+    vi.spyOn(api, "post").mockImplementation(async () => {
+      phase = "running";
+      return { data: {} };
+    });
+    vi.spyOn(api, "get").mockImplementation(async () => {
+      if (phase === "408") {
+        count408 += 1;
+        throw {
+          isAxiosError: true,
+          response: { status: 408, data: { detail: "request timeout" } },
+        };
+      }
+      return {
+        data: payload({
+          job:
+            phase === "running"
+              ? { status: "running", step: "replace", target: "1.5.0" }
+              : { status: "idle" },
+        }),
+      };
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /更新到 v1\.5\.0/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认" }));
+    expect(await screen.findByText("正在替换程序文件…", undefined, { timeout: 5000 })).toBeTruthy();
+
+    phase = "408";
+    await waitFor(() => expect(count408).toBeGreaterThanOrEqual(2), { timeout: 5000 });
+    expect(screen.getByText("连接暂时中断，正在自动重连并确认更新进度…")).toBeTruthy();
+    expect(screen.queryByText("request timeout")).toBeNull();
+  });
+  it("reloads when opening mid-update with a failed first poll and a settled restart", async () => {
+    let phase: "initial" | "down" | "up" = "initial";
+    vi.spyOn(api, "get").mockImplementation(async () => {
+      if (phase === "down") {
+        throw new axios.AxiosError("connect ECONNREFUSED", "ECONNREFUSED");
+      }
+      if (phase === "up") {
+        return {
+          data: payload({
+            current: "1.5.0",
+            latest: "1.5.0",
+            update_available: false,
+            job: { status: "idle" },
+          }),
+        };
+      }
+      phase = "down";
+      return {
+        data: payload({
+          job: { status: "restarting", step: "restart", target: "1.5.0" },
+        }),
+      };
+    });
+    mount();
+    expect(
+      await screen.findByText("已替换为 v1.5.0，正在按原启动参数重启…", undefined, {
+        timeout: 5000,
+      }),
+    ).toBeTruthy();
+
+    expect(await screen.findByText("连接暂时中断，正在自动重连并确认更新进度…")).toBeTruthy();
+    phase = "up";
+    expect(
+      await screen.findByText("已更新到 v1.5.0，即将刷新页面…", undefined, { timeout: 5000 }),
     ).toBeTruthy();
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("100");
   });
