@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from app import admin_account
 from app.admin_api import CLEAR_CONFIRMATION, install_admin
 from app.admin_auth import COOKIE_NAME, origin_allowlist, same_origin
-from app.control_store import ControlStore
+from app.control_store import MAX_BULK_BODY_BYTES, MAX_BULK_MODELS, ControlStore
 from tests.admin_session import login as session_login
 
 
@@ -543,6 +543,82 @@ class AdminApiTests(unittest.TestCase):
                                   json={"revision": 1, "region": "intl", "credential_ids": ["fingerprint"]})
         self.assertEqual(invalid.status_code, 400)
         self.assertEqual(self.store.snapshot()["revision"], 1)
+
+    def test_models_bulk_enabled_preserves_rules_and_is_atomic(self):
+        anonymous = TestClient(self.app)
+        self.assertEqual(anonymous.post("/admin/models/bulk-enabled", json={}).status_code, 401)
+        anonymous.close()
+
+        saved = self.client.put("/admin/models/upstream", headers=self.headers,
+                                json={"revision": 0, "public_id": "public-alias", "credential_ids": ["fingerprint"],
+                                      "keep_original": True, "credits_override": {"cn-cli": 1.5}})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["revision"], 1)
+
+        off = self.client.post("/admin/models/bulk-enabled", headers=self.headers,
+                               json={"revision": 1, "ids": ["upstream", "vendor/model"], "enabled": False})
+        self.assertEqual(off.status_code, 200, off.text)
+        self.assertEqual(off.json(), {"revision": 2, "ok": True, "count": 2, "enabled": False})
+        self.audit.event.assert_any_call("admin", "model.bulk_enabled", {"enabled": False, "count": 2})
+
+        models = {m["id"]: m for m in self.client.get("/admin/models", headers=self.headers).json()["models"]}
+        self.assertFalse(models["upstream"]["enabled"])
+        self.assertFalse(models["vendor/model"]["enabled"])
+        self.assertEqual(models["upstream"]["public_id"], "public-alias")
+        self.assertEqual(models["upstream"]["credential_ids"], ["fingerprint"])
+        self.assertTrue(models["upstream"]["keep_original"])
+        self.assertEqual(models["upstream"]["credits_override"], {"cn-cli": 1.5})
+
+        on = self.client.post("/admin/models/bulk-enabled", headers=self.headers,
+                              json={"revision": 2, "ids": ["upstream", "vendor/model"], "enabled": True})
+        self.assertEqual(on.status_code, 200, on.text)
+        self.assertEqual(on.json()["revision"], 3)
+
+        # Stale revision returns 409 without touching rules.
+        stale = self.client.post("/admin/models/bulk-enabled", headers=self.headers,
+                                 json={"revision": 2, "ids": ["upstream"], "enabled": False})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(self.store.snapshot()["revision"], 3)
+
+        # An unknown id aborts the entire batch: valid ids are not disabled either.
+        partial = self.client.post("/admin/models/bulk-enabled", headers=self.headers,
+                                   json={"revision": 3, "ids": ["upstream", "missing"], "enabled": False})
+        self.assertEqual(partial.status_code, 400)
+        self.assertEqual(self.store.snapshot()["revision"], 3)
+        self.assertTrue(self.store.snapshot()["models"]["upstream"]["enabled"])
+
+        for payload in (
+            {"revision": 3, "ids": [], "enabled": False},
+            {"revision": 3, "ids": ["upstream", "upstream"], "enabled": False},
+            {"revision": 3, "ids": ["upstream"], "enabled": 1},
+            {"revision": True, "ids": ["upstream"], "enabled": False},
+            {"revision": 3, "ids": ["upstream"], "enabled": False, "public_id": "hack"},
+            {"revision": 3, "ids": ["upstream"]},
+        ):
+            response = self.client.post("/admin/models/bulk-enabled", headers=self.headers, json=payload)
+            self.assertEqual(response.status_code, 400, payload)
+        self.assertEqual(self.store.snapshot()["revision"], 3)
+
+    def test_models_bulk_enabled_accepts_batches_larger_than_default_body_limit(self):
+        big_ids = [f"vendor/model-{i:04d}-" + "x" * 120 for i in range(800)]
+        self.gateway.admin_model_inventory.return_value = [
+            {"id": "upstream"}, {"id": "vendor/model"}, *({"id": mid} for mid in big_ids),
+        ]
+        payload = {"revision": self.store.snapshot()["revision"], "ids": big_ids, "enabled": False}
+        self.assertGreater(len(json.dumps(payload).encode()), 65536)
+        response = self.client.post("/admin/models/bulk-enabled", headers=self.headers, json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["count"], len(big_ids))
+        rules = self.store.snapshot()["models"]
+        self.assertTrue(all(rules[mid]["enabled"] is False for mid in big_ids))
+
+        too_many = {"revision": response.json()["revision"],
+                    "ids": [f"m-{i}" for i in range(MAX_BULK_MODELS + 1)], "enabled": False}
+        self.assertEqual(self.client.post("/admin/models/bulk-enabled", headers=self.headers, json=too_many).status_code, 400)
+        oversized = self.client.post("/admin/models/bulk-enabled",
+                                     headers={**self.headers, "Content-Type": "application/json"},
+                                     content=b" " * (MAX_BULK_BODY_BYTES + 1))
+        self.assertEqual(oversized.status_code, 400)
 
     def test_inventory_toggle_and_delete_guard(self):
         response = self.client.get("/admin/credentials", headers=self.headers)

@@ -2080,6 +2080,41 @@ $white: var(--page);
 .toolbar > .search {
   width: min(360px, 70%);
 }
+.batchBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 22px 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-tint);
+}
+.batchBar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.batchBar input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.batchCount {
+  font-size: 12px;
+  color: var(--muted);
+}
+.selectCol {
+  width: 36px;
+  text-align: center;
+}
+.selectCol input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
 .rowActions {
   display: flex;
   gap: 5px;

@@ -761,6 +761,7 @@ function notifyScan(scan: CatalogScan) {
   });
 }
 export function Models() {
+  const t = useT();
   const resource = useResource("/models", modelResponse, { cache: true });
   const credentials = useResource("/credentials", credentialResponse, { cache: true });
   const [query, setQuery] = useState("");
@@ -848,11 +849,63 @@ export function Models() {
   };
   const [filter, setFilter] = useState<CatalogFilter>(emptyFilter);
   const [sort, setSort] = useState<SortKey>("catalog");
+  const [multiSelect, setMultiSelect] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
   const filtering = Boolean(
     query || filter.region || filter.capability || filter.effort || filter.price,
   );
   const matched = resource.data?.models.filter((m) => matchesCatalog(m, query, filter));
   const rows = matched && sortModels(matched, sort);
+  const knownIds = new Set(resource.data?.models.map((m) => m.id) ?? []);
+  const liveSelected = selectedIds.filter((id) => knownIds.has(id));
+  const selectedSet = new Set(liveSelected);
+  const rowIds = rows?.map((m) => m.id) ?? [];
+  const selectedRowCount = rowIds.filter((id) => selectedSet.has(id)).length;
+  const allRowsSelected = rowIds.length > 0 && selectedRowCount === rowIds.length;
+  const someRowsSelected = selectedRowCount > 0 && !allRowsSelected;
+  const toggleRowSelected = (id: string, checked: boolean) => {
+    setSelectedIds((old) =>
+      checked ? (old.includes(id) ? old : [...old, id]) : old.filter((item) => item !== id),
+    );
+  };
+  const toggleAllRows = (checked: boolean) => {
+    const rowSet = new Set(rowIds);
+    setSelectedIds((old) =>
+      checked ? [...new Set([...old, ...rowIds])] : old.filter((id) => !rowSet.has(id)),
+    );
+  };
+  const batchSetEnabled = (enabled: boolean) => {
+    if (batchBusy || resource.refreshing || !resource.data || !liveSelected.length) return;
+    setBatchBusy(true);
+    setError(null);
+    const revision = resource.data.revision;
+    const count = liveSelected.length;
+    void api
+      .post("/models/bulk-enabled", { revision, ids: liveSelected, enabled })
+      .then((response) => {
+        const result = object(response.data);
+        if (
+          result.ok !== true ||
+          !Number.isInteger(result.revision) ||
+          Number(result.revision) <= revision
+        )
+          throw new Error(t("models.batch.unconfirmed"));
+        notify({
+          key: "models-batch",
+          tone: "good",
+          title: enabled
+            ? t("models.batch.doneEnable", { count })
+            : t("models.batch.doneDisable", { count }),
+        });
+        resource.reload();
+      })
+      .catch((err: unknown) => {
+        setError(errorMessage(err));
+        resource.reload();
+      })
+      .finally(() => setBatchBusy(false));
+  };
   return (
     <>
       <PageTitle
@@ -905,7 +958,7 @@ export function Models() {
         }
       />
       <ResourceState {...resource} />
-      <ErrorNotice message={error} />
+      <ErrorNotice message={error} retry={resource.reload} />
       <ErrorNotice message={rateJob.error} />
       {rateJob.job?.status === "running" && (
         <JobBanner title={rateProbeTitle(rateJob.job)} job={rateJob.job} describe={describeProbe} />
@@ -1034,14 +1087,72 @@ export function Models() {
                     : "关闭"}
               </span>
             </label>
+            <label className={s.enableSwitch}>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t("models.batch.mode")}
+                checked={multiSelect}
+                disabled={batchBusy}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setMultiSelect(next);
+                  if (!next) setSelectedIds([]);
+                }}
+              />
+              <span>{t("models.batch.mode")}</span>
+            </label>
           </div>
         </div>
+        {multiSelect && (
+          <div className={s.batchBar}>
+            <label>
+              <input
+                type="checkbox"
+                aria-label={t("models.batch.selectAll")}
+                checked={allRowsSelected}
+                ref={(el) => {
+                  if (el) el.indeterminate = someRowsSelected;
+                }}
+                disabled={batchBusy || !rowIds.length}
+                onChange={(e) => toggleAllRows(e.target.checked)}
+              />
+              {t("models.batch.selectAll")}
+            </label>
+            <span className={s.batchCount}>
+              {t("models.batch.selected", { count: liveSelected.length })}
+            </span>
+            <button
+              type="button"
+              className={s.primary}
+              disabled={batchBusy || resource.refreshing || !liveSelected.length || !resource.data}
+              onClick={() => batchSetEnabled(true)}
+            >
+              {t("models.batch.enable")}
+            </button>
+            <button
+              type="button"
+              disabled={batchBusy || resource.refreshing || !liveSelected.length || !resource.data}
+              onClick={() => batchSetEnabled(false)}
+            >
+              {t("models.batch.disable")}
+            </button>
+            <button
+              type="button"
+              disabled={batchBusy || !liveSelected.length}
+              onClick={() => setSelectedIds([])}
+            >
+              {t("models.batch.clear")}
+            </button>
+          </div>
+        )}
         {rows &&
           (rows.length ? (
             <div className={s.tableWrap}>
               <table>
                 <thead>
                   <tr>
+                    {multiSelect && <th className={s.selectCol} />}
                     <th>模型 ID</th>
                     <th>消费倍率 / 优惠</th>
                     <th>模型能力</th>
@@ -1055,6 +1166,17 @@ export function Models() {
                 <tbody>
                   {rows.map((m) => (
                     <tr key={m.id}>
+                      {multiSelect && (
+                        <td className={s.selectCol}>
+                          <input
+                            type="checkbox"
+                            aria-label={t("models.batch.selectRow", { id: m.public_id })}
+                            checked={selectedSet.has(m.id)}
+                            disabled={batchBusy}
+                            onChange={(e) => toggleRowSelected(m.id, e.target.checked)}
+                          />
+                        </td>
+                      )}
                       <td>
                         <div className={s.modelCell}>
                           <div className={s.modelIdLine}>

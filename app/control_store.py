@@ -17,6 +17,11 @@ from .audit_store import _secure_path, safe_label
 from .growth_tasks import KNOWN_TASK_CODES as GROWTH_TASK_CODES, RETIRED_TASK_CODES
 
 
+MAX_BULK_MODELS = 10000
+# Each id is 1-160 ASCII chars: at most 162 bytes quoted plus a comma; leave slack for the envelope.
+MAX_BULK_BODY_BYTES = MAX_BULK_MODELS * 164 + 1024
+
+
 class ConflictError(ValueError):
     """The caller's revision no longer matches the persisted revision."""
 
@@ -305,6 +310,39 @@ class ControlStore:
             raise ValueError("revision 必须为整数")
         def change(state):
             state["models"][source] = validate_model(source, rule, state["models"], known_models)
+        return self._update(revision, change)
+
+    def update_models_enabled(self, sources, enabled, revision, known_models=()):
+        """Toggle only ``enabled`` on several rules in one transaction and one revision bump."""
+        if type(revision) is not int:
+            raise ValueError("revision 必须为整数")
+        if type(enabled) is not bool:
+            raise ValueError("enabled 必须为布尔值")
+        if (not isinstance(sources, list) or not 1 <= len(sources) <= MAX_BULK_MODELS
+                or any(not isinstance(source, str) for source in sources)
+                or len(set(sources)) != len(sources)):
+            raise ValueError("模型 ID 列表必须非空、不重复且元素为字符串")
+        for source in sources:
+            _identifier(source, "模型规则 ID")
+        from .model_policy import default_rule
+
+        def change(state):
+            models = state["models"]
+            known = set(known_models)
+            merged = dict(models)
+            for source in sources:
+                base = models.get(source)
+                if base is None:
+                    if source not in known:
+                        raise ValueError("模型不存在")
+                    base = default_rule(source)
+                merged[source] = {**base, "enabled": enabled}
+            # Mirror _load on the persisted map (known_models omitted) so catalog-only alias
+            # collisions cannot block toggling, while rules unloadable on restart never commit.
+            for source in sources:
+                validate_model(source, merged[source], merged, (), legacy_scopes=True)
+            for source in sources:
+                models[source] = merged[source]
         return self._update(revision, change)
 
     def delete_model(self, source, revision):

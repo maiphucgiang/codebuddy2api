@@ -23,7 +23,7 @@ from .api_keys import KeyStore
 from . import perf_metrics
 from . import media_store as media_store_module
 from .admin_auth import AdminAuth, AdminMiddleware, COOKIE_NAME, error_response, same_origin
-from .control_store import ConflictError, validate_model
+from .control_store import MAX_BULK_BODY_BYTES, ConflictError, validate_model
 from .credential_io import CredentialFileError, MAX_CREDENTIAL_BYTES, _valid_name, read_import_file
 from .settings import SCHEMA, resolve_settings, validate_settings
 from .site_routing import PROFILE_DOMAINS
@@ -654,6 +654,22 @@ def install_admin(app, config, gateway):
                 snapshot = control.update_model(source, rule, revision, known_models())
             event("model.created", {"model": rule["public_id"]})
             return JSONResponse({"revision": snapshot["revision"], "model": {"id": source, **rule}}, status_code=201)
+        return await run_in_threadpool(apply)
+
+    @route("POST", "/admin/models/bulk-enabled")
+    async def models_bulk_enabled(request):
+        data = await _body(request, MAX_BULK_BODY_BYTES)
+        if set(data) != {"revision", "ids", "enabled"}:
+            raise ValueError("批量启停只接受 revision、ids 和 enabled")
+        revision, ids, enabled = data["revision"], data["ids"], data["enabled"]
+        def apply():
+            with mutation_lock:
+                snapshot = control.update_models_enabled(ids, enabled, revision, known_models())
+            event("model.bulk_enabled", {"enabled": enabled, "count": len(ids)})
+            return JSONResponse({
+                "revision": snapshot["revision"], "ok": True,
+                "count": len(ids), "enabled": enabled,
+            })
         return await run_in_threadpool(apply)
 
     @route("POST", "/admin/models/preview")
