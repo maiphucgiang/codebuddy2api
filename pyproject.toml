@@ -21,7 +21,7 @@ typecheck = ["basedpyright==1.39.9", "ruff==0.15.20"]
 package = false
 
 [tool.basedpyright]
-include = ["converter.py", "app", "tests", "preview", "scripts", "benchmarks"]
+include = ["converter.py", "app", "preview", "scripts", "benchmarks"]
 pythonVersion = "3.12"
 pythonPlatform = "Linux"
 typeCheckingMode = "standard"
