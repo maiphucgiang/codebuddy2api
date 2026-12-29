@@ -182,7 +182,13 @@ describe("catalog multi-select batch toggle", () => {
         data: { ok: true, revision, count: payload.ids.length, enabled: payload.enabled },
       } as never;
     });
-    return { get, post };
+    return {
+      get,
+      post,
+      bumpRevision: () => {
+        revision += 1;
+      },
+    };
   }
 
   it("enters multi-select, batch-closes then batch-opens, and exits without touching models", async () => {
@@ -307,5 +313,39 @@ describe("catalog multi-select batch toggle", () => {
     expect((screen.getByRole("button", { name: "批量关闭" }) as HTMLButtonElement).disabled).toBe(
       false,
     );
+  });
+
+  it("reloads the revision after a conflict so the next attempt succeeds without manual reload", async () => {
+    const { get, post, bumpRevision } = mockCatalog();
+    render(<Models />);
+    await screen.findByText("alpha", { selector: "strong" });
+    fireEvent.click(screen.getByRole("switch", { name: "多选" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择模型 alpha" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择模型 beta" }));
+    expect(screen.getByText("已选 2 个")).toBeTruthy();
+
+    const modelsGetsBefore = get.mock.calls.filter((c) => c[0] === "/models").length;
+    bumpRevision();
+    fireEvent.click(screen.getByRole("button", { name: "批量关闭" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("保存冲突");
+    expect(screen.getByText("已选 2 个")).toBeTruthy();
+
+    await waitFor(() => {
+      const modelsGetsNow = get.mock.calls.filter((c) => c[0] === "/models").length;
+      expect(modelsGetsNow).toBeGreaterThan(modelsGetsBefore);
+      expect((screen.getByRole("button", { name: "批量关闭" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "批量关闭" }));
+    await waitFor(() =>
+      expect(post).toHaveBeenLastCalledWith("/models/bulk-enabled", {
+        revision: 2,
+        ids: ["alpha", "beta"],
+        enabled: false,
+      }),
+    );
+    expect(await screen.findByText("已批量关闭 2 个模型")).toBeTruthy();
   });
 });

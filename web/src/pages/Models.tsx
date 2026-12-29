@@ -900,7 +900,10 @@ export function Models() {
         });
         resource.reload();
       })
-      .catch((err: unknown) => setError(errorMessage(err)))
+      .catch((err: unknown) => {
+        setError(errorMessage(err));
+        resource.reload();
+      })
       .finally(() => setBatchBusy(false));
   };
   return (
@@ -955,7 +958,7 @@ export function Models() {
         }
       />
       <ResourceState {...resource} />
-      <ErrorNotice message={error} />
+      <ErrorNotice message={error} retry={resource.reload} />
       <ErrorNotice message={rateJob.error} />
       {rateJob.job?.status === "running" && (
         <JobBanner title={rateProbeTitle(rateJob.job)} job={rateJob.job} describe={describeProbe} />
