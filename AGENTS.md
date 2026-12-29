@@ -13,11 +13,11 @@ The backend is a uv project with `package = false`, so it runs from source witho
 ```bash
 uv run --locked --no-build converter.py             # serve on 127.0.0.1:8787 (subcommands: serve | login | config migrate|status | admin reset-password)
 uv run --locked --no-build python -B -m preview     # real gateway + simulated upstream + synthetic accounts on :8790, key "preview"
-uv run python -B tests/test_routing_scheduler.py    # one test file (each file is a standalone unittest script)
-uv run python -B tests/test_version.py VersionTests.test_matching_tag   # one test case
-for s in tests/test_*.py; do uv run python -B "$s"; done                # full suite, as CI runs it
-uv run python -B -m pytest -q tests/                # pytest also works
+uv run python -B -m pytest tests/test_routing_scheduler.py     # one test file
+uv run python -B -m pytest tests/test_routing_scheduler.py -k test_legacy_never_reuses_a_shard  # one test case
+uv run python -B -m pytest -q -n auto                                 # full suite locally (CI runs pytest -q -n 4)
 uv run --locked --no-build --group typecheck basedpyright  # check Python and prune resolved baseline entries
+uv run --locked --no-build --group typecheck ruff check    # lint first-party Python code
 python scripts/check_version.py                     # validate VERSION and the release tag
 python scripts/export_requirements.py               # export runtime and type-checker requirements
 ```
@@ -40,7 +40,7 @@ vp exec playwright test -c playwright.integration.config.ts   # against the real
 
 ## Releases and dependencies
 
-- `VERSION` is the source of truth. `pyproject.toml` `version` must match it, and release tags must be exactly `v<VERSION>` (stable semver only). `tests/test_version.py` and CI enforce this.
+- `VERSION` is the source of truth. `pyproject.toml` `version` must match it, and release tags must be exactly `v<VERSION>` (stable semver only). `scripts/check_version.py` and CI enforce this.
 - `requirements.txt` and `requirements-typecheck.txt` are hash-pinned exports of `uv.lock`. Docker uses only `requirements.txt`; CI installs the `typecheck` group separately after backend tests. Change `pyproject.toml`, run `uv lock`, then run `scripts/export_requirements.py`.
 - CI (`.github/workflows/docker.yml`) runs backend tests and BasedPyright with a locked baseline, then the WebUI checks and Playwright. It builds the multi-arch GHCR image only for pushes to main (`edge`) and for version tags (the version tag plus `latest`). Changes that touch only documentation skip CI.
 

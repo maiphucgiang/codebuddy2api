@@ -285,6 +285,10 @@ class StreamStatusTests(unittest.TestCase):
 
     # Surface transport failures consistently across response modes.
     def test_transport_failure_is_502_on_both_stream_modes(self):
+        real_sleep = asyncio.sleep
+        async def no_wait(_delay):
+            await real_sleep(0)
+        self.enterContext(patch("asyncio.sleep", new=no_wait))
         for route in ROUTES:
             for error_type in REPLAYABLE + AMBIGUOUS:
                 expected = 2 if error_type in REPLAYABLE else 1

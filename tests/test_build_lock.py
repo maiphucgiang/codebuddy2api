@@ -50,7 +50,7 @@ class BuildLockTests(unittest.TestCase):
         direct = direct_requirements()
         self.assertTrue(direct)
         self.assertTrue(direct <= runtime)
-        self.assertEqual(tools, {"basedpyright", "nodejs-wheel-binaries"})
+        self.assertEqual(tools, {"basedpyright", "nodejs-wheel-binaries", "ruff"})
         self.assertTrue(runtime.isdisjoint(tools))
 
     def test_uv_metadata_and_exported_locks_stay_consistent(self):

@@ -1,0 +1,25 @@
+target-version = "py312"
+
+# Restrict checks to first-party Python code regardless of extra directories in the repo root.
+include = [
+    "./converter.py",
+    "app/**/*.py",
+    "tests/**/*.py",
+    "preview/**/*.py",
+    "scripts/**/*.py",
+    "benchmarks/**/*.py",
+]
+
+extend-exclude = [
+    ".tmp-reverse",
+    ".venv",
+    "venv",
+    "web",
+    "artifacts",
+    "node_modules",
+]
+
+force-exclude = true
+
+[lint]
+select = ["E4", "E7", "E9", "F", "RUF100"]

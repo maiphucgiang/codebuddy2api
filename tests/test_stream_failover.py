@@ -55,7 +55,7 @@ def allow_failover(times: int):
         yield
 
 
-class StreamFailoverTests(fixtures.RegionRoutingTests):
+class StreamFailoverTests(fixtures.RegionRoutingBase):
     """Use four synthetic credential profiles and inject failures into a selected account."""
 
     def setUp(self):

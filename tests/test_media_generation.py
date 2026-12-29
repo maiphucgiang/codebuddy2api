@@ -506,7 +506,7 @@ class StoreTests(unittest.TestCase):
                          media_store.SCHEMA_VERSION)
 
 
-class MediaRoutingTests(fixtures.RegionRoutingTests):
+class MediaRoutingTests(fixtures.RegionRoutingBase):
     """Endpoint behaviour against a mocked media upstream."""
 
     def setUp(self):

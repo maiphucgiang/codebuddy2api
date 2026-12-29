@@ -23,7 +23,7 @@ from app.observability import AuditMiddleware
 from tests import test_region_routing as fixtures
 
 
-class ManagedRoutingTests(fixtures.RegionRoutingTests):
+class ManagedRoutingTests(fixtures.RegionRoutingBase):
     def setUp(self):
         super().setUp()
         self.control = ControlStore(self.root / "control.sqlite3")
@@ -122,6 +122,39 @@ class ManagedRoutingTests(fixtures.RegionRoutingTests):
                     self.post_rejected(endpoint, self.payload(endpoint, "shared-model"), (404,))
         self.management.admin_set_credential_enabled(identity, False)
         self.post_rejected("chat/completions", self.payload(selected_model="garden-fast"), (503,))
+
+    def test_managed_session_binding_is_scoped_to_policy_revision(self):
+        self.policy(public_id="garden-fast")
+        payload = self.payload(selected_model="garden-fast")
+        first, _ = self.post_ok("chat/completions", payload, fixtures.PROFILES)
+        repeat, _ = self.post_ok("chat/completions", payload, fixtures.PROFILES)
+        self.assertEqual(first.headers["x-user-id"], repeat.headers["x-user-id"])
+        self.assertTrue(first.headers["x-conversation-id"])
+        self.assertEqual(first.headers["x-conversation-id"], repeat.headers["x-conversation-id"])
+
+        # Publishing the original ID leaves the alias and its candidates unchanged.
+        self.policy(public_id="garden-fast", keep_original=True)
+        revised, _ = self.post_ok("chat/completions", payload, fixtures.PROFILES)
+        self.assertNotEqual(first.headers["x-user-id"], revised.headers["x-user-id"])
+        self.assertNotEqual(first.headers["x-conversation-id"], revised.headers["x-conversation-id"])
+
+    def test_managed_sessions_rotate_across_allowed_regions(self):
+        allowed = ("cn-cli", "intl-work")
+        self.policy(credential_ids=[self.entries[uid]["account_key"] for uid in allowed])
+        first, _ = self.post_ok("chat/completions", self.payload(), allowed)
+        second, _ = self.post_ok("chat/completions", self.payload(), allowed)
+        self.assertNotEqual(first.headers["x-user-id"], second.headers["x-user-id"])
+
+    def test_managed_session_rebinds_when_the_free_account_changes(self):
+        self.policy(public_id="garden-fast")
+        payload = self.payload(selected_model="garden-fast")
+        for free in ("intl-work", "cn-cli"):
+            self.account_catalogs({
+                profile: [fixtures.model("shared-model", "x0.00" if profile == free else "x0.03")]
+                for profile in fixtures.PROFILES
+            })
+            request, _ = self.post_ok("chat/completions", payload, fixtures.PROFILES)
+            self.assertEqual(request.headers["x-user-id"], free)
 
     def test_custom_models_keep_upstream_and_binding_independent(self):
         created = []

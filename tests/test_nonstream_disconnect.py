@@ -58,7 +58,7 @@ class _HangingStream(httpx.AsyncByteStream):
         await super().aclose()
 
 
-class NonStreamDisconnectTests(fixtures.RegionRoutingTests):
+class NonStreamDisconnectTests(fixtures.RegionRoutingBase):
     """Drive ASGI directly to control downstream disconnect timing."""
 
     def setUp(self):

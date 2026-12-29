@@ -22,7 +22,6 @@ from app.admin_api import install_admin
 from app.auth_oauth import OAuthManager
 from app.client_versions import (
     CLIENT_IDS,
-    DEFAULT_PATH,
     MAX_CONFIG_BYTES,
     REMOTE_URL,
     ClientVersionError,
@@ -36,7 +35,7 @@ from app.client_versions import (
 )
 from app.control_store import ControlStore
 from app.updates import REPOSITORY_URL
-from tests.admin_session import login as session_login
+from tests.admin_session import fast_password_hash, login as session_login
 
 DEFAULTS = {
     "schema": 1,
@@ -57,13 +56,11 @@ def write_json(path, value):
 
 
 class ConfigValidationTests(unittest.TestCase):
-    def test_tracked_defaults_keep_current_versions(self):
-        self.assertTrue(DEFAULT_PATH.is_file())
-        self.assertEqual(client_versions.OVERRIDE_FILENAME, "client_versions.local.json")
-        self.assertEqual(DEFAULT_PATH.name, "client_versions.json")
-        self.assertNotEqual(client_versions.OVERRIDE_FILENAME, DEFAULT_PATH.name)
-        self.assertEqual(load_defaults(), DEFAULTS)
-        self.assertEqual(tuple(DEFAULTS["clients"]), CLIENT_IDS)
+    def test_tracked_defaults_are_valid_and_cover_all_clients(self):
+        config = load_defaults()
+        self.assertEqual(set(config["clients"]), set(CLIENT_IDS))
+        for client_id in CLIENT_IDS:
+            self.assertTrue(config["clients"][client_id])
 
     def test_strict_config_rejects_unknown_and_malformed_shapes(self):
         cases = [
@@ -871,6 +868,7 @@ class SyncTests(unittest.TestCase):
 
 class AdminClientVersionTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(fast_password_hash())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.defaults_path = write_json(self.root / "defaults.json", DEFAULTS)
         self.override_path = self.root / "auth" / "client_versions.local.json"

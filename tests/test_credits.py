@@ -581,7 +581,8 @@ def _with_client(fake, fn):
     orig = credits.httpx.Client
     credits.httpx.Client = fake
     try:
-        return fn()
+        with patch("time.sleep"):
+            return fn()
     finally:
         credits.httpx.Client = orig
 

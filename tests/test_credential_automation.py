@@ -20,11 +20,11 @@ from tests.admin_session import credentials
 
 
 class AutomationTests(unittest.TestCase):
-    add_account = fixtures.CredentialActionTests.add_account
-    configure = fixtures.CredentialActionTests.configure
-    handle_upstream = fixtures.CredentialActionTests.handle_upstream
+    add_account = fixtures.CredentialActionBase.add_account
+    configure = fixtures.CredentialActionBase.configure
+    handle_upstream = fixtures.CredentialActionBase.handle_upstream
     def setUp(self):
-        fixtures.CredentialActionTests.setUp(self)
+        fixtures.CredentialActionBase.setUp(self)
         management = SimpleNamespace(gateway=SimpleNamespace(invalidate_model_table=lambda: None))
         self.enterContext(patch.dict(converter.CONFIG, {"management": management}))
 

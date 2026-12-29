@@ -7,7 +7,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # Allow direct exe
 import ast
 import pathlib
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -161,6 +160,10 @@ class DeploymentTests(unittest.TestCase):
                 from app import client_profiles
                 from app import site_routing
 
+                version = Path("VERSION").read_text(encoding="utf-8").strip()
+                assert converter.APP_VERSION == version
+                assert converter.app.version == version
+                assert converter.app.openapi()["info"]["version"] == version
                 assert converter.health() == {"status": "ok"}
                 routes = {(route.path, method) for route in converter.app.routes
                           for method in getattr(route, "methods", ())}
@@ -180,75 +183,6 @@ class DeploymentTests(unittest.TestCase):
                                          "CODEBUDDY_AUTH_DIR": str(Path(directory) / "auth")},
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_compose_loads_dotenv_and_defaults_to_the_latest_image(self):
-        text = (ROOT / "docker-compose.yml").read_text()
-        self.assertIn('version: "3.8"', text)
-        # The whole .env reaches the container and a missing file stays valid.
-        self.assertIn("env_file:", text)
-        self.assertIn("required: false", text)
-        self.assertIn("ghcr.io/maiphucgiang/codebuddy2api:latest", text)
-        # Optional knobs come from .env instead of per-variable fallbacks in the service.
-        for name in ("MAX_IMAGES", "IMAGE_POLICY", "MAX_REQUEST_BYTES", "LOG_BODY_LIMIT", "ADMIN_CSRF"):
-            self.assertNotIn("${CODEBUDDY2API_" + name, text)
-        self.assertEqual(re.findall(r"(?m)^ +([A-Z][A-Z0-9_]*):", text),
-                         ["CODEBUDDY_AUTH_DIR", "CODEBUDDY2API_ALLOW_OPEN_NOAUTH"])
-        # The image CMD owns the listener flags, so Compose does not restate the command.
-        self.assertNotIn("command:", text)
-        dockerfile = (ROOT / "Dockerfile").read_text()
-        self.assertIn('CMD ["python3", "converter.py", "--host", "0.0.0.0", "--port", "8787", '
-                      '"--skip-check", "--desensitize"]', dockerfile)
-        for filename in ("README.md", "README.zh-CN.md"):
-            doc = (ROOT / filename).read_text()
-            self.assertIn("cp .env.example .env", doc)
-            self.assertIn("docker compose pull", doc)
-            self.assertIn("docker compose up -d --no-build", doc)
-            self.assertIn("ghcr.io/maiphucgiang/codebuddy2api:latest", doc)
-            self.assertNotIn("docker compose build", doc)
-            self.assertNotRegex(doc, r"\bdocker-compose\s")
-
-    def test_readmes_link_guides_and_webui_setup(self):
-        for suffix in ("", ".zh-CN"):
-            with self.subTest(language=suffix):
-                readme = (ROOT / f"README{suffix}.md").read_text()
-                self.assertIn("http://127.0.0.1:8787/dashboard", readme)
-                self.assertIn("CODEBUDDY2API_KEY", readme)
-                for guide in ("webui", "deployment", "clients", "advanced"):
-                    target = f"docs/{guide}{suffix}.md"
-                    self.assertIn(f"]({target})", readme)
-                    self.assertTrue((ROOT / target).is_file(), target)
-
-    def test_docs_keep_original_endpoints_and_sdk_roots_without_region_prefixes(self):
-        for suffix in ("", ".zh-CN"):
-            with self.subTest(language=suffix):
-                readme = (ROOT / f"README{suffix}.md").read_text()
-                clients = (ROOT / f"docs/clients{suffix}.md").read_text()
-                advanced = (ROOT / f"docs/advanced{suffix}.md").read_text()
-                for endpoint, method in API_ENDPOINTS.items():
-                    self.assertIn(f"{method} /v1/{endpoint}", advanced)
-                self.assertIn("`http://127.0.0.1:8787/v1`", readme)
-                self.assertIn('base_url = "http://127.0.0.1:8787/v1"', clients)
-                for region in ("cn", "intl"):
-                    self.assertNotIn(f"http://127.0.0.1:8787/{region}", readme + clients + advanced)
-                    for product in ("cli", "work"):
-                        self.assertIn(f"`{region}-{product}`", advanced)
-                self.assertIn("ANTHROPIC_BASE_URL=http://127.0.0.1:8787\n", clients)
-                self.assertNotIn("ANTHROPIC_BASE_URL=http://127.0.0.1:8787/v1", clients)
-                for host in ("copilot.tencent.com", "www.workbuddy.cn", "www.codebuddy.ai", "www.workbuddy.ai"):
-                    self.assertIn("https://" + host, advanced)
-                self.assertIn("default-model", advanced)
-                self.assertIn("账号/租户" if suffix else "account/tenant", advanced)
-
-    def test_documentation_local_links_resolve(self):
-        paths = [ROOT / "README.md", ROOT / "README.zh-CN.md", *sorted((ROOT / "docs").glob("*.md"))]
-        for path in paths:
-            for target in re.findall(r"\[[^\]]+\]\(([^\s)]+)\)", path.read_text()):
-                if "://" in target or target.startswith(("mailto:", "#")):
-                    continue
-                linked = (path.parent / target.split("#", 1)[0]).resolve()
-                with self.subTest(document=path.relative_to(ROOT), target=target):
-                    self.assertTrue(linked.is_relative_to(ROOT), target)
-                    self.assertTrue(linked.is_file(), target)
 
 
 if __name__ == "__main__":

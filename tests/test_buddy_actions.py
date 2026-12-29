@@ -14,10 +14,10 @@ from tests.admin_session import credentials
 
 
 class BuddyActionTests(unittest.TestCase):
-    add_account = fixtures.CredentialActionTests.add_account
-    configure = fixtures.CredentialActionTests.configure
-    handle_upstream = fixtures.CredentialActionTests.handle_upstream
-    setUp = fixtures.CredentialActionTests.setUp
+    add_account = fixtures.CredentialActionBase.add_account
+    configure = fixtures.CredentialActionBase.configure
+    handle_upstream = fixtures.CredentialActionBase.handle_upstream
+    setUp = fixtures.CredentialActionBase.setUp
 
     def test_confirmation_is_current_account_and_current_agreement_only(self):
         response = self.client.post(self.url + '/travel', json={

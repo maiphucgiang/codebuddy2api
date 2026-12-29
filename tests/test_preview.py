@@ -445,7 +445,8 @@ class LaunchTests(unittest.TestCase):
         self.addCleanup(os.chdir, cwd)
         argv = ["preview", "--public", "--reset-hours", "6", "--admin-allowed-origins", "https://demo.example"]
         seen = {}
-        with patch.object(sys, "argv", argv), patch.object(sandbox, "install", lambda upstream: lambda: None), \
+        with patch.dict(os.environ), patch.object(sys, "argv", argv), \
+                patch.object(sandbox, "install", lambda upstream: lambda: None), \
                 patch("converter.main", lambda: seen.update(argv=list(sys.argv))), \
                 patch("converter.app.add_middleware") as middleware, patch.object(public, "schedule_reset") as reset:
             launcher.main()

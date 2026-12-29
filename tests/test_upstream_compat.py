@@ -193,7 +193,7 @@ class OriginStreamTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(calls, ["https://www.workbuddy.cn/v2/chat/completions"])
 
 
-class UpstreamCompatEndpointTests(fixtures.RegionRoutingTests):
+class UpstreamCompatEndpointTests(fixtures.RegionRoutingBase):
     def setUp(self):
         super().setUp()
         self.channel_mode = None

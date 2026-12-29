@@ -86,7 +86,7 @@ class ValidateUrlTests(unittest.TestCase):
         self.assertEqual(web_fetch.canonical_host("https://evil.com\\@docs.example.com/"), "evil.com")
 
 
-class WebFetchTests(fixtures.RegionRoutingTests):
+class WebFetchTests(fixtures.RegionRoutingBase):
     """Route fetch traffic through a mocked upstream agenttool webfetch."""
 
     def setUp(self):

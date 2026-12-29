@@ -295,7 +295,7 @@ class Updater:
             if mirror and not release["digest"]:
                 raise UpdateError("通过镜像下载需要 GitHub 提供的文件摘要；该版本没有摘要，请切换为直连")
             archive = work / name
-            digest = self._fetch_release(release, name, archive)
+            self._fetch_release(release, name, archive)
             self._step("verify")
             self._step("extract")
             staged = self._extract(archive, work / "staged", release["version"])

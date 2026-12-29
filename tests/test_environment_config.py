@@ -330,15 +330,25 @@ class EnvironmentConfigTests(unittest.TestCase):
         self.assertTrue(items["host"]["locked"])
 
     def test_example_covers_all_active_runtime_environment_names(self):
+        from app.settings import SCHEMA
         example = (ROOT / '.env.example').read_text()
         documented = set(re.findall(r'(?m)^(?:# )?(CODEBUDDY[A-Z0-9_]+)=', example))
-        referenced = set()
-        for path in [ROOT / 'converter.py', *sorted((ROOT / 'app').rglob('*.py'))]:
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch('CODEBUDDY[A-Z0-9_]+', node.value):
-                    referenced.add(node.value)
-        referenced.discard('CODEBUDDY2API_AUTO_TRIAL')
-        self.assertLessEqual(referenced, documented)
+        active = {spec['env'] for spec in SCHEMA.values() if spec['env']}
+        # Include variables read directly from the environment outside SCHEMA as well.
+        env_getters = ('os.environ.get', 'os.environ.pop', 'os.environ.setdefault', 'os.getenv', 'environ.get', 'getenv')
+        files = [ROOT / 'converter.py'] + sorted((ROOT / 'app').rglob('*.py')) + sorted((ROOT / 'scripts').glob('*.py'))
+        for path in files:
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if isinstance(node, ast.Call) and ast.unparse(node.func) in env_getters and node.args:
+                    value = node.args[0]
+                elif isinstance(node, ast.Subscript) and ast.unparse(node.value) in ('os.environ', 'environ'):
+                    value = node.slice
+                else:
+                    continue
+                if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.startswith('CODEBUDDY'):
+                    active.add(value.value)
+        self.assertLessEqual(active, documented)
+        self.assertNotIn('CODEBUDDY2API_AUTO_TRIAL', active)
         self.assertNotIn('CODEBUDDY2API_AUTO_TRIAL', documented)
 
     def compose(self, values):
