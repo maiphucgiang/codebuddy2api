@@ -173,8 +173,14 @@ class RoutingTests(fixtures.GatewayFixture, unittest.TestCase):
         self.configure()
         target = self.fx.entries["intl-cli"]
         self.assertIsNotNone(caps.entry_model(gateway, target, "shared-model"))
-        with patch.object(gateway.model_policy, "credential_enabled", side_effect=lambda config, entry: entry["profile"] != "intl-work"):
+        self.bind()
+        store = gateway.CONFIG["control_store"]
+        identity = self.fx.entries["intl-work"]["account_key"]
+        for toggle in (store.set_credential, store.set_routing_enabled):
+            toggle(identity, False)
             self.assertIsNone(caps.entry_model(gateway, target, "shared-model"))
+            toggle(identity, True)
+            self.assertIsNotNone(caps.entry_model(gateway, target, "shared-model"))
         source = gateway.CONFIG["account_catalogs"][self.fx.entries["intl-work"]["account_key"]]
         source["profile"] = "cn-work"
         self.assertIsNone(caps.entry_model(gateway, target, "shared-model"))

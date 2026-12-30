@@ -63,6 +63,24 @@ function fixture() {
   return { rows, reload };
 }
 
+it("excludes one account from routing without disabling the account or check-in", async () => {
+  const { rows } = fixture();
+  rows[0].routing_enabled = true;
+  const patch = vi.spyOn(api, "patch").mockImplementation(async (_url, body) => {
+    Object.assign(rows[0], body);
+    return { data: { ...rows[0], revision: 1 } };
+  });
+  render(<Credentials />);
+  fireEvent.click(screen.getByRole("button", { name: "任务配置 cn.info" }));
+  const routing = screen.getByRole("switch", { name: "参与模型调度 cn.info" });
+  await act(async () => fireEvent.click(routing));
+  expect(patch).toHaveBeenCalledWith("/credentials/cn", { routing_enabled: false });
+  expect(routing).toHaveProperty("checked", false);
+  expect(screen.getByRole("switch", { name: "自动签到 cn.info" })).toHaveProperty("checked", true);
+  expect(rows[0].enabled).toBe(true);
+  expect(screen.getAllByText("不参与调度").length).toBeGreaterThan(0);
+});
+
 it("renders server preferences, allows international checkin opt-in, but never offers domestic travel there", async () => {
   const { rows, reload } = fixture();
   const patch = vi.spyOn(api, "patch").mockImplementation(async (url, body) => {

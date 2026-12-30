@@ -62,6 +62,7 @@ class Management:
                 row.update(id=identity, name=Path(path).name, enabled=enabled, health=state,
                            auto_disabled=auto_disabled, restricted=restricted,
                            restricted_until=restricted_until,
+                           routing_enabled=record.get("routing_enabled", True),
                            auto_checkin=model_policy.credential_auto_checkin(self.CONFIG, entry),
                            checkin=checkin.view(balance.get("checkin") or {}),
                            auto_travel=model_policy.credential_auto_travel(self.CONFIG, entry),
@@ -121,6 +122,17 @@ class Management:
                     pool._sync_event.clear()
             self.gateway.invalidate_model_table()
         return next(row for row in self.admin_credential_inventory() if row["id"] == identity)
+
+    def admin_set_routing_enabled(self, identity, enabled):
+        pool = self.CONFIG.get("cred_pool")
+        if pool is None:
+            raise HTTPException(404, "凭证不存在")
+        with pool._lock:
+            if not pool.entries_by_identity(identity):
+                raise HTTPException(404, "凭证不存在")
+            self.CONFIG["control_store"].set_routing_enabled(identity, enabled)
+            pool._sticky.clear()
+            self.gateway.invalidate_model_table()
 
     def admin_set_auto_checkin(self, identity, enabled):
         pool = self.CONFIG.get("cred_pool")
@@ -233,6 +245,9 @@ class Management:
     def _growth_prepare(self, identity, source, codes):
         ctx = None
         try:
+            if source != "manual_list" and not model_policy.credential_routable(
+                    self.CONFIG, {"account_key": identity}):
+                raise HTTPException(409, "该账号未参与模型调度，不能执行成长任务链")
             ctx = self._growth_chain_context(identity)
             with growth_tasks.access_scope(ctx.access):
                 return ctx, self._growth_task_list(ctx, for_execution=source != "manual_list")
@@ -427,7 +442,9 @@ class Management:
                 identity = entry.get("account_key")
                 profile = entry.get("profile")
                 reason = None
-                if media:
+                if not policy.credential(entry).get("routing_enabled", True):
+                    reason = "未参与模型调度"
+                elif media:
                     reason = self.gateway._media_account_reason(entry, upstream, rule=rule, policy=policy)
                 elif not model_policy.credential_enabled(self.CONFIG, entry):
                     reason = "人工停用"

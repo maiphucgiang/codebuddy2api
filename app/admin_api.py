@@ -74,7 +74,7 @@ def _public_credential(item):
               "credits_by_profile", "catalog", "catalog_sync", "sync", "generation", "auth_broken",
               "models", "remaining", "enterprise_id", "enterprise", "enterpriseName", "product", "status", "sync_pending", "sync_error",
               "fail_until", "cooldown_until", "cooldown_remaining", "last_failure_at", "catalog_ready", "bindings",
-              "auto_checkin", "auto_travel", "travel_supported", "checkin", "travel",
+              "routing_enabled", "auto_checkin", "auto_travel", "travel_supported", "checkin", "travel",
               "trial_supported", "trial",
               "daily_chat_supported", "auto_daily_chat", "daily_chat",
               "growth_supported", "auto_growth", "growth_auto",
@@ -183,6 +183,9 @@ def install_admin(app, config, gateway):
                     del oauth_tasks[task_id]
             if request.url.path == "/admin/oauth/start":
                 site = request.query_params.get("site", "cn")
+                exclude = request.query_params.get("exclude_from_routing", "false")
+                if exclude not in ("true", "false"):
+                    return error_response(400, "exclude_from_routing 必须为布尔值")
                 if site not in auth_oauth.SITE_HOSTS:
                     return error_response(400, f"OAuth 站点必须为 {'、'.join(auth_oauth.SITE_HOSTS)}")
                 if len(oauth_tasks) >= 256:
@@ -196,7 +199,8 @@ def install_admin(app, config, gateway):
                             or parsed.username or parsed.password or parsed.port not in (None, 443)
                             or f"https://{parsed.hostname}" not in auth_oauth.ALLOWED_ORIGINS):
                         return error_response(502, "OAuth 返回的授权链接无效")
-                    oauth_tasks[login_id] = {"owner": identity, "expires": now + 600, "result": None}
+                    oauth_tasks[login_id] = {"owner": identity, "expires": now + 600, "result": None,
+                                             "exclude_from_routing": exclude == "true"}
                     return JSONResponse({"login_id": login_id, "verification_uri": link,
                                          **({"expires_in": result["expires_in"]} if "expires_in" in result else {})})
                 except Exception:
@@ -215,7 +219,8 @@ def install_admin(app, config, gateway):
                     task["result"] = {"done": True, "error": "OAuth 登录失败，请重新发起"}
                 else:
                     # Hold the task lock across save so concurrent polls cannot save twice.
-                    target = gateway._save_oauth_credential(result["cred"])
+                    options = {"exclude_from_routing": True} if task["exclude_from_routing"] else {}
+                    target = gateway._save_oauth_credential(result["cred"], **options)
                     task["result"] = {"done": True, "uid": result.get("uid"),
                                       "nickname": result.get("nickname") or "", "imported": Path(target).name}
                     event("oauth.saved")
@@ -720,12 +725,12 @@ def install_admin(app, config, gateway):
     @route("PATCH", "/admin/credentials/{id}")
     async def credentials_patch(request):
         data = await _body(request)
-        if set(data) not in ({"enabled"}, {"auto_checkin"}, {"auto_travel"}, {"auto_daily_chat"},
+        if set(data) not in ({"enabled"}, {"routing_enabled"}, {"auto_checkin"}, {"auto_travel"}, {"auto_daily_chat"},
                              {"auto_growth"}, {"growth_auto"}) \
                 or any(type(value) is not bool for key, value in data.items() if key != "growth_auto") \
                 or ("growth_auto" in data and (not isinstance(data["growth_auto"], dict)
                                                or any(type(value) is not bool for value in data["growth_auto"].values()))):
-            raise ValueError("仅接受一个布尔字段：enabled、auto_checkin、auto_travel、auto_daily_chat 或 auto_growth，"
+            raise ValueError("仅接受一个布尔字段：enabled、routing_enabled、auto_checkin、auto_travel、auto_daily_chat 或 auto_growth，"
                              "或 growth_auto 任务开关映射")
         field, value = next(iter(data.items()))
         identity = request.path_params["id"]
@@ -736,6 +741,8 @@ def install_admin(app, config, gateway):
                 # The gateway persists under the pool lock before publishing routing state.
                 if field == "enabled":
                     gateway.admin_set_credential_enabled(identity, value)
+                elif field == "routing_enabled":
+                    gateway.admin_set_routing_enabled(identity, value)
                 elif field == "auto_checkin":
                     gateway.admin_set_auto_checkin(identity, value)
                 elif field == "auto_daily_chat":
@@ -802,7 +809,14 @@ def install_admin(app, config, gateway):
             return JSONResponse({"updated": len(ids), "revision": control.snapshot()["revision"]})
         return await run_in_threadpool(apply)
 
+    def import_options(body):
+        exclude = body.get("exclude_from_routing", False)
+        if type(exclude) is not bool:
+            raise ValueError("exclude_from_routing 必须为布尔值")
+        return {"exclude_from_routing": True} if exclude else {}
+
     def upload(body):
+        options = import_options(body)
         files = body.get("files")
         if not isinstance(files, list) or not 1 <= len(files) <= 100 or type(body.get("replace", False)) is not bool:
             raise ValueError("files 必须包含 1 至 100 项，replace 必须为布尔值")
@@ -838,7 +852,8 @@ def install_admin(app, config, gateway):
                     # Persist token aliases using official runtime field names.
                     content = json.dumps(auth_oauth.normalize_cred_data(data),
                                          ensure_ascii=False).encode("utf-8")
-                    gateway._store_credential(directory, name, content, uid, replace_existing=body.get("replace", False))
+                    gateway._store_credential(directory, name, content, uid,
+                                              replace_existing=body.get("replace", False), **options)
                     results.append({"name": name, "ok": True})
                 except Exception:
                     results.append({"name": name, "ok": False, "error": "凭据格式、账号冲突或保存目标不符合要求"})
@@ -854,6 +869,7 @@ def install_admin(app, config, gateway):
     refresh_lock = threading.Lock()
 
     def refresh_import(body):
+        options = import_options(body)
         profile = body.get("profile")
         if profile not in PROFILE_DOMAINS:
             raise ValueError("端点必须为 cn-cli、cn-work、intl-cli 或 intl-work")
@@ -895,7 +911,7 @@ def install_admin(app, config, gateway):
                     name = f"{uid}.info"
                     if (directory / name).exists():
                         name = f"{uid}-{profile}.info"
-                    target = gateway._store_credential(directory, name, content, uid, replace_existing=False)
+                    target = gateway._store_credential(directory, name, content, uid, replace_existing=False, **options)
                     results.append({"ok": True, "name": Path(target).name, "uid": uid, "profile": profile})
                 except (ValueError, RuntimeError) as error:
                     results.append({"ok": False, "name": uid or "未知账号", "uid": uid or None,

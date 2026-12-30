@@ -71,9 +71,85 @@ class AutomationTests(unittest.TestCase):
         self.travel_mock.assert_not_called()
         self.assertEqual(self.requests, [])
 
+    def test_routing_veto_persists_across_enable_and_still_checks_in(self):
+        entry = self.entry
+        key = entry["account_key"]
+        model = "cn-cli-only"
+        self.assertIs(self.pool.pick("session", model), entry["cm"])
+        self.assertTrue(all(row["routing_enabled"] for row in self.client.get(
+            "/admin/credentials").json()["credentials"]))
+        self.preference(entry, "routing_enabled", False)
+        self.assertNotIn("session", self.pool._sticky)
+        self.assertIsNone(self.pool.pick("session", model))
+        self.assertFalse(model_policy.route_allowed(converter.CONFIG, entry, model,
+                                                    rule={"credential_ids": [key]}))
+        self.assertIsNone(self.pool.pick(None, "shared-model", region="cn",
+                                         tried=[self.entries["cn-work"]["cm"]]))
+        self.assertIs(self.pool.pick(None, "shared-model", region="cn"), self.entries["cn-work"]["cm"])
+        self.assertNotIn(model, converter.current_models())
+        with self.assertRaises(HTTPException) as error:
+            converter._media_bound_cred(key)
+        self.assertEqual(error.exception.detail["error"]["code"], "account_not_routable")
+        with patch.object(credits, "daily_checkin", return_value={"ok": True}) as claim:
+            self.periodic(entry)
+            claim.assert_called_once()
+        self.preference(entry, "enabled", False)
+        self.preference(entry, "enabled", True)
+        self.assertIsNone(self.pool.pick(None, model))
+        reopened = ControlStore(self.root / "control.sqlite3")
+        self.addCleanup(reopened.close)
+        self.assertFalse(reopened.snapshot()["credentials"][key]["routing_enabled"])
+        self.preference(entry, "routing_enabled", True)
+        self.assertIs(self.pool.pick(None, model), entry["cm"])
+
+    def test_exclusion_blocks_all_fallbacks_and_automated_turns(self):
+        for entry in self.entries.values():
+            self.preference(entry, "routing_enabled", False)
+        self.assertIsNone(self.pool.headers_for(None, "shared-model"))
+        self.assertEqual(converter._miora_source_entries(), [])
+        for select in (converter._embedding_cred_for, converter._media_cred_for):
+            with self.assertRaises(HTTPException):
+                select("shared-model")
+        self.assertEqual(self.requests, [])
+        entry = self.entries["intl-work"]
+        self.preference(entry, "auto_daily_chat", True)
+        with patch.object(daily_chat, "is_due", return_value=True), patch.object(daily_chat, "perform") as chat, \
+                patch.object(credits, "daily_checkin", return_value={"ok": True}) as claim:
+            self.periodic(entry)
+            chat.assert_not_called()
+            claim.assert_called_once()
+
+    def test_exclusion_during_header_acquisition_rejects_a_stale_decision(self):
+        cm = self.entry["cm"]
+        original = cm.get_headers
+        def change():
+            self.control.set_routing_enabled(self.entry["account_key"], False)
+            return original()
+        with patch.object(cm, "get_headers", side_effect=change):
+            self.assertIsNone(self.pool.headers_for(None, "cn-cli-only"))
+
+    def test_excluded_import_is_never_routable_and_reimport_preserves_veto(self):
+        self.add_account("new-primary", "cn-work")
+        path = self.root / "new-primary.info"
+        payload = path.read_bytes()
+        path.unlink()
+        store = converter.atomic_write_credential
+
+        def write(*args):
+            key = converter._credential_identity(self.credentials["new-primary"])
+            self.assertFalse(self.control.snapshot()["credentials"][key]["routing_enabled"])
+            return store(*args)
+
+        with patch.object(converter, "atomic_write_credential", side_effect=write):
+            converter._store_credential(self.root, path.name, payload, "new-primary", exclude_from_routing=True)
+            converter._store_credential(self.root, path.name, payload, "new-primary")
+        entry = self.pool.entry_by_id(str(path))
+        self.assertTrue(model_policy.credential_enabled(converter.CONFIG, entry))
+        self.assertFalse(model_policy.credential_routable(converter.CONFIG, entry))
+
     def test_invalid_values_never_change_revision(self):
         before = self.control.snapshot()['revision']
-        for data in ({}, {'auto_checkin': 1}, {'auto_travel': 'true'}, {'auto_checkin': None},
+        for data in ({}, {'routing_enabled': 0}, {'routing_enabled': 'false'}, {'auto_checkin': 1}, {'auto_travel': 'true'}, {'auto_checkin': None},
                      {'enabled': False, 'auto_checkin': True}, {'bad': True}):
             with self.subTest(data=data):
                 self.assertEqual(self.client.patch(self.url, json=data).status_code, 400)

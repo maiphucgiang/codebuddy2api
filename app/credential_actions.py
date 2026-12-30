@@ -128,6 +128,8 @@ def _one(gateway, pool, ledger, entry, action, *, automatic=False, consent_revis
     if action == "trial":
         return trial_management.perform(gateway, pool, entry)
     if action == "daily-chat":
+        if not model_policy.credential_routable(gateway.CONFIG, entry):
+            return {"ok": False, "skipped": True, "message": "该账号未参与模型调度"}
         cm, cid = entry["cm"], entry["id"]
         with cm._lock:
             if cm.summary().get("account_key") != entry.get("account_key"):

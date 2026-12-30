@@ -23,6 +23,12 @@ Add accounts by browser login — Mainland China (CN), International WorkBuddy o
 - **Maintenance actions:** each row offers token refresh, check-in and balance sync; batch check-in and sync stay separate. Sync updates balances, catalogs and usage without check-in, travel or trial claims. Busy maintenance returns 409; a client timeout does not cancel server work.
 - **Official credits:** a dedicated detail-drawer tab shows remaining credits, composition and per-segment expiry by package. Categories (plan, activity rewards, welcome benefits, enterprise quota, other) are inferred from package names. Sync failures, snapshots older than a day, partial pages and expired segments are flagged. Card and list expiry is the soonest credit expiry; token validity appears under sync status.
 
+### Model routing
+
+Under Credentials → Task settings, **Include in model routing** defaults to on for existing and new accounts. Turning it off excludes the account from new model requests, sticky sessions, explicit bindings, failover and rate probes. Requests fail when no eligible account remains. Already sent requests continue. Turn routing back on to query previously bound media jobs.
+
+Select **Exclude from model routing on import** before starting OAuth or importing files or refresh tokens to keep an account out from the start. Importing the same identity again preserves the exclusion. Leave the account enabled for check-in, earned reward claims, credential refresh and balance sync. Daily chats and growth task chains pause. For check-in alone, also turn off automatic travel and growth sweeps.
+
 ### Automation
 
 Automatic check-in and travel are persisted per account and apply live: check-in is on by default for personal accounts of every profile, and travel is on by default for domestic personal accounts only. Enterprise accounts are outside the personal-only growth center, so they never travel and no longer render the upstream 403. Disabled accounts run no automatic tasks; inactive or unconfirmed activities never authorize claims. Saving a preference does not claim immediately and cannot retract sent requests; the console shows last results, partial completion and uncertainty.

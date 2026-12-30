@@ -1539,6 +1539,7 @@ class CredentialPool:
                     self.reload([cm.path], reset=False)  # Ownership changed on disk: re-read one file.
                     entry = self._index_cm.get(cm)
                 if (entry is not None and cm._generation == generation and self._healthy(entry, policy)
+                        and model_policy.routing_still_allowed(CONFIG, entry, policy)
                         and self._eligible(entry, model, region=region, profile=profile, policy=policy)
                         and self._model_healthy(entry, model)):
                     if requirements is not None:
@@ -2201,7 +2202,7 @@ def _sync_credits(pool, ledger, entry, *, checkin, failed, expected_identity=Non
             for code in enabled:
                 if skip is not None:
                     outcome = skip
-                elif code in handled:
+                elif code in handled or not model_policy.credential_routable(CONFIG, entry):
                     outcome = {"outcome": "skipped"}
                 else:
                     outcome = growth_chains.execute(code, ctx)
@@ -2218,12 +2219,14 @@ def _sync_credits(pool, ledger, entry, *, checkin, failed, expected_identity=Non
         # A daily-activity turn spends credits on the account and is opt-in, so it runs
         # before the balance refresh reads back whatever it cost. Each account waits for
         # its own slot inside the day so the accounts never go out together.
-        if (checkin and model_policy.credential_auto_daily_chat(CONFIG, entry)
+        if (checkin and model_policy.credential_routable(CONFIG, entry)
+                and model_policy.credential_auto_daily_chat(CONFIG, entry)
                 and not _daily_chat_done(entry, day)
                 and daily_chat.is_due(entry.get("account_key"), day)):
             try:
                 def can_chat():
-                    return (model_policy.credential_auto_daily_chat(CONFIG, entry)
+                    return (model_policy.credential_routable(CONFIG, entry)
+                            and model_policy.credential_auto_daily_chat(CONFIG, entry)
                             and pool.apply_if_current(cm, generation, lambda: None))
                 turn = daily_chat.perform(token, profile, uid=uid, domain=domain, can_write=can_chat,
                                           store=CONFIG.get("control_store"),
@@ -3333,7 +3336,7 @@ class CredentialConflictError(CredentialFileError):
 
 
 def _store_credential(directory: Path, name: str, content: bytes, uid: str, *, replace_identity=True,
-                      replace_existing=True) -> Path:
+                      replace_existing=True, exclude_from_routing=False) -> Path:
     """Serialize imports and logins with background refresh and standalone CLI writes."""
     pool = CONFIG.get("cred_pool")
     identity = _credential_identity(json.loads(content))
@@ -3355,6 +3358,13 @@ def _store_credential(directory: Path, name: str, content: bytes, uid: str, *, r
                     raise CredentialConflictError("文件已存在，需明确允许替换")
                 if not replace_identity and target.exists() and _cred_identity(target) != identity:
                     raise CredentialConflictError("OAuth 不可覆盖其他产品或账号的凭据")
+                if exclude_from_routing:
+                    # Persist the veto before the file becomes visible, including to directory rescans.
+                    if pool is None or CONFIG.get("control_store") is None:
+                        raise CredentialFileError("当前模式不支持关闭账号调度")
+                    CONFIG["control_store"].set_routing_enabled(identity, False)
+                    pool._sticky.clear()
+                    invalidate_model_table()
                 target = atomic_write_credential(directory, name, content)
                 if pool is not None:
                     pool.reload([target])
@@ -3439,7 +3449,7 @@ def admin_del_credential(name: str, request: Request,
 
 
 
-def _save_oauth_credential(cred: dict) -> Path:
+def _save_oauth_credential(cred: dict, *, exclude_from_routing=False) -> Path:
     """Update credentials by product, account and tenant without crossing identities."""
     uid, error = auth_oauth.validate_cred_data(cred)
     if error:
@@ -3464,7 +3474,7 @@ def _save_oauth_credential(cred: dict) -> Path:
     cred = auth_oauth.merge_existing_accounts(cred, existing)
     return _store_credential(
         dst_dir, name, json.dumps(cred, ensure_ascii=False, indent=2).encode("utf-8"), uid,
-        replace_identity=False)
+        replace_identity=False, exclude_from_routing=exclude_from_routing)
 
 
 @app.post("/admin/oauth/start")
@@ -3715,12 +3725,12 @@ def invalidate_model_table() -> None:
 
 
 def _identity_enabled(identity) -> bool:
-    """Whether a published account identity still has an enabled credential."""
+    """Whether a published account identity still has a routable credential."""
     pool = CONFIG.get("cred_pool")
     entries = pool.entries_by_identity(identity) if pool is not None else ()
     if not entries:
         return True
-    return any(model_policy.credential_enabled(CONFIG, entry) for entry in entries)
+    return any(model_policy.credential_routable(CONFIG, entry) for entry in entries)
 
 
 def _publish_catalog_index(accounts):
@@ -3756,7 +3766,7 @@ def _catalog_for(profile: str, scope: str = "models", *, model_id=None):
         pool = CONFIG.get("cred_pool")
         models = None
         for entry in pool.entries() if pool is not None else []:
-            if entry.get("profile") != profile:
+            if entry.get("profile") != profile or not model_policy.credential_routable(CONFIG, entry):
                 continue
             account = (accounts or {}).get(entry.get("account_key")) or {}
             items = _effective_account_scope(account, scope, model_id=model_id)
@@ -3785,7 +3795,7 @@ def _configured_profiles(region: str | None, policy=None) -> Set[str]:
         if cached is not None:
             return cached
         profiles = frozenset(profile for entry in pool.entries() if (profile := pool._entry_profile(entry))
-                             and model_policy.credential_enabled(CONFIG, entry, policy)
+                             and model_policy.credential_routable(CONFIG, entry, policy)
                              and _in_region(profile, region))
         _configured_cache.clear()
         _configured_cache[key] = profiles
@@ -3816,7 +3826,7 @@ def _shared_catalog_sources(scope="models"):
     if accounts is not None or CONFIG.get("model_cache") is not None:
         return [(entry["profile"], _account_scope(account, scope))
                 for entry in (pool.entries() if pool is not None else [])
-                if entry.get("profile") in SHARED_INTL_PROFILES and model_policy.credential_enabled(CONFIG, entry)
+                if entry.get("profile") in SHARED_INTL_PROFILES and model_policy.credential_routable(CONFIG, entry)
                 and (account := (accounts or {}).get(entry.get("account_key")))
                 and account.get("profile") == entry["profile"] and account.get("models") is not None]
     configured = _configured_profiles(None)
@@ -3945,7 +3955,7 @@ def _profile_has_credits(profile: str) -> bool:
 
         return bool(ledger and any(_positive(entry) for entry in ledger.snapshot().values()))
     return any(pool._entry_profile(entry) == profile and pool._has_credit(entry, profile)
-               for entry in pool.entries() if model_policy.credential_enabled(CONFIG, entry))
+               for entry in pool.entries() if model_policy.credential_routable(CONFIG, entry))
 
 
 def _legacy_catalog_signature() -> tuple:
@@ -3998,7 +4008,7 @@ def _build_current_models(region: str | None = None) -> list[str]:
         if pool is not None and (CONFIG.get("account_catalogs") is not None or CONFIG.get("model_cache") is not None):
             accounts = CONFIG.get("account_catalogs") or {}
             for entry in pool.entries():
-                if not model_policy.credential_enabled(CONFIG, entry):
+                if not model_policy.credential_routable(CONFIG, entry):
                     continue
                 profile = entry.get("profile")
                 if not profile or not _in_region(profile, region):
@@ -4018,7 +4028,8 @@ def _build_current_models(region: str | None = None) -> list[str]:
                     has_auto |= profile == "cn-cli" or any(model["id"] == _upstream_model("auto", profile) for model in models)
         else:
             for profile in sorted(configured):
-                entries = ([entry for entry in pool.entries() if pool._entry_profile(entry) == profile]
+                entries = ([entry for entry in pool.entries() if pool._entry_profile(entry) == profile
+                            and model_policy.credential_routable(CONFIG, entry)]
                            if pool is not None else [])
                 # Empty products may publish only their advertised zero-rate models.
                 zero_only = bool(entries) and all(pool._zero_balance(entry, profile) for entry in entries)
@@ -4064,7 +4075,7 @@ def _build_current_model_details(region: str | None = None) -> list[dict]:
         if CONFIG.get("account_catalogs") is not None or CONFIG.get("model_cache") is not None:
             accounts = CONFIG.get("account_catalogs") or {}
             for entry in pool.entries():
-                if not model_policy.credential_enabled(CONFIG, entry):
+                if not model_policy.credential_routable(CONFIG, entry):
                     continue
                 profile = entry.get("profile")
                 if not profile or not _in_region(profile, region):
@@ -4080,7 +4091,8 @@ def _build_current_model_details(region: str | None = None) -> list[dict]:
         else:
             configured = _configured_profiles(region)
             for profile in sorted(configured):
-                entries = [entry for entry in pool.entries() if pool._entry_profile(entry) == profile]
+                entries = [entry for entry in pool.entries() if pool._entry_profile(entry) == profile
+                            and model_policy.credential_routable(CONFIG, entry)]
                 zero_only = bool(entries) and all(pool._zero_balance(entry, profile) for entry in entries)
                 if not (_profile_has_credits(profile) or zero_only):
                     continue
@@ -4344,6 +4356,8 @@ def _embedding_cred_for(model, tried=(), *, kind="embedding"):
             pool.cooldown(cm, reason=str(error), generation=cm._generation)
             continue
         profile = profile_for_headers(headers)
+        if not model_policy.routing_still_allowed(CONFIG, entry, policy):
+            continue
         lease = pool._capacity.acquire(pool._capacity_key(entry),
                                        EMBEDDING_MAX_INFLIGHT_PER_ACCOUNT, cm, generation)
         if lease is None:
@@ -6120,7 +6134,7 @@ def _miora_source_entries(model=None, *, require_eligible=False) -> list:
                 if require_eligible and model:
                     if _media_account_base_reason(entry, model, policy=policy) is not None:
                         continue
-                elif not model_policy.credential_enabled(CONFIG, entry, policy):
+                elif not model_policy.credential_routable(CONFIG, entry, policy):
                     continue
                 entries.append(entry)
             return entries
@@ -6295,6 +6309,8 @@ def _media_cred_for(model, tried=(), *, allowed_account_keys=None, require_serve
         profile = profile_for_headers(headers)
         if profile not in media_generation.MEDIA_PROFILES:
             continue
+        if not model_policy.routing_still_allowed(CONFIG, entry, policy):
+            continue
         lease = pool._capacity.acquire(pool._capacity_key(entry),
                                        CONFIG.get("max_inflight_per_account", 0), cm, generation)
         if lease is None:
@@ -6329,6 +6345,10 @@ def _media_bound_cred(account_identity: str):
             raise HTTPException(status_code=409, detail={"error": {
                 "message": "提交该任务的账号已移出凭证池，无法查询；请重新提交任务",
                 "type": "invalid_request_error", "code": "account_removed"}})
+        if not model_policy.credential_routable(CONFIG, entry):
+            raise HTTPException(status_code=409, detail={"error": {
+                "message": "任务绑定账号未参与模型调度", "type": "invalid_request_error",
+                "code": "account_not_routable"}})
         cm = entry["cm"]
     with cm._lock:
         headers = cm.get_headers()
@@ -7306,6 +7326,8 @@ def _miora_capability_cred_for(model: str, tool: str, tried=(), *, rid: str = ""
             continue
         profile = profile_for_headers(headers)
         if profile not in media_generation.MEDIA_PROFILES:
+            continue
+        if not model_policy.routing_still_allowed(CONFIG, entry, policy):
             continue
         lease = pool._capacity.acquire(pool._capacity_key(entry),
                                        CONFIG.get("max_inflight_per_account", 0), cm, generation)

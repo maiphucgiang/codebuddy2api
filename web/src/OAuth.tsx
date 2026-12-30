@@ -4,6 +4,7 @@ import { Drawer, ErrorNotice, Icon } from "./components";
 import { useExiting } from "./presence";
 import s from "./ui.module.scss";
 import { Select } from "./fields";
+import { t } from "./i18n";
 
 export function safeOAuthUrl(value: unknown): string {
   if (typeof value !== "string") throw new Error("OAuth 响应缺少验证链接");
@@ -26,6 +27,7 @@ export function safeOAuthUrl(value: unknown): string {
 }
 export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
   const exiting = useExiting();
+  const [exclude, setExclude] = useState(false);
   const [site, setSite] = useState("cn");
   const [login, setLogin] = useState<{ id: string; url: string; until: number } | null>(null);
   const [message, setMessage] = useState("选择站点后发起授权。");
@@ -93,6 +95,15 @@ export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => 
           <option value="intl-codebuddy">国际 · CodeBuddy</option>
         </Select>
       </label>
+      <label className={s.check}>
+        <input
+          type="checkbox"
+          checked={exclude}
+          disabled={!!login || busy}
+          onChange={(event) => setExclude(event.target.checked)}
+        />
+        {t("credentials.excludeImport")}
+      </label>
       <ErrorNotice message={error} />
       <p className={s.oauthStatus} role="status">
         {message}
@@ -121,7 +132,10 @@ export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => 
             const request = new AbortController();
             controller.current = request;
             void api
-              .post<unknown>("/oauth/start", null, { params: { site }, signal: request.signal })
+              .post<unknown>("/oauth/start", null, {
+                params: exclude ? { site, exclude_from_routing: true } : { site },
+                signal: request.signal,
+              })
               .then((res) => {
                 if (request.signal.aborted) return;
                 const data = object(res.data);

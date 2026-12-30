@@ -84,6 +84,16 @@ def credential_enabled(config, entry, policy=None):
     return _policy(config, policy)["credentials"].get(entry.get("account_key"), {}).get("enabled", True)
 
 
+def credential_routable(config, entry, policy=None):
+    """Account-level veto, including routes with explicit credential bindings."""
+    record = _policy(config, policy)["credentials"].get(entry.get("account_key"), {})
+    return record.get("enabled", True) and record.get("routing_enabled", True)
+
+
+def routing_still_allowed(config, entry, policy):
+    """Recheck a previously eligible account if policy changed while obtaining headers."""
+    return revision(config) == policy.revision or credential_routable(config, entry)
+
 
 def credential_auto_checkin(config, entry, policy=None):
     """Personal accounts opt in unless the account turns check-in off; enterprise tenants stay out."""
@@ -293,7 +303,7 @@ def check_resolved(config, upstream):
 
 
 def route_allowed(config, entry, model, *, rule=None, policy=None):
-    if not credential_enabled(config, entry, policy):
+    if not credential_routable(config, entry, policy):
         return False
     if rule is None:
         active, state = _active(config, model, policy) if model else (default_rule(""), None)

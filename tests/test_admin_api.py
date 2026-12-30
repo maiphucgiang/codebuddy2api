@@ -656,6 +656,28 @@ class AdminApiTests(AdminApiBase):
         self.assertNotIn("NEVER-ECHO", result.text)
         self.gateway._store_credential.assert_not_called()
 
+    def test_import_can_exclude_from_routing_before_publication(self):
+        payload = {"files": [{"name": "primary.info", "content": json.dumps(self.credential())}],
+                   "exclude_from_routing": True}
+        response = self.client.post("/admin/credentials/upload", headers=self.headers, json=payload)
+        self.assertTrue(response.json()["results"][0]["ok"], response.text)
+        self.assertTrue(self.gateway._store_credential.call_args.kwargs["exclude_from_routing"])
+        payload["exclude_from_routing"] = "false"
+        self.assertEqual(self.client.post("/admin/credentials/upload", headers=self.headers,
+                                          json=payload).status_code, 400)
+        self.gateway._store_credential.assert_called_once()
+
+    def test_oauth_remembers_routing_veto_until_poll(self):
+        self.gateway._OAUTH.start.return_value = {
+            "login_id": "primary", "verification_uri": "https://www.codebuddy.cn/login"}
+        csrf = self.login()
+        self.assertEqual(self.client.post("/admin/oauth/start?exclude_from_routing=1", headers=csrf).status_code, 400)
+        started = self.client.post("/admin/oauth/start?exclude_from_routing=true", headers=csrf)
+        self.assertEqual(started.status_code, 200, started.text)
+        result = self.client.get("/admin/oauth/poll?login_id=primary", headers=csrf)
+        self.assertEqual(result.json()["imported"], "first.info")
+        self.assertTrue(self.gateway._save_oauth_credential.call_args.kwargs["exclude_from_routing"])
+
     def test_valid_upload_and_replace_confirmation(self):
         content = json.dumps(self.credential())
         payload = {"files": [{"name": "first.info", "content": content}]}

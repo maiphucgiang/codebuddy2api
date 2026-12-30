@@ -252,7 +252,7 @@ class ControlStore:
                 growth = {code: on for code, on in growth.items() if code not in RETIRED_TASK_CODES}
                 metadata["growth_auto"] = growth
             if (not isinstance(metadata, dict)
-                    or set(metadata) - {"enabled", "label", "auto_checkin", "auto_travel",
+                    or set(metadata) - {"enabled", "label", "routing_enabled", "auto_checkin", "auto_travel",
                                         "auto_daily_chat", "auto_growth", "growth_auto",
                                         "auto_disabled", "auto_reason", "auto_body", "auto_at"}
                     or type(metadata.get("enabled")) is not bool
@@ -262,7 +262,7 @@ class ControlStore:
                     or metadata.get("auto_at") is not None and not isinstance(metadata["auto_at"], (int, float))
                     or metadata.get("auto_growth") is not None and type(metadata["auto_growth"]) is not bool
                     or any(key in metadata and type(metadata[key]) is not bool for key in
-                           ("auto_checkin", "auto_travel", "auto_daily_chat"))
+                           ("routing_enabled", "auto_checkin", "auto_travel", "auto_daily_chat"))
                     or growth is not None and (
                         not isinstance(growth, dict)
                         or set(growth) - set(GROWTH_TASK_CODES)
@@ -422,6 +422,14 @@ class ControlStore:
                 if restorable(state["models"].get(source), ids):
                     state["models"][source]["credential_ids"] = list(ids)
         return self._update(None, change)
+
+    def set_routing_enabled(self, account_key, enabled):
+        """Keep the scheduling preference independent from account health and automation."""
+        _identifier(account_key, "账号指纹")
+        if type(enabled) is not bool:
+            raise ValueError("routing_enabled 必须为布尔值")
+        return self._update(None, lambda state: state["credentials"].setdefault(
+            account_key, {"enabled": True}).update(routing_enabled=enabled))
 
     def set_auto_checkin(self, account_key, enabled):
         _identifier(account_key, "账号指纹")
