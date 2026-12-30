@@ -64,7 +64,7 @@ WebUI「版本更新」页也可在运行中的容器里一键更新或回滚，
 
 ## 本地 Python 运行
 
-需要 Python 3.12+ 与 uv。仅在发行包未自带界面时才需构建：Node.js 24 与 `web/package.json` 中 `vite-plus` 锁定的 vp CLI。
+需要 Python 3.12+ 与 uv。仅在发行包未自带界面时才需构建：Node.js 26 与 `web/pnpm-workspace.yaml` 的 catalog 中 `vite-plus` 锁定的 vp CLI。
 
 ```bash
 uv sync --locked --no-build --python 3.12

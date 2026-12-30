@@ -73,11 +73,11 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: '24.21.0'
+          node-version: '26.15.1'
       - name: Install pinned vp
         run: |
-          curl -fsSL https://github.com/voidzero-dev/vite-plus/releases/download/v0.3.1/vp-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/vp.tar.gz"
-          echo "a3a728816a5937fbfd06d9987c8d8a1152c6a90de22a827b840079140021d030  $RUNNER_TEMP/vp.tar.gz" | sha256sum --check
+          curl -fsSL https://github.com/voidzero-dev/vite-plus/releases/download/v1.12.0/vp-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/vp.tar.gz"
+          echo "ea1b6dd803acc9c4dc4cf61725f62935e926a60925d4f60ff1d77bdd058d4c4d  $RUNNER_TEMP/vp.tar.gz" | sha256sum --check
           mkdir "$RUNNER_TEMP/vp"
           tar -xzf "$RUNNER_TEMP/vp.tar.gz" -C "$RUNNER_TEMP/vp"
           echo "$RUNNER_TEMP/vp" >> "$GITHUB_PATH"

@@ -62,7 +62,7 @@ The default loopback mapping is the only safe exposure without extra work. When 
 - Configure an external key or create a database key before non-loopback exposure. Anonymous mode also exposes account-pool billing; never use it for public deployments.
 ## Local Python setup
 
-Requires Python 3.12+ and uv. Build the interface only when the distribution does not include it, using Node.js 24 and the vp CLI pinned by `vite-plus` in `web/package.json`.
+Requires Python 3.12+ and uv. Build the interface only when the distribution does not include it, using Node.js 26 and the vp CLI pinned by `vite-plus` in the `web/pnpm-workspace.yaml` catalog.
 
 ```bash
 uv sync --locked --no-build --python 3.12
