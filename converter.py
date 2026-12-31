@@ -935,9 +935,11 @@ class CredentialPool:
             raise growth_tasks.AccessStopped("unavailable")
         return summary, headers
 
-    def growth_block(self, cm, generation):
+    def growth_block(self, cm, generation, *, require_routing=False):
         try:
-            self.growth_snapshot(cm, generation)
+            summary, _ = self.growth_snapshot(cm, generation)
+            if require_routing and not model_policy.credential_routable(CONFIG, summary):
+                return "unavailable"
         except growth_tasks.AccessStopped as error:
             return error.details["error_kind"]
         return None
@@ -2197,7 +2199,7 @@ def _sync_credits(pool, ledger, entry, *, checkin, failed, expected_identity=Non
                     if restricted or summary.get("stopped") else None)
             ctx = growth_chains.Context(base=PROFILE_ENDPOINTS[profile_for_headers(headers)], token=token, uid=uid,
                                         domain=domain, headers=headers, lock_key=entry.get("account_key") or cid,
-                                        access=growth_access)
+                                        access=lambda: pool.growth_block(cm, generation, require_routing=True))
             handled = set(summary.get("skip_chains", ()))
             for code in enabled:
                 if skip is not None:
@@ -3358,15 +3360,15 @@ def _store_credential(directory: Path, name: str, content: bytes, uid: str, *, r
                     raise CredentialConflictError("文件已存在，需明确允许替换")
                 if not replace_identity and target.exists() and _cred_identity(target) != identity:
                     raise CredentialConflictError("OAuth 不可覆盖其他产品或账号的凭据")
-                if exclude_from_routing:
-                    # Persist the veto before the file becomes visible, including to directory rescans.
-                    if pool is None or CONFIG.get("control_store") is None:
-                        raise CredentialFileError("当前模式不支持关闭账号调度")
-                    CONFIG["control_store"].set_routing_enabled(identity, False)
-                    pool._sticky.clear()
-                    invalidate_model_table()
-                target = atomic_write_credential(directory, name, content)
+                if exclude_from_routing and (pool is None or CONFIG.get("control_store") is None):
+                    raise CredentialFileError("当前模式不支持关闭账号调度")
+                guard = CONFIG["control_store"].exclude_during_import(identity) if exclude_from_routing else nullcontext()
+                with guard:
+                    target = atomic_write_credential(directory, name, content)
                 if pool is not None:
+                    if exclude_from_routing:
+                        pool._sticky.clear()
+                        invalidate_model_table()
                     pool.reload([target])
                     # Imports and logins always re-verify the catalog, matching relogin semantics.
                     entry = pool.entry_by_id(str(target))
@@ -6330,6 +6332,13 @@ def _media_cred_for(model, tried=(), *, allowed_account_keys=None, require_serve
         "type": "service_unavailable"}})
 
 
+def _require_bound_routing(account_identity: str):
+    if not model_policy.credential_routable(CONFIG, {"account_key": account_identity}):
+        raise HTTPException(status_code=409, detail={"error": {
+            "message": "任务绑定账号未参与模型调度", "type": "invalid_request_error",
+            "code": "account_not_routable"}})
+
+
 def _media_bound_cred(account_identity: str):
     """Lease the exact account a task was submitted with, ignoring health gates."""
     pool = CONFIG.get("cred_pool")
@@ -6345,13 +6354,11 @@ def _media_bound_cred(account_identity: str):
             raise HTTPException(status_code=409, detail={"error": {
                 "message": "提交该任务的账号已移出凭证池，无法查询；请重新提交任务",
                 "type": "invalid_request_error", "code": "account_removed"}})
-        if not model_policy.credential_routable(CONFIG, entry):
-            raise HTTPException(status_code=409, detail={"error": {
-                "message": "任务绑定账号未参与模型调度", "type": "invalid_request_error",
-                "code": "account_not_routable"}})
         cm = entry["cm"]
+    _require_bound_routing(account_identity)
     with cm._lock:
         headers = cm.get_headers()
+    _require_bound_routing(account_identity)
     _apply_session_headers(headers, profile_for_headers(headers), None, current_context())
     return cm, headers
 
@@ -6814,6 +6821,7 @@ async def _media_video_refresh(task_id: str, rid: str, *, principal=None) -> dic
             action = MEDIA_VIDEO_QUERY
             body = {"task_id": task_id}
             parse = media_generation.parse_video_task
+        _require_bound_routing(task["account_key"])
         try:
             status, urls, credit, message = await _media_call(
                 action, body, rid, model=task["model"],
@@ -8906,10 +8914,11 @@ def _audio_poll_timeout_surface() -> HTTPException:
         "type": "upstream_error", "code": "audio_task_timeout"}})
 
 
-async def _asr_poll_task(cred, headers: dict, task_id: str, rid: str) -> str:
+async def _asr_poll_task(cred, headers: dict, task_id: str, rid: str, identity: str) -> str:
     deadline = time.monotonic() + AUDIO_ASR_POLL_TIMEOUT
     url = media_url_for_headers(headers, "/v2/async/tasks/query")
     while True:
+        _require_bound_routing(identity)
         if time.monotonic() >= deadline:
             raise _audio_poll_timeout_surface()
         t0 = time.time()
@@ -9069,7 +9078,7 @@ async def _asr_async_call(data: bytes, extension: str, mime_type: str, rid: str)
             raise failure.surface from None
         _log(f"[{rid}] ▶ AUDIO ASR ASYNC | {profile} | task={task_id}")
         bound_cred, bound_headers = await run_in_threadpool(_media_bound_cred, credential)
-        return await _asr_poll_task(bound_cred, bound_headers, task_id, rid)
+        return await _asr_poll_task(bound_cred, bound_headers, task_id, rid, credential)
 
 
 @app.post("/v1/audio/speech")

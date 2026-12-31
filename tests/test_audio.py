@@ -654,6 +654,20 @@ class AudioEndpointTests(AudioFixture):
                          len(statuses) + 1)
         self.assertEqual(len(self.sleep.await_args_list), len(statuses))
 
+    def test_asr_poll_stops_when_routing_is_disabled_between_queries(self):
+        self.enterContext(patch.object(converter, "AUDIO_ASR_SYNC_MAX_BYTES", 0))
+        self.query_queue = [(200, {"code": 0, "data": {"task_id": "asr-task-1", "status": "pending"}})]
+
+        def disable(_delay):
+            self.enterContext(patch.object(converter.model_policy, "credential_routable", return_value=False))
+
+        self.sleep.side_effect = disable
+        result = self.client.post("/v1/audio/transcriptions",
+                                  files={"file": ("clip.wav", b"RIFF" + b"\x00" * 16, "audio/wav")})
+        self.assertEqual(result.status_code, 409, result.text)
+        self.assertEqual(result.json()["error"]["code"], "account_not_routable")
+        self.assertEqual(len([r for r in self.calls if r.url.path == "/v2/async/tasks/query"]), 1)
+
     def test_asr_async_poll_timeout(self):
         self.enterContext(patch.object(converter, "AUDIO_ASR_SYNC_MAX_BYTES", 0))
         self.enterContext(patch.object(converter, "AUDIO_ASR_POLL_TIMEOUT", 1.0))

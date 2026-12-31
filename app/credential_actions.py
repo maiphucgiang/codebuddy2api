@@ -138,7 +138,8 @@ def _one(gateway, pool, ledger, entry, action, *, automatic=False, consent_revis
             generation = cm._generation
         result = daily_chat.perform(gateway._bearer_token(headers), gateway.profile_for_headers(headers),
             uid=headers.get("X-User-Id", ""), domain=headers.get("X-Domain", ""),
-            can_write=lambda: pool.apply_if_current(cm, generation, lambda: None),
+            can_write=lambda: (pool.apply_if_current(cm, generation, lambda: None)
+                               and model_policy.credential_routable(gateway.CONFIG, entry)),
             store=gateway.CONFIG.get("control_store"), identity=entry.get("account_key"))
         if result.get("state") == "changed":
             result.update(message="凭证已变化，打卡结果未确认，请刷新列表核验")

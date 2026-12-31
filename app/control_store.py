@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from contextlib import contextmanager
 from datetime import date
 import os
 from pathlib import Path
@@ -163,7 +164,10 @@ class ControlStore:
                 self._db.execute("PRAGMA user_version=1")
             elif version not in (1, 2, self.SCHEMA_VERSION):
                 raise ValueError("管理数据库 schema 不受支持或已有库为空，未执行初始化")
-            self._snapshot = self._load()
+            self._db.execute("CREATE TABLE IF NOT EXISTS routing_exclusions ("
+                             "account_key TEXT PRIMARY KEY, maintenance_enabled INTEGER NOT NULL "
+                             "CHECK(maintenance_enabled IN (0,1)))")
+            self._snapshot = self._load(migrate_inline=True)
             self._db.execute("CREATE TABLE IF NOT EXISTS buddy_bootstrap ("
                              "account_key TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, attempted_at REAL NOT NULL, "
                              "retry_at REAL NOT NULL, stage TEXT NOT NULL, outcome TEXT NOT NULL, "
@@ -232,7 +236,7 @@ class ControlStore:
         if index is None or not index[2]:
             raise ValueError("管理数据库 api_keys 索引结构不匹配，请从备份恢复")
 
-    def _load(self):
+    def _load(self, *, migrate_inline=False):
         row = self._db.execute("SELECT revision,payload FROM control WHERE id=1").fetchone()
         if row is None:
             raise ValueError("管理数据库状态缺失")
@@ -268,7 +272,34 @@ class ControlStore:
                         or set(growth) - set(GROWTH_TASK_CODES)
                         or any(type(value) is not bool for value in growth.values()))):
                 raise ValueError("管理数据库凭证元数据无效")
-        return {"revision": row[0], **data}
+        credentials = data["credentials"]
+        inline = any("routing_enabled" in record for record in credentials.values())
+        for key, enabled in self._db.execute("SELECT account_key,maintenance_enabled FROM routing_exclusions"):
+            if key not in credentials or enabled not in (0, 1):
+                raise ValueError("管理数据库调度设置无效")
+            credentials[key].update(enabled=bool(enabled), routing_enabled=False)
+        state = {"revision": row[0], **data}
+        if migrate_inline and inline:
+            # Upgrade the initial feature-branch format in the startup transaction.
+            self._save(state)
+        return state
+
+    def _save(self, state):
+        # Legacy readers strictly validate the JSON keys. They must see excluded
+        # accounts as disabled, while new workers can still run maintenance.
+        credentials = {}
+        exclusions = []
+        for key, record in state["credentials"].items():
+            legacy = record.copy()
+            if not legacy.pop("routing_enabled", True):
+                exclusions.append((key, int(legacy["enabled"])))
+                legacy["enabled"] = False
+            credentials[key] = legacy
+        payload = {"settings": state["settings"], "models": state["models"], "credentials": credentials}
+        self._db.execute("DELETE FROM routing_exclusions")
+        self._db.executemany("INSERT INTO routing_exclusions VALUES (?,?)", exclusions)
+        self._db.execute("UPDATE control SET revision=?,payload=? WHERE id=1",
+                         (state["revision"], json.dumps(payload, ensure_ascii=False, allow_nan=False)))
 
     def snapshot(self):
         """Return a detached snapshot; callers cannot mutate the published state."""
@@ -289,8 +320,7 @@ class ControlStore:
                     raise ConflictError("配置已更新，请刷新后重试")
                 change(state)
                 state["revision"] += 1
-                payload = {key: state[key] for key in ("settings", "models", "credentials")}
-                self._db.execute("UPDATE control SET revision=?,payload=? WHERE id=1", (state["revision"], json.dumps(payload, ensure_ascii=False, allow_nan=False)))
+                self._save(state)
                 self._db.execute("COMMIT")
                 self._snapshot = state
                 return copy.deepcopy(state)
@@ -428,8 +458,44 @@ class ControlStore:
         _identifier(account_key, "账号指纹")
         if type(enabled) is not bool:
             raise ValueError("routing_enabled 必须为布尔值")
-        return self._update(None, lambda state: state["credentials"].setdefault(
-            account_key, {"enabled": True}).update(routing_enabled=enabled))
+
+        def change(state):
+            record = state["credentials"].setdefault(account_key, {"enabled": True})
+            if enabled:
+                record.pop("routing_enabled", None)
+            else:
+                record["routing_enabled"] = False
+
+        return self._update(None, change)
+
+    @contextmanager
+    def exclude_during_import(self, account_key):
+        """Publish the veto first. Undo it only if the atomic file write fails."""
+        _identifier(account_key, "账号指纹")
+        previous = None
+
+        def exclude(state):
+            nonlocal previous
+            records = state["credentials"]
+            previous = records.get(account_key)
+            records[account_key] = {**(previous or {"enabled": True}), "routing_enabled": False}
+
+        def restore(state):
+            records = state["credentials"]
+            current = records[account_key]
+            current.pop("routing_enabled", None)
+            if previous is None and current == {"enabled": True}:
+                del records[account_key]
+
+        with self._lock:
+            # Capture the old preference from the same transaction as the veto.
+            self._update(None, exclude)
+            try:
+                yield
+            except Exception:
+                if previous is None or previous.get("routing_enabled", True):
+                    self._update(None, restore)
+                raise
 
     def set_auto_checkin(self, account_key, enabled):
         _identifier(account_key, "账号指纹")

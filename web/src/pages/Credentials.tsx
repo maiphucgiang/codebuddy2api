@@ -664,6 +664,13 @@ export function Credentials() {
       )
         throw new Error("设置保存结果未确认，请刷新列表核验");
       if (field === "routing_enabled") {
+        if (resource.data) {
+          resource.setData(
+            resource.data.map((row) =>
+              row.id === credential.id ? { ...row, routing_enabled: enabled } : row,
+            ),
+          );
+        }
         notify({
           key: "preference",
           tone: "good",

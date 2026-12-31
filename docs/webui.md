@@ -29,6 +29,8 @@ Under Credentials → Task settings, **Include in model routing** defaults to on
 
 Select **Exclude from model routing on import** before starting OAuth or importing files or refresh tokens to keep an account out from the start. Importing the same identity again preserves the exclusion. Leave the account enabled for check-in, earned reward claims, credential refresh and balance sync. Daily chats and growth task chains pause. For check-in alone, also turn off automatic travel and growth sweeps.
 
+If the credential file cannot be written, the previous routing preference is restored. On rollback to a release without this switch, excluded accounts appear disabled and check-ins pause. Re-enabling those accounts in the older release may expose them to model requests. Upgrading again restores the separate maintenance and routing settings.
+
 ### Automation
 
 Automatic check-in and travel are persisted per account and apply live: check-in is on by default for personal accounts of every profile, and travel is on by default for domestic personal accounts only. Enterprise accounts are outside the personal-only growth center, so they never travel and no longer render the upstream 403. Disabled accounts run no automatic tasks; inactive or unconfirmed activities never authorize claims. Saving a preference does not claim immediately and cannot retract sent requests; the console shows last results, partial completion and uncertainty.

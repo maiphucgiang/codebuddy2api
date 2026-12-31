@@ -217,7 +217,7 @@ class Management:
         return {"supported": True, "auto_growth": model_policy.credential_auto_growth(self.CONFIG, entry),
                 "growth_auto": dict(state.get("growth_auto") or {}), "tasks": tasks}
 
-    def _growth_chain_context(self, identity):
+    def _growth_chain_context(self, identity, *, require_routing=True):
         """Build the chain context or raise 404/400; caller releases nothing (run() self-locks)."""
         from .site_routing import PROFILE_ENDPOINTS, profile_for_headers
         pool = self.CONFIG.get("cred_pool")
@@ -239,7 +239,8 @@ class Management:
             base=PROFILE_ENDPOINTS[profile], token=token, uid=headers.get("X-User-Id", ""),
             domain=headers.get("X-Domain", ""),
             nickname=(summary.get("email") or "").split("@")[0],
-            headers=headers, lock_key=identity, access=lambda: pool.growth_block(cm, generation),
+            headers=headers, lock_key=identity,
+            access=lambda: pool.growth_block(cm, generation, require_routing=require_routing),
             restrict=lambda: pool.note_restriction(cm, 11140, generation=generation))
 
     def _growth_prepare(self, identity, source, codes):
@@ -248,7 +249,7 @@ class Management:
             if source != "manual_list" and not model_policy.credential_routable(
                     self.CONFIG, {"account_key": identity}):
                 raise HTTPException(409, "该账号未参与模型调度，不能执行成长任务链")
-            ctx = self._growth_chain_context(identity)
+            ctx = self._growth_chain_context(identity, require_routing=source != "manual_list")
             with growth_tasks.access_scope(ctx.access):
                 return ctx, self._growth_task_list(ctx, for_execution=source != "manual_list")
         except HTTPException:

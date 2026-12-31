@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import json
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -103,13 +104,20 @@ class AutomationTests(unittest.TestCase):
         self.assertIs(self.pool.pick(None, model), entry["cm"])
 
     def test_exclusion_blocks_all_fallbacks_and_automated_turns(self):
+        selectors = ((converter._embedding_cred_for, "shared-model", "no_embedding_account"),
+                     (converter._media_cred_for, converter.media_generation.IMAGE_TEXT_MODELS[0], "no_media_account"))
+        for select, model, _ in selectors:
+            lease, _headers = select(model)
+            lease.release()
         for entry in self.entries.values():
             self.preference(entry, "routing_enabled", False)
         self.assertIsNone(self.pool.headers_for(None, "shared-model"))
         self.assertEqual(converter._miora_source_entries(), [])
-        for select in (converter._embedding_cred_for, converter._media_cred_for):
-            with self.assertRaises(HTTPException):
-                select("shared-model")
+        for select, model, code in selectors:
+            with self.assertRaises(HTTPException) as error:
+                select(model)
+            self.assertEqual(error.exception.status_code, 503)
+            self.assertEqual(error.exception.detail["error"]["code"], code)
         self.assertEqual(self.requests, [])
         entry = self.entries["intl-work"]
         self.preference(entry, "auto_daily_chat", True)
@@ -127,6 +135,115 @@ class AutomationTests(unittest.TestCase):
             return original()
         with patch.object(cm, "get_headers", side_effect=change):
             self.assertIsNone(self.pool.headers_for(None, "cn-cli-only"))
+
+    def test_bound_media_rechecks_routing_after_refresh(self):
+        cm, key = self.entry["cm"], self.entry["account_key"]
+        original = cm.get_headers
+
+        def refresh():
+            headers = original()
+            self.control.set_routing_enabled(key, False)
+            return headers
+
+        with patch.object(cm, "get_headers", side_effect=refresh), self.assertRaises(HTTPException) as error:
+            converter._media_bound_cred(key)
+        self.assertEqual(error.exception.detail["error"]["code"], "account_not_routable")
+
+    def test_manual_chat_rechecks_routing_before_write(self):
+        entry = self.entries["intl-work"]
+        checks = []
+
+        def perform(*args, can_write, **kwargs):
+            checks.append(can_write())
+            self.control.set_routing_enabled(entry["account_key"], False)
+            checks.append(can_write())
+            return {"ok": False, "state": "changed"}
+
+        with patch.object(daily_chat, "perform", side_effect=perform):
+            self.post(entry, "daily-chat")
+        self.assertEqual(checks, [True, False])
+
+    def test_running_growth_chains_observe_opt_out(self):
+        entry = self.entry
+        key = entry["account_key"]
+        self.control.set_auto_checkin(key, False)
+        self.control.set_auto_travel(key, False)
+        self.control.set_growth_auto(key, {"skill_1": True})
+        checks = []
+
+        def run(code, ctx):
+            checks.append(ctx.access())
+            self.control.set_routing_enabled(key, False)
+            checks.append(ctx.access())
+            growth_tasks.check_access(write=True)
+            return {"outcome": "success"}
+
+        with patch.object(converter.growth_chains, "run", side_effect=run), patch.object(
+                growth_tasks, "list_tasks", return_value=[]):
+            ctx = Management(converter)._growth_chain_context(key)
+            manual = converter.growth_chains.execute("skill_1", ctx)
+            self.control.set_routing_enabled(key, True)
+            self.periodic(entry)
+            # Read-only task listing and normal maintenance remain available.
+            Management(converter)._growth_prepare(key, "manual_list", ())
+        self.assertEqual(checks, [None, "unavailable", None, "unavailable"])
+        self.assertEqual(manual["outcome"], "skipped")
+
+    def test_failed_excluded_import_restores_previous_settings(self):
+        self.add_account("new-primary", "cn-work")
+        path = self.root / "new-primary.info"
+        payload = path.read_bytes()
+        path.unlink()
+        key = converter._credential_identity(self.credentials["new-primary"])
+        for previous in (None, True, False):
+            if previous is not None:
+                self.control.set_auto_travel(key, False)
+                self.control.set_routing_enabled(key, previous)
+            before = self.control.snapshot()["credentials"].get(key)
+            with patch.object(converter, "atomic_write_credential", side_effect=OSError("disk full")), \
+                    self.assertRaises(OSError):
+                converter._store_credential(self.root, path.name, payload, "new-primary", exclude_from_routing=True)
+            self.assertFalse(path.exists())
+            self.assertEqual(self.control.snapshot()["credentials"].get(key), before)
+        self.control.set_routing_enabled(key, True)
+        converter._store_credential(self.root, path.name, payload, "new-primary")
+        with patch.object(converter, "atomic_write_credential", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):
+            converter._store_credential(self.root, path.name, payload, "new-primary", exclude_from_routing=True)
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertTrue(model_policy.credential_routable(converter.CONFIG, {"account_key": key}))
+        self.assertFalse(self.control.snapshot()["credentials"][key]["auto_travel"])
+
+    def test_inline_routing_preference_is_migrated_on_open(self):
+        path = self.root / "early-routing.sqlite3"
+        store = ControlStore(path)
+        record = {"enabled": True, "routing_enabled": False, "auto_checkin": True}
+        payload = {"settings": {}, "models": {}, "credentials": {"primary": record}}
+        store._db.execute("UPDATE control SET payload=?", (json.dumps(payload),))
+        store.close()
+        for _ in range(2):
+            store = ControlStore(path)
+            try:
+                self.assertEqual(store.snapshot()["credentials"]["primary"], record)
+                raw = json.loads(store._db.execute("SELECT payload FROM control").fetchone()[0])
+                self.assertEqual(raw["credentials"]["primary"], {"enabled": False, "auto_checkin": True})
+            finally:
+                store.close()
+
+    def test_routing_storage_keeps_legacy_reader_safe(self):
+        key = self.entry["account_key"]
+        self.control.set_routing_enabled(key, False)
+        self.control.set_auto_travel(key, False)
+        raw = json.loads(self.control._db.execute("SELECT payload FROM control").fetchone()[0])
+        self.assertEqual(raw["credentials"][key], {"enabled": False, "auto_travel": False})
+        reopened = ControlStore(self.root / "control.sqlite3")
+        self.addCleanup(reopened.close)
+        record = reopened.snapshot()["credentials"][key]
+        self.assertTrue(record["enabled"])
+        self.assertFalse(record["routing_enabled"])
+        reopened.set_routing_enabled(key, True)
+        raw = json.loads(reopened._db.execute("SELECT payload FROM control").fetchone()[0])
+        self.assertEqual(raw["credentials"][key], {"enabled": True, "auto_travel": False})
 
     def test_excluded_import_is_never_routable_and_reimport_preserves_veto(self):
         self.add_account("new-primary", "cn-work")
