@@ -142,6 +142,8 @@ const labels: Record<string, string> = {
   event_count: "事件明细数",
   ingest_count: "防重记录数",
   pending_cleanup: "等待清理",
+  pending_archive: "等待归档",
+  file_exists: "归档文件存在",
   preview_limit: "诊断预览上限",
   schema_version: "存储版本",
   epoch: "统计代次",
@@ -157,8 +159,9 @@ const labels: Record<string, string> = {
   budget_scope: "容量统计范围",
   fault_counter_scope: "故障计数范围",
   automatic_vacuum: "自动压缩",
-  lock_timeout_ms: "锁等待上限",
+  lock_timeout_ms: "SQLite 文件锁等待上限",
   sql_deadline_ms: "SQL 执行上限",
+  write_queue_wait_timeout_seconds: "写队列等待预算（秒）",
   dropped: "省略条数",
 };
 const profiles: Record<string, string> = {

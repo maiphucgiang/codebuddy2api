@@ -27,6 +27,8 @@ const zh = {
   "storage.reclaimable": "可回收空间",
   "storage.counts": "请求 {requests} 条 · 事件 {events} 条 · 保留 {days} 天",
   "storage.pendingCleanup": "有待清理数据",
+  "storage.pendingArchive": "有待恢复的归档：{file}（{state}）",
+  "storage.archiveFileMissing": "归档文件缺失，重新归档后恢复",
   "storage.cleanup": "清理",
   "storage.cleanupDesc": "在线删除日志明细或全部日志与统计；全部清理需要确认文本与当前 API key。",
   "storage.cleanupOpen": "打开清理",
@@ -752,6 +754,8 @@ const en: Record<MessageKey, string> = {
   "storage.reclaimable": "Reclaimable space",
   "storage.counts": "{requests} requests · {events} events · kept {days} days",
   "storage.pendingCleanup": "cleanup pending",
+  "storage.pendingArchive": "archive pending: {file} ({state})",
+  "storage.archiveFileMissing": "archive file missing; archive again to recover",
   "storage.cleanup": "Cleanup",
   "storage.cleanupDesc":
     "Delete log details or all logs and statistics online; a full cleanup needs the confirmation text and the current API key.",

@@ -132,6 +132,7 @@ Data defaults to `auth/`, or `/data/auth` inside Docker. Local installs can set 
 | `.client-version-override.lock` | Cross-process lock serializing client-version override updates across workers |
 
 Auditing defaults to 30-day detail retention and a 256 MiB logical detail budget, **not a hard limit on database or directory disk usage**. Detail cleanup and eviction preserve aggregates. SQLite failure diagnostics have a separate budget, defaulting to 8192 bytes. Existing text logs are retained, not backfilled as precise statistics.
+Archiving records a durable job before export; `GET /admin/storage` exposes its `pending_archive` file and state, while cleanup and configuration defer until a manual archive resumes or regenerates the file.
 
 Mount the whole data directory on writable local storage, not just a single database file, and do not share it between gateway instances.
 
