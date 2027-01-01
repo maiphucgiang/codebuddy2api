@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 import { Credentials } from "./pages/Credentials";
@@ -62,6 +63,33 @@ function fixture() {
   });
   return { rows, reload };
 }
+
+it("excludes one account from routing without disabling the account or check-in", async () => {
+  const { rows } = fixture();
+  rows[0].routing_enabled = true;
+  const reload = vi.fn();
+  vi.mocked(useResource<Credential[]>).mockImplementation(function useTestResource() {
+    const [data, setData] = useState(rows);
+    return { data, setData, reload, loading: false, refreshing: false, error: null };
+  });
+  const patch = vi.spyOn(api, "patch").mockResolvedValue({
+    data: { id: "cn", routing_enabled: false, revision: 1 },
+  });
+  render(<Credentials />);
+  fireEvent.click(screen.getByRole("button", { name: "任务配置 cn.info" }));
+  const routing = screen.getByRole("switch", { name: "参与模型调度 cn.info" });
+  await act(async () => fireEvent.click(routing));
+  expect(patch).toHaveBeenCalledWith("/credentials/cn", { routing_enabled: false });
+  expect(rows[0].routing_enabled).toBe(true);
+  expect(reload).toHaveBeenCalled();
+  expect(screen.getByRole("switch", { name: "参与模型调度 cn.info" })).toHaveProperty(
+    "checked",
+    false,
+  );
+  expect(screen.getByRole("switch", { name: "自动签到 cn.info" })).toHaveProperty("checked", true);
+  expect(rows[0].enabled).toBe(true);
+  expect(screen.getAllByText("不参与调度").length).toBeGreaterThan(0);
+});
 
 it("renders server preferences, allows international checkin opt-in, but never offers domestic travel there", async () => {
   const { rows, reload } = fixture();

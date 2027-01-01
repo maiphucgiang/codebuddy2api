@@ -67,7 +67,7 @@ def _accounts_serving(gateway, model, profile):
         for entry in pool.entries():
             account = catalogs.get(entry.get("account_key")) or {}
             if (entry.get("profile") != profile or account.get("profile") != profile
-                    or not model_policy.credential_enabled(config, entry) or not pool._healthy(entry)):
+                    or not model_policy.credential_routable(config, entry) or not pool._healthy(entry)):
                 continue
             items = gateway._usable_models(gateway._effective_account_scope(account, "serves", model_id=routed))
             if any(item.get("id") == routed for item in items):
@@ -85,7 +85,7 @@ def targets(gateway, model=None):
     for entry in pool.entries() if pool is not None else []:
         account = catalogs.get(entry.get("account_key")) or {}
         profile = account.get("profile")
-        if profile != entry.get("profile") or not model_policy.credential_enabled(config, entry):
+        if profile != entry.get("profile") or not model_policy.credential_routable(config, entry):
             continue
         # Declared rates come from the raw catalog: the overlay would hide what upstream claims.
         for item in gateway._usable_models(gateway._catalog_account_scope(account, "serves")):
@@ -105,6 +105,8 @@ def _send(gateway, entry, model, profile):
     cm = entry["cm"]
     with cm._lock:
         headers = cm.get_headers()
+    if not model_policy.credential_routable(gateway.CONFIG, entry):
+        raise ValueError("该账号未参与模型调度")
     headers.update(gateway._dynamic_request_headers(None))
     headers["X-Conversation-ID"] = PROBE_CONVERSATION_PREFIX + uuid.uuid4().hex
     routed = gateway._upstream_model(model, profile)

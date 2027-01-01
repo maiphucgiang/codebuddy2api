@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { OAuth } from "../OAuth";
+import { t } from "../i18n";
 import { Trial } from "../Trial";
 import { TravelSummary } from "../Travel";
 import { Buddy, buddyConfirmation } from "../Buddy";
@@ -179,6 +180,7 @@ function boundModels(credential: Credential): string[] {
 }
 
 function ImportDrawer({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+  const [exclude, setExclude] = useState(false);
   const [tab, setTab] = useState<"file" | "token">("file");
   const [results, setResults] = useState<ImportResult[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -203,6 +205,7 @@ function ImportDrawer({ onClose, onDone }: { onClose: () => void; onDone: () => 
         if (!batch.files.length) return;
         const response = await api.post<unknown>("/credentials/upload", {
           files: batch.files,
+          ...(exclude && { exclude_from_routing: true }),
           replace: false,
         });
         const server = list(object(response.data).results).map((item) => {
@@ -229,6 +232,7 @@ function ImportDrawer({ onClose, onDone }: { onClose: () => void; onDone: () => 
       .post<unknown>("/credentials/refresh-import", {
         profile,
         refresh_tokens: parsed.tokens,
+        ...(exclude && { exclude_from_routing: true }),
       })
       .then((response) => {
         const server = list(object(response.data).results).map((item) => {
@@ -268,6 +272,15 @@ function ImportDrawer({ onClose, onDone }: { onClose: () => void; onDone: () => 
           </button>
         ))}
       </div>
+      <label className={s.check}>
+        <input
+          type="checkbox"
+          disabled={busy}
+          checked={exclude}
+          onChange={(event) => setExclude(event.target.checked)}
+        />
+        {t("credentials.excludeImport")}
+      </label>
       {tab === "file" ? (
         <>
           <p className={s.note}>
@@ -636,7 +649,7 @@ export function Credentials() {
   };
   const preference = (
     credential: Credential,
-    field: "auto_checkin" | "auto_travel" | "auto_daily_chat" | "auto_growth",
+    field: "routing_enabled" | "auto_checkin" | "auto_travel" | "auto_daily_chat" | "auto_growth",
     enabled: boolean,
   ) => {
     run(async () => {
@@ -650,6 +663,22 @@ export function Credentials() {
         !Number.isInteger(saved.revision)
       )
         throw new Error("设置保存结果未确认，请刷新列表核验");
+      if (field === "routing_enabled") {
+        if (resource.data) {
+          resource.setData(
+            resource.data.map((row) =>
+              row.id === credential.id ? { ...row, routing_enabled: enabled } : row,
+            ),
+          );
+        }
+        notify({
+          key: "preference",
+          tone: "good",
+          title: t(enabled ? "credentials.routingOn" : "credentials.routingOff"),
+          body: enabled ? null : <span>{t("credentials.routingHelp")}</span>,
+        });
+        return;
+      }
       const label =
         field === "auto_checkin"
           ? "自动签到"
@@ -832,23 +861,26 @@ export function Credentials() {
     );
   };
   const renderEnableSwitch = (c: Credential) => (
-    <label className={s.enableSwitch}>
-      <input
-        type="checkbox"
-        role="switch"
-        aria-label={`启用状态 ${c.name ?? c.id}`}
-        checked={c.enabled === true}
-        disabled={busy || typeof c.enabled !== "boolean"}
-        onChange={() =>
-          run(() =>
-            api.patch(`/credentials/${encodeURIComponent(c.id)}`, {
-              enabled: !c.enabled,
-            }),
-          )
-        }
-      />
-      <span>{c.enabled === true ? "已启用" : c.enabled === false ? "停用" : "未知"}</span>
-    </label>
+    <>
+      {c.routing_enabled === false && <Badge tone="warn">{t("credentials.excluded")}</Badge>}
+      <label className={s.enableSwitch}>
+        <input
+          type="checkbox"
+          role="switch"
+          aria-label={`启用状态 ${c.name ?? c.id}`}
+          checked={c.enabled === true}
+          disabled={busy || typeof c.enabled !== "boolean"}
+          onChange={() =>
+            run(() =>
+              api.patch(`/credentials/${encodeURIComponent(c.id)}`, {
+                enabled: !c.enabled,
+              }),
+            )
+          }
+        />
+        <span>{c.enabled === true ? "已启用" : c.enabled === false ? "停用" : "未知"}</span>
+      </label>
+    </>
   );
   const renderHealthBadge = (c: Credential) => {
     const disabled = c.enabled === false;
@@ -1004,6 +1036,22 @@ export function Credentials() {
       c.daily_chat && typeof c.daily_chat === "object" ? object(c.daily_chat) : null;
     return (
       <div className={s.credCardTasks}>
+        {typeof c.routing_enabled === "boolean" && (
+          <div className={s.credTaskRow}>
+            <label className={s.check}>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t("credentials.routing") + " " + (c.name ?? c.id)}
+                checked={c.routing_enabled}
+                disabled={busy}
+                onChange={(e) => preference(c, "routing_enabled", e.target.checked)}
+              />
+              {t("credentials.routing")}
+            </label>
+            <small>{t("credentials.routingHelp")}</small>
+          </div>
+        )}
         <div className={s.credTaskRow}>
           <label className={s.check}>
             <input

@@ -4,6 +4,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -22,7 +23,7 @@ class ControlStoreTests(unittest.TestCase):
     def test_reopen_and_schema(self):
         state = self.store.update_settings({"max_images": 3}, 0)
         self.assertEqual(state["revision"], 1)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], ControlStore.SCHEMA_VERSION)
         other = ControlStore(self.path)
         self.addCleanup(other.close)
@@ -31,14 +32,14 @@ class ControlStoreTests(unittest.TestCase):
     def test_v2_database_upgrades_api_keys_schema(self):
         self.store.update_settings({"max_images": 3}, 0)
         self.store.close()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DROP INDEX api_keys_single_admin")
             db.execute("DROP TABLE api_keys")
             db.execute("PRAGMA user_version=2")
         reopened = ControlStore(self.path)
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.snapshot()["settings"], {"max_images": 3})
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertIn("api_keys", {row[0] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")})
@@ -54,7 +55,7 @@ class ControlStoreTests(unittest.TestCase):
                 store = ControlStore(path)
                 KeyStore(store).create(name="preserved", kind="standard")
                 store.close()
-                with sqlite3.connect(path) as db:
+                with closing(sqlite3.connect(path)) as db, db:
                     if mode == "column":
                         db.execute("ALTER TABLE api_keys DROP COLUMN version")
                     else:
@@ -62,7 +63,7 @@ class ControlStoreTests(unittest.TestCase):
                         db.execute("CREATE INDEX api_keys_single_admin ON api_keys(type)")
                 with self.assertRaisesRegex(ValueError, "api_keys (表|索引)结构不匹配"):
                     ControlStore(path)
-                with sqlite3.connect(path) as db:
+                with closing(sqlite3.connect(path)) as db, db:
                     self.assertEqual(db.execute("SELECT count(*) FROM api_keys").fetchone()[0], 1)
 
     def test_snapshot_is_detached(self):
@@ -88,6 +89,53 @@ class ControlStoreTests(unittest.TestCase):
         self.store.update_settings({"max_images": 2}, 0)
         with self.assertRaises(ConflictError):
             other.update_settings({"max_images": 5}, 0)
+
+    def test_failed_import_respects_newer_routing_writes(self):
+        other = ControlStore(self.path)
+        self.addCleanup(other.close)
+        for key, changes in (("same-value", [False]), ("reenabled", [True]),
+                             ("toggled", [True, False])):
+            with self.subTest(key=key):
+                self.store.set_routing_enabled(key, True)
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    with self.store.exclude_during_import(key):
+                        self.assertFalse(self.store.snapshot()["credentials"][key]["routing_enabled"])
+                        for value in changes:
+                            other.set_routing_enabled(key, value)
+                        raise OSError("disk full")
+                reopened = ControlStore(self.path)
+                self.addCleanup(reopened.close)
+                for store in (self.store, reopened):
+                    self.assertIs(store.snapshot()["credentials"][key].get("routing_enabled", True),
+                                  changes[-1])
+                    self.assertEqual(store.revision, other.revision)
+
+    def test_failed_import_preserves_unrelated_edits_and_restores_routing(self):
+        other = ControlStore(self.path)
+        self.addCleanup(other.close)
+        with self.assertRaisesRegex(OSError, "disk full"):
+            with self.store.exclude_during_import("primary"):
+                other.set_auto_checkin("primary", False)
+                other.set_routing_enabled("secondary", False)
+                raise OSError("disk full")
+        reopened = ControlStore(self.path)
+        self.addCleanup(reopened.close)
+        records = reopened.snapshot()["credentials"]
+        self.assertEqual(records["primary"], {"enabled": True, "auto_checkin": False})
+        self.assertFalse(records["secondary"]["routing_enabled"])
+
+    def test_failed_import_cannot_undo_later_excluded_import(self):
+        other = ControlStore(self.path)
+        self.addCleanup(other.close)
+        with self.assertRaisesRegex(OSError, "disk full"):
+            with self.store.exclude_during_import("primary"):
+                with other.exclude_during_import("primary"):
+                    pass
+                raise OSError("disk full")
+        reopened = ControlStore(self.path)
+        self.addCleanup(reopened.close)
+        self.assertFalse(reopened.snapshot()["credentials"]["primary"]["routing_enabled"])
+        self.assertEqual(reopened.revision, other.revision)
 
     def test_invalid_rules_never_commit(self):
         for rule in ({"region": "cn", "profile": "intl-work"}, {"enabled": 1}, {"credential_ids": "id"},
@@ -208,7 +256,7 @@ class ControlStoreTests(unittest.TestCase):
         for values in ({"api_key": "secret"}, {"auth_dir": "/private"}, {"accessToken": "secret"}, {"max_images": True}):
             with self.assertRaises(ValueError):
                 self.store.update_settings(values, 1)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             raw = db.execute("SELECT payload FROM control").fetchone()[0]
         self.assertNotIn("secret", raw)
         self.assertEqual(self.store.snapshot()["revision"], 1)
@@ -223,11 +271,11 @@ class ControlStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ControlStore(empty)
         unknown = self.root / "unknown.sqlite3"
-        with sqlite3.connect(unknown) as db:
+        with closing(sqlite3.connect(unknown)) as db, db:
             db.execute("PRAGMA user_version=999")
         with self.assertRaises(ValueError):
             ControlStore(unknown)
-        with sqlite3.connect(unknown) as db:
+        with closing(sqlite3.connect(unknown)) as db, db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 999)
 
     def test_setting_precedence_and_source_redaction(self):

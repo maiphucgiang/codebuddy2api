@@ -416,6 +416,8 @@ export function credentialResponse(value: unknown): Credential[] {
     const id = c.account_key ?? c.id;
     if (typeof id !== "string" || !id) throw new Error("凭证缺少公开 account_key");
     const name = c.name ?? c.filename;
+    if (c.routing_enabled !== undefined && typeof c.routing_enabled !== "boolean")
+      throw new Error("模型调度状态必须为布尔值");
     for (const field of [
       "auto_checkin",
       "auto_travel",

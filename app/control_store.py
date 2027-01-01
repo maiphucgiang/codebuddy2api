@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from contextlib import contextmanager
 from datetime import date
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from .growth_tasks import KNOWN_TASK_CODES as GROWTH_TASK_CODES, RETIRED_TASK_CO
 MAX_BULK_MODELS = 10000
 # Each id is 1-160 ASCII chars: at most 162 bytes quoted plus a comma; leave slack for the envelope.
 MAX_BULK_BODY_BYTES = MAX_BULK_MODELS * 164 + 1024
+_UNCHANGED = object()
 
 
 class ConflictError(ValueError):
@@ -163,7 +165,13 @@ class ControlStore:
                 self._db.execute("PRAGMA user_version=1")
             elif version not in (1, 2, self.SCHEMA_VERSION):
                 raise ValueError("管理数据库 schema 不受支持或已有库为空，未执行初始化")
-            self._snapshot = self._load()
+            self._db.execute("CREATE TABLE IF NOT EXISTS routing_exclusions ("
+                             "account_key TEXT PRIMARY KEY, maintenance_enabled INTEGER NOT NULL "
+                             "CHECK(maintenance_enabled IN (0,1)))")
+            # Keep the last import token per excluded account across unrelated snapshot rewrites.
+            self._db.execute("CREATE TABLE IF NOT EXISTS routing_exclusion_owners ("
+                             "account_key TEXT PRIMARY KEY, token TEXT NOT NULL)")
+            self._snapshot = self._load(migrate_inline=True)
             self._db.execute("CREATE TABLE IF NOT EXISTS buddy_bootstrap ("
                              "account_key TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, attempted_at REAL NOT NULL, "
                              "retry_at REAL NOT NULL, stage TEXT NOT NULL, outcome TEXT NOT NULL, "
@@ -232,7 +240,7 @@ class ControlStore:
         if index is None or not index[2]:
             raise ValueError("管理数据库 api_keys 索引结构不匹配，请从备份恢复")
 
-    def _load(self):
+    def _load(self, *, migrate_inline=False):
         row = self._db.execute("SELECT revision,payload FROM control WHERE id=1").fetchone()
         if row is None:
             raise ValueError("管理数据库状态缺失")
@@ -252,7 +260,7 @@ class ControlStore:
                 growth = {code: on for code, on in growth.items() if code not in RETIRED_TASK_CODES}
                 metadata["growth_auto"] = growth
             if (not isinstance(metadata, dict)
-                    or set(metadata) - {"enabled", "label", "auto_checkin", "auto_travel",
+                    or set(metadata) - {"enabled", "label", "routing_enabled", "auto_checkin", "auto_travel",
                                         "auto_daily_chat", "auto_growth", "growth_auto",
                                         "auto_disabled", "auto_reason", "auto_body", "auto_at"}
                     or type(metadata.get("enabled")) is not bool
@@ -262,13 +270,40 @@ class ControlStore:
                     or metadata.get("auto_at") is not None and not isinstance(metadata["auto_at"], (int, float))
                     or metadata.get("auto_growth") is not None and type(metadata["auto_growth"]) is not bool
                     or any(key in metadata and type(metadata[key]) is not bool for key in
-                           ("auto_checkin", "auto_travel", "auto_daily_chat"))
+                           ("routing_enabled", "auto_checkin", "auto_travel", "auto_daily_chat"))
                     or growth is not None and (
                         not isinstance(growth, dict)
                         or set(growth) - set(GROWTH_TASK_CODES)
                         or any(type(value) is not bool for value in growth.values()))):
                 raise ValueError("管理数据库凭证元数据无效")
-        return {"revision": row[0], **data}
+        credentials = data["credentials"]
+        inline = any("routing_enabled" in record for record in credentials.values())
+        for key, enabled in self._db.execute("SELECT account_key,maintenance_enabled FROM routing_exclusions"):
+            if key not in credentials or enabled not in (0, 1):
+                raise ValueError("管理数据库调度设置无效")
+            credentials[key].update(enabled=bool(enabled), routing_enabled=False)
+        state = {"revision": row[0], **data}
+        if migrate_inline and inline:
+            # Upgrade the initial feature-branch format in the startup transaction.
+            self._save(state)
+        return state
+
+    def _save(self, state):
+        # Legacy readers strictly validate the JSON keys. They must see excluded
+        # accounts as disabled, while new workers can still run maintenance.
+        credentials = {}
+        exclusions = []
+        for key, record in state["credentials"].items():
+            legacy = record.copy()
+            if not legacy.pop("routing_enabled", True):
+                exclusions.append((key, int(legacy["enabled"])))
+                legacy["enabled"] = False
+            credentials[key] = legacy
+        payload = {"settings": state["settings"], "models": state["models"], "credentials": credentials}
+        self._db.execute("DELETE FROM routing_exclusions")
+        self._db.executemany("INSERT INTO routing_exclusions VALUES (?,?)", exclusions)
+        self._db.execute("UPDATE control SET revision=?,payload=? WHERE id=1",
+                         (state["revision"], json.dumps(payload, ensure_ascii=False, allow_nan=False)))
 
     def snapshot(self):
         """Return a detached snapshot; callers cannot mutate the published state."""
@@ -287,10 +322,10 @@ class ControlStore:
                 state = self._load()
                 if revision is not None and (type(revision) is not int or revision != state["revision"]):
                     raise ConflictError("配置已更新，请刷新后重试")
-                change(state)
-                state["revision"] += 1
-                payload = {key: state[key] for key in ("settings", "models", "credentials")}
-                self._db.execute("UPDATE control SET revision=?,payload=? WHERE id=1", (state["revision"], json.dumps(payload, ensure_ascii=False, allow_nan=False)))
+                # A superseded rollback still needs to publish the latest snapshot locally.
+                if change(state) is not _UNCHANGED:
+                    state["revision"] += 1
+                    self._save(state)
                 self._db.execute("COMMIT")
                 self._snapshot = state
                 return copy.deepcopy(state)
@@ -422,6 +457,57 @@ class ControlStore:
                 if restorable(state["models"].get(source), ids):
                     state["models"][source]["credential_ids"] = list(ids)
         return self._update(None, change)
+
+    def set_routing_enabled(self, account_key, enabled):
+        """Keep the scheduling preference independent from account health and automation."""
+        _identifier(account_key, "账号指纹")
+        if type(enabled) is not bool:
+            raise ValueError("routing_enabled 必须为布尔值")
+
+        def change(state):
+            # An explicit opt-out supersedes a pending import even when the value is identical.
+            self._db.execute("DELETE FROM routing_exclusion_owners WHERE account_key=?", (account_key,))
+            record = state["credentials"].setdefault(account_key, {"enabled": True})
+            if enabled:
+                record.pop("routing_enabled", None)
+            else:
+                record["routing_enabled"] = False
+
+        return self._update(None, change)
+
+    @contextmanager
+    def exclude_during_import(self, account_key):
+        """Roll back a failed publication only while this import owns the exclusion."""
+        _identifier(account_key, "账号指纹")
+        token = uuid.uuid4().hex
+        previous = None
+
+        def exclude(state):
+            nonlocal previous
+            self._db.execute("INSERT OR REPLACE INTO routing_exclusion_owners(account_key,token) VALUES (?,?)",
+                             (account_key, token))
+            records = state["credentials"]
+            previous = records.get(account_key)
+            records[account_key] = {**(previous or {"enabled": True}), "routing_enabled": False}
+
+        def restore(state):
+            # Check ownership and restore in the same BEGIN IMMEDIATE transaction.
+            removed = self._db.execute("DELETE FROM routing_exclusion_owners WHERE account_key=? AND token=?",
+                                       (account_key, token)).rowcount
+            if not removed or (previous is not None and not previous.get("routing_enabled", True)):
+                return _UNCHANGED
+            records = state["credentials"]
+            current = records[account_key]
+            current.pop("routing_enabled", None)
+            if previous is None and current == {"enabled": True}:
+                del records[account_key]
+
+        self._update(None, exclude)
+        try:
+            yield
+        except Exception:
+            self._update(None, restore)
+            raise
 
     def set_auto_checkin(self, account_key, enabled):
         _identifier(account_key, "账号指纹")
