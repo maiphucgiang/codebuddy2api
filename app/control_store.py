@@ -21,6 +21,7 @@ from .growth_tasks import KNOWN_TASK_CODES as GROWTH_TASK_CODES, RETIRED_TASK_CO
 MAX_BULK_MODELS = 10000
 # Each id is 1-160 ASCII chars: at most 162 bytes quoted plus a comma; leave slack for the envelope.
 MAX_BULK_BODY_BYTES = MAX_BULK_MODELS * 164 + 1024
+_UNCHANGED = object()
 
 
 class ConflictError(ValueError):
@@ -167,6 +168,9 @@ class ControlStore:
             self._db.execute("CREATE TABLE IF NOT EXISTS routing_exclusions ("
                              "account_key TEXT PRIMARY KEY, maintenance_enabled INTEGER NOT NULL "
                              "CHECK(maintenance_enabled IN (0,1)))")
+            # Keep the last import token per excluded account across unrelated snapshot rewrites.
+            self._db.execute("CREATE TABLE IF NOT EXISTS routing_exclusion_owners ("
+                             "account_key TEXT PRIMARY KEY, token TEXT NOT NULL)")
             self._snapshot = self._load(migrate_inline=True)
             self._db.execute("CREATE TABLE IF NOT EXISTS buddy_bootstrap ("
                              "account_key TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, attempted_at REAL NOT NULL, "
@@ -318,9 +322,10 @@ class ControlStore:
                 state = self._load()
                 if revision is not None and (type(revision) is not int or revision != state["revision"]):
                     raise ConflictError("配置已更新，请刷新后重试")
-                change(state)
-                state["revision"] += 1
-                self._save(state)
+                # A superseded rollback still needs to publish the latest snapshot locally.
+                if change(state) is not _UNCHANGED:
+                    state["revision"] += 1
+                    self._save(state)
                 self._db.execute("COMMIT")
                 self._snapshot = state
                 return copy.deepcopy(state)
@@ -460,6 +465,8 @@ class ControlStore:
             raise ValueError("routing_enabled 必须为布尔值")
 
         def change(state):
+            # An explicit opt-out supersedes a pending import even when the value is identical.
+            self._db.execute("DELETE FROM routing_exclusion_owners WHERE account_key=?", (account_key,))
             record = state["credentials"].setdefault(account_key, {"enabled": True})
             if enabled:
                 record.pop("routing_enabled", None)
@@ -470,32 +477,37 @@ class ControlStore:
 
     @contextmanager
     def exclude_during_import(self, account_key):
-        """Publish the veto first. Undo it only if the atomic file write fails."""
+        """Roll back a failed publication only while this import owns the exclusion."""
         _identifier(account_key, "账号指纹")
+        token = uuid.uuid4().hex
         previous = None
 
         def exclude(state):
             nonlocal previous
+            self._db.execute("INSERT OR REPLACE INTO routing_exclusion_owners(account_key,token) VALUES (?,?)",
+                             (account_key, token))
             records = state["credentials"]
             previous = records.get(account_key)
             records[account_key] = {**(previous or {"enabled": True}), "routing_enabled": False}
 
         def restore(state):
+            # Check ownership and restore in the same BEGIN IMMEDIATE transaction.
+            removed = self._db.execute("DELETE FROM routing_exclusion_owners WHERE account_key=? AND token=?",
+                                       (account_key, token)).rowcount
+            if not removed or (previous is not None and not previous.get("routing_enabled", True)):
+                return _UNCHANGED
             records = state["credentials"]
             current = records[account_key]
             current.pop("routing_enabled", None)
             if previous is None and current == {"enabled": True}:
                 del records[account_key]
 
-        with self._lock:
-            # Capture the old preference from the same transaction as the veto.
-            self._update(None, exclude)
-            try:
-                yield
-            except Exception:
-                if previous is None or previous.get("routing_enabled", True):
-                    self._update(None, restore)
-                raise
+        self._update(None, exclude)
+        try:
+            yield
+        except Exception:
+            self._update(None, restore)
+            raise
 
     def set_auto_checkin(self, account_key, enabled):
         _identifier(account_key, "账号指纹")

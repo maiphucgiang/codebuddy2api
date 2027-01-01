@@ -214,6 +214,27 @@ class AutomationTests(unittest.TestCase):
         self.assertTrue(model_policy.credential_routable(converter.CONFIG, {"account_key": key}))
         self.assertFalse(self.control.snapshot()["credentials"][key]["auto_travel"])
 
+    def test_failed_import_keeps_operator_opt_out_during_file_write(self):
+        entry = self.entry
+        key = entry["account_key"]
+        path = Path(entry["id"])
+        payload = path.read_bytes()
+        other = ControlStore(self.root / "control.sqlite3")
+        self.addCleanup(other.close)
+        self.assertIs(self.pool.pick(None, "cn-cli-only"), entry["cm"])
+
+        def fail_write(*args):
+            other.set_routing_enabled(key, False)
+            raise OSError("disk full")
+
+        with patch.object(converter, "atomic_write_credential", side_effect=fail_write), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            converter._store_credential(self.root, path.name, payload, "cn-cli", exclude_from_routing=True)
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertTrue(model_policy.credential_enabled(converter.CONFIG, entry))
+        self.assertIsNone(self.pool.pick(None, "cn-cli-only"))
+        self.assertEqual(self.control.revision, other.revision)
+
     def test_inline_routing_preference_is_migrated_on_open(self):
         path = self.root / "early-routing.sqlite3"
         store = ControlStore(path)
