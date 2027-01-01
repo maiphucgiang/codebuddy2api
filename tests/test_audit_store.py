@@ -592,17 +592,21 @@ class AuditStoreTests(unittest.TestCase):
         # lock budget of live traffic and latch a day of false storage alarms.
         now = time.time()
         payload = json.dumps({"id": "seed", "duration_ms": 5})
-        self.store._run(lambda db: db.execute("PRAGMA synchronous=OFF"))
-        self.store._run(lambda db: db.executemany(
-            "INSERT INTO requests(id,started_at,model,profile,credential,outcome,status_code,payload,logical_bytes,client_ip,duration_ms,api_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            [(f"s{i}", now - i, "m", "p", "c", "success", 200, payload, 64, None, 5.0, None)
-             for i in range(20000)]), write=True)
-        self.store._run(lambda db: db.execute("PRAGMA synchronous=FULL"))
+        # Fixture setup must not compete with the writer's one-second SQL deadline.
+        with closing(sqlite3.connect(self.path)) as fixture:
+            fixture.executemany(
+                "INSERT INTO requests(id,started_at,model,profile,credential,outcome,status_code,"
+                "payload,logical_bytes,client_ip,duration_ms,api_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ((f"s{i}", now - i, "m", "p", "c", "success", 200, payload, 64, None, 5.0, None)
+                 for i in range(20_000)))
+            fixture.commit()
+        self.assertEqual(self.store.storage()["request_count"], 20_000)
+
         def traffic(tag):
             dropped = 0
             for i in range(20):
-                if not self.store.record_request(
-                        self.record(f"{tag}{i}", started_at=time.time()))["ok"]:
+                result = self.store.record_request(self.record(f"{tag}{i}", started_at=time.time()))
+                if not result["ok"] or not result["recorded"]:
                     dropped += 1
             return dropped
 
@@ -612,13 +616,16 @@ class AuditStoreTests(unittest.TestCase):
                        pool.submit(self.store.storage), pool.submit(traffic, "a"),
                        pool.submit(traffic, "b")]
             dashboards = [futures[0].result(), futures[1].result()]
+            snapshot = futures[2].result()
             dropped = futures[3].result() + futures[4].result()
         self.assertIsNone(dashboards[0].get("degraded"))
         self.assertIsNone(dashboards[1].get("degraded"))
+        self.assertFalse(snapshot["degraded"], snapshot)
         self.assertEqual(dropped, 0)
         health = self.store.storage()
-        self.assertFalse(health["degraded"])
+        self.assertFalse(health["degraded"], health)
         self.assertEqual(health["dropped_records"], 0)
+        self.assertEqual(self.assert_accounting()[1], 20_040)
 
     def test_v3_duration_column_backfills_and_p95_uses_covered_index(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1450,6 +1457,8 @@ class AuditStoreTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(result["archived_requests"], 1)
             self.assertEqual(result["archived_events"], 1)
+            self.assertIsNone(store.get_request("legacy-request"))
+            self.assertEqual(store.list_records("runtime")["items"], [])
         finally:
             store.close()
 
