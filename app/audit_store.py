@@ -24,10 +24,6 @@ METRICS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation
            "reasoning_tokens", "total_tokens", "credit")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/@-]{1,160}$")
 _SECRET = re.compile(r"(?i)(bearer|sk-|cb-|access[_-]?token|refresh[_-]?token|api[_-]?key|eyJ|://)")
-_ARCHIVE_DELETE_SQL = {
-    "request": "DELETE FROM requests WHERE audit_identity=?",
-    "event": "DELETE FROM events WHERE audit_identity=?",
-}
 
 
 def safe_label(value: Any, limit: int = 160) -> str | None:
@@ -1619,7 +1615,7 @@ class AuditStore:
                 raise _ArchiveStepFailed()
             count_rows = cast(list[Any], counts)
             count_by_kind = {row["kind"]: row["count"] for row in count_rows}
-            for kind, delete_sql in _ARCHIVE_DELETE_SQL.items():
+            for kind in ("request", "event"):
                 last_identity = 0
                 while True:
                     items = step(lambda db, last_identity=last_identity: self._archive_items(
@@ -1630,7 +1626,12 @@ class AuditStore:
                     if not archive_items:
                         break
                     params = [(row["identity"],) for row in archive_items]
-                    step(lambda db, sql=delete_sql, params=params: db.executemany(sql, params), write=True)
+                    if kind == "request":
+                        step(lambda db, params=params: db.executemany(
+                            "DELETE FROM requests WHERE audit_identity=?", params), write=True)
+                    else:
+                        step(lambda db, params=params: db.executemany(
+                            "DELETE FROM events WHERE audit_identity=?", params), write=True)
                     last_identity = archive_items[-1]["identity"]
 
             step(lambda db: self._archive_release(db, claim), write=True)
