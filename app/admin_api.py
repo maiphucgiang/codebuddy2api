@@ -320,7 +320,7 @@ def install_admin(app, config, gateway):
     async def session_delete(request):
         if not auth.logout(request):
             # The session is still valid on disk; keep the cookie so the client can retry.
-            event("session.revoke_failed", {"code": "session_storage_unavailable"})
+            await run_in_threadpool(event, "session.revoke_failed", {"code": "session_storage_unavailable"})
             return error_response(503, "会话未能持久撤销，请检查管理目录权限后重试")
         response = JSONResponse({"authenticated": False})
         response.delete_cookie(COOKIE_NAME, path="/admin", httponly=True, samesite="strict", secure=request.url.scheme == "https")
@@ -333,7 +333,7 @@ def install_admin(app, config, gateway):
         response = JSONResponse({"ok": True})
         response.delete_cookie(COOKIE_NAME, path="/admin", httponly=True,
                               samesite="strict", secure=request.url.scheme == "https")
-        event("sessions_revoked", {})
+        await run_in_threadpool(event, "sessions_revoked", {})
         return response
 
     @route("GET", "/admin/account")
@@ -382,7 +382,7 @@ def install_admin(app, config, gateway):
                                  "csrf_token": session["csrf_token"]})
         response.set_cookie(COOKIE_NAME, sid, max_age=(400 * 86400 if session.get("remember") else None),
                             httponly=True, secure=request.url.scheme == "https", samesite="strict", path="/admin")
-        event("account_changed", {"id": updated.username})
+        await run_in_threadpool(event, "account_changed", {"id": updated.username})
         return response
 
     key_store = config.get("key_store")
@@ -458,7 +458,7 @@ def install_admin(app, config, gateway):
                                             rpm=body.get("rpm"), models=normalize_key_models(body.get("models")))
         except ValueError as error:
             raise AdminError(400, str(error)) from None
-        event("key_created", {"id": item["id"]})
+        await run_in_threadpool(event, "key_created", {"id": item["id"]})
         return JSONResponse(key_public(item, secret=secret))
 
     def key_item(request):
@@ -483,7 +483,7 @@ def install_admin(app, config, gateway):
             raise
         except ValueError as error:
             raise AdminError(400, str(error)) from None
-        event("key_updated", {"id": updated["id"]})
+        await run_in_threadpool(event, "key_updated", {"id": updated["id"]})
         return JSONResponse(key_public(updated))
 
     @route("POST", "/admin/keys/{id}/rotate")
@@ -496,7 +496,7 @@ def install_admin(app, config, gateway):
             if str(error) == "version_conflict":
                 raise ConflictError() from None
             raise
-        event("key_rotated", {"id": item["id"]})
+        await run_in_threadpool(event, "key_rotated", {"id": item["id"]})
         return JSONResponse(key_public(updated, secret=secret))
 
     @route("POST", "/admin/keys/{id}/reveal")
@@ -506,7 +506,7 @@ def install_admin(app, config, gateway):
             secret = key_store.reveal(item["id"])
         except ValueError as error:
             raise AdminError(400, str(error)) from None
-        event("key_revealed", {"id": item["id"]})
+        await run_in_threadpool(event, "key_revealed", {"id": item["id"]})
         return JSONResponse({"secret": secret})
 
     @route("DELETE", "/admin/keys/{id}")
@@ -521,7 +521,7 @@ def install_admin(app, config, gateway):
             if str(error) == "version_conflict":
                 raise ConflictError() from None
             raise
-        event("key_deleted", {"id": item["id"]})
+        await run_in_threadpool(event, "key_deleted", {"id": item["id"]})
         return JSONResponse({"ok": True})
 
     @route("GET", "/admin/settings")
@@ -595,7 +595,7 @@ def install_admin(app, config, gateway):
     async def models_scan_start(request):
         """Start one user-triggered full catalog scan; it is never a periodic task."""
         result = await run_in_threadpool(gateway.start_catalog_scan)
-        event("models.scan")
+        await run_in_threadpool(event, "models.scan")
         return JSONResponse(result)
 
     @route("GET", "/admin/models/scan")
@@ -606,7 +606,7 @@ def install_admin(app, config, gateway):
     async def models_rate_probe_start(request):
         """Probe every nominally free model once per product; spends a little credit if charged."""
         result = await run_in_threadpool(gateway.admin_rate_probe_all)
-        event("models.rate_probe", {"count": result.get("total", 0)})
+        await run_in_threadpool(event, "models.rate_probe", {"count": result.get("total", 0)})
         return JSONResponse(result)
 
     @route("GET", "/admin/models/rate-probe")
@@ -621,7 +621,7 @@ def install_admin(app, config, gateway):
     async def models_rate_probe_one(request):
         source = request.path_params["id"]
         result = await run_in_threadpool(gateway.admin_rate_probe_model, source)
-        event("model.rate_probe", {"model": source, "count": result.get("total", 0)})
+        await run_in_threadpool(event, "model.rate_probe", {"model": source, "count": result.get("total", 0)})
         return JSONResponse(result)
 
     def checked_rule(source, data, *, creating=False):
@@ -763,14 +763,14 @@ def install_admin(app, config, gateway):
         if not isinstance(task_code, str) or not task_code:
             raise ValueError("task_code 必须为非空字符串")
         job = await run_in_threadpool(gateway.admin_growth_auto, identity, task_code)
-        event("credential.growth_auto", {"credential": identity, "task_code": task_code})
+        await run_in_threadpool(event, "credential.growth_auto", {"credential": identity, "task_code": task_code})
         return JSONResponse(job)
 
     @route("POST", "/admin/credentials/{id}/growth-tasks/auto-all")
     async def growth_task_auto_all(request):
         identity = request.path_params["id"]
         job = await run_in_threadpool(gateway.admin_growth_auto_all, identity)
-        event("credential.growth_auto_all", {"credential": identity, "count": job.get("total", 0)})
+        await run_in_threadpool(event, "credential.growth_auto_all", {"credential": identity, "count": job.get("total", 0)})
         return JSONResponse(job)
 
     @route("GET", "/admin/growth-jobs")
@@ -1143,7 +1143,7 @@ def install_admin(app, config, gateway):
     async def media_task_refresh(request):
         task_id = request.path_params["task_id"]
         task = await gateway._media_video_refresh(task_id, gateway._request_id())
-        event("media.task_refreshed", {"task": task_id})
+        await run_in_threadpool(event, "media.task_refreshed", {"task": task_id})
         meta = None
         if task["status"] == "completed" and task["media_id"]:
             meta = await run_in_threadpool(media_store().get_asset, task["media_id"])
@@ -1176,15 +1176,15 @@ def install_admin(app, config, gateway):
         result = await run_in_threadpool(audit.archive, days)
         if not result.get("ok"):
             return error_response(503, "归档未完成，请检查审计存储状态")
-        event("storage_archive", {"days": days, "file": result.get("file"),
-                                  "requests": result.get("archived_requests"),
-                                  "events": result.get("archived_events")})
+        await run_in_threadpool(event, "storage_archive", {"days": days, "file": result.get("file"),
+                                      "requests": result.get("archived_requests"),
+                                      "events": result.get("archived_events")})
         return JSONResponse(result)
 
     @route("POST", "/admin/storage/backups")
     async def storage_backup_create(request):
         name = await run_in_threadpool(backups().create, "manual")
-        event("storage.backup_created", {"file": name})
+        await run_in_threadpool(event, "storage.backup_created", {"file": name})
         return JSONResponse({"created": name})
 
     @route("GET", "/admin/storage/backups/{name}")
@@ -1202,7 +1202,7 @@ def install_admin(app, config, gateway):
             await run_in_threadpool(backups().delete, name)
         except BackupError as exc:
             return error_response(404, str(exc))
-        event("storage.backup_deleted", {"file": name})
+        await run_in_threadpool(event, "storage.backup_deleted", {"file": name})
         return JSONResponse({"deleted": name})
 
     @route("GET", "/admin/update")
@@ -1261,7 +1261,7 @@ def install_admin(app, config, gateway):
         if not isinstance(tag, str):
             raise ValueError("tag 必须为字符串")
         result = await run_in_threadpool(updater().install, tag)
-        event("update.started", {"to": tag})
+        await run_in_threadpool(event, "update.started", {"to": tag})
         return JSONResponse(result, status_code=202)
 
     @route("GET", "/admin/client-versions")

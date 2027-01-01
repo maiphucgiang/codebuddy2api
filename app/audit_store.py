@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
 from pathlib import Path
 import re
 import sqlite3
@@ -201,25 +202,95 @@ def _secure_path(path: str | os.PathLike) -> Path:
     return path
 
 
+class _WriteQueueFull(RuntimeError):
+    """The bounded audit writer queue could not accept a job."""
+
+
+class _WriteQueueClosed(RuntimeError):
+    """The audit writer is closing or has already closed."""
+
+
+class _WriteJobTimeout(RuntimeError):
+    """The writer did not finish a job within the caller's wait budget."""
+
+
+class _ArchiveStepFailed(RuntimeError):
+    """The archive could not complete a queued database step."""
+
+
+class _WriteJob:
+    def __init__(self, callback, fallback, write, dropped, on_commit, *, maintenance=False,
+                 continue_cleanup=False):
+        self.callback = callback
+        self.fallback = fallback
+        self.write = write
+        self.dropped = dropped
+        self.on_commit = on_commit
+        self.maintenance = maintenance
+        self.continue_cleanup = continue_cleanup
+        self.done = threading.Event()
+        self.result = fallback
+        self._state_lock = threading.Lock()
+        self._started_at = None
+        self._cancelled = False
+
+    def claim(self):
+        with self._state_lock:
+            if self._cancelled:
+                return False
+            self._started_at = time.monotonic()
+            return True
+
+    def cancel_if_pending(self):
+        with self._state_lock:
+            if self._started_at is not None:
+                return False
+            self._cancelled = True
+            return True
+
+    @property
+    def started_at(self):
+        with self._state_lock:
+            return self._started_at
+
+
+_WRITE_STOP = object()
+
 class AuditStore:
-    # 一次瞬时写失败只让降级标记保持一天；终身计数仍如实上报，不随时间消失。
+    # A single writer owns the writable SQLite connection; reads use WAL snapshots.
     DEGRADED_WINDOW_SECONDS = 24 * 3600
     TRANSIENT_WINDOW_SECONDS = 3600
+    WRITE_QUEUE_SIZE = 256
+    WRITE_WAIT_TIMEOUT_SECONDS = 1.0
+    CLEANUP_INTERVAL_SECONDS = 1.0
 
     def __init__(self, path, max_bytes=256 * 1024 * 1024, retention_days=30,
                  preview_limit=1536 * 1024):
         self._validate(max_bytes, retention_days, preview_limit)
         self.max_bytes, self.retention_days, self.preview_limit = max_bytes, retention_days, preview_limit
-        self._lock = threading.Lock()
         self._archive_lock = threading.Lock()
         self._health_lock = threading.Lock()
+        self._epoch_lock = threading.Lock()
+        self._write_state_lock = threading.Lock()
+        self._write_queue = queue.Queue(maxsize=self.WRITE_QUEUE_SIZE)
+        self._writer_thread = None
+        self._maintenance_thread = None
+        self._writer_started = False
+        self._closing = False
+        self._closed = False
+        self._stop_enqueued = False
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_job = None
+        self._maintenance_stop = threading.Event()
         self.failure_count = self.dropped_records = self.transient_count = 0
+        self.queue_full_count = self.queue_closed_count = 0
+        self.queue_timeout_count = 0
         self.failure_events: list[float] = []
         self.transient_events: list[float] = []
         self.last_failure_at: float | None = None
         self.last_error = None
-        self._closed = False
         self._epoch = 0
+        self._detail_generation = 0
         self.path = _secure_path(path)
         self._db = sqlite3.connect(str(self.path), timeout=0.25, check_same_thread=False,
                                    isolation_level=None)
@@ -249,11 +320,13 @@ class AuditStore:
             self._migrate_duration()
             self._migrate_api_key()
             self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            self._epoch = self._db.execute("SELECT epoch FROM state").fetchone()[0]
+            state = self._db.execute("SELECT epoch,detail_generation FROM state").fetchone()
+            self._publish_state(state["epoch"], state["detail_generation"])
             self._db.execute("COMMIT")
         except Exception:
             self._db.close()
             raise
+        self._maintenance_started = False
 
     def _migrate_ingest_time(self):
         # Backfill dedup timestamps so retention can expire them alongside request details.
@@ -333,9 +406,60 @@ class AuditStore:
         if isinstance(preview_limit, bool) or not isinstance(preview_limit, int) or not 0 <= preview_limit <= 4 * 1024 * 1024:
             raise ValueError("invalid preview_limit")
 
+
+    def _on_writer_thread(self):
+        return self._writer_thread is not None and threading.current_thread() is self._writer_thread
+    def _writer_alive(self):
+        return self._writer_thread is not None and self._writer_thread.is_alive()
+
+    def _join_maintenance(self):
+        if self._maintenance_thread is not None:
+            self._maintenance_thread.join()
+
+    def _join_writer(self):
+        if self._writer_thread is not None:
+            self._writer_thread.join()
+
+    def _ensure_started(self):
+        with self._write_state_lock:
+            if self._closed or self._closing:
+                return False
+            if self._writer_started:
+                return True
+            try:
+                self._writer_thread = threading.Thread(target=self._writer_loop, name="audit-writer", daemon=True)
+                self._maintenance_thread = threading.Thread(target=self._maintenance_loop,
+                                                            name="audit-maintenance", daemon=True)
+                assert self._writer_thread is not None
+                assert self._maintenance_thread is not None
+                self._writer_thread.start()
+                self._writer_started = True
+                self._maintenance_thread.start()
+                self._maintenance_started = True
+            except BaseException:
+                self._closing = True
+                self._maintenance_stop.set()
+                if self._writer_started:
+                    self._stop_enqueued = True
+                    self._write_queue.put(_WRITE_STOP)
+                    if not self._on_writer_thread():
+                        self._join_writer()
+                else:
+                    self._db.close()
+                self._closed = True
+                raise
+            return True
+
+    def _state_value(self):
+        with self._epoch_lock:
+            return self._epoch, self._detail_generation
+
+    def _publish_state(self, epoch, detail_generation):
+        with self._epoch_lock:
+            self._epoch = max(self._epoch, epoch)
+            self._detail_generation = max(self._detail_generation, detail_generation)
+            return {"epoch": self._epoch, "detail_generation": self._detail_generation}
     def _fault(self, exc, dropped=False):
-        # Lock contention is expected under load and never latches the degraded
-        # banner; only real storage errors do. Lifetime counters stay honest.
         with self._health_lock:
             self.failure_count += 1
             self.dropped_records += int(dropped)
@@ -344,12 +468,16 @@ class AuditStore:
                 self.transient_count += 1
                 self.transient_events.append(time.monotonic())
                 return
-            # Exception messages may include SQL or user data; retain only type.
             self.failure_events.append(time.monotonic())
+            if isinstance(exc, _WriteQueueFull):
+                self.queue_full_count += 1
+            elif isinstance(exc, _WriteQueueClosed):
+                self.queue_closed_count += 1
+            elif isinstance(exc, _WriteJobTimeout):
+                self.queue_timeout_count += 1
             self.last_error = type(exc).__name__
 
     def _recent_failures(self):
-        # 只统计降级窗口内的失败，瞬时抖动过后横幅自动消失；计数不丢历史。
         with self._health_lock:
             deadline = time.monotonic() - self.DEGRADED_WINDOW_SECONDS
             while self.failure_events and self.failure_events[0] <= deadline:
@@ -357,7 +485,6 @@ class AuditStore:
             return len(self.failure_events)
 
     def _recent_transients(self):
-        # Contention is reported for a shorter window; it is visibility, not alarm.
         with self._health_lock:
             deadline = time.monotonic() - self.TRANSIENT_WINDOW_SECONDS
             while self.transient_events and self.transient_events[0] <= deadline:
@@ -367,10 +494,7 @@ class AuditStore:
     def note_failure(self, code="ObservationError"):
         self._fault(RuntimeError(), dropped=True)
 
-    def _run(self, callback, fallback=None, write=False, dropped=False, on_commit=None):
-        if not self._lock.acquire(timeout=0.25):
-            self._fault(TimeoutError(), dropped=dropped)
-            return fallback
+    def _run_direct(self, callback, fallback=None, write=False, dropped=False, on_commit=None):
         try:
             if self._closed:
                 raise RuntimeError("closed")
@@ -387,7 +511,10 @@ class AuditStore:
             return result
         except Exception as exc:
             if not self._closed:
-                self._db.set_progress_handler(None, 0)
+                try:
+                    self._db.set_progress_handler(None, 0)
+                except sqlite3.Error:
+                    pass
                 try:
                     if self._db.in_transaction:
                         self._db.execute("ROLLBACK")
@@ -397,8 +524,155 @@ class AuditStore:
             return fallback
         finally:
             if not self._closed:
-                self._db.set_progress_handler(None, 0)
-            self._lock.release()
+                try:
+                    self._db.set_progress_handler(None, 0)
+                except sqlite3.Error:
+                    pass
+
+    def _submit(self, job):
+        if not self._ensure_started():
+            self._fault(_WriteQueueClosed(), dropped=job.dropped)
+            return job.fallback
+        with self._write_state_lock:
+            if self._closing or self._closed:
+                self._fault(_WriteQueueClosed(), dropped=job.dropped)
+                return job.fallback
+            try:
+                self._write_queue.put_nowait(job)
+            except queue.Full:
+                self._fault(_WriteQueueFull(), dropped=job.dropped)
+                return job.fallback
+        if job.done.wait(self.WRITE_WAIT_TIMEOUT_SECONDS):
+            return job.result
+        if job.cancel_if_pending():
+            self._fault(_WriteJobTimeout(), dropped=job.dropped)
+            return job.fallback
+        while not job.done.wait(0.5):
+            if not self._writer_alive():
+                self._fault(RuntimeError("writer stopped"), dropped=job.dropped)
+                return job.fallback
+        return job.result
+
+    def _writer_loop(self):
+        while True:
+            job = self._write_queue.get()
+            followup_cleanup = False
+            try:
+                if job is _WRITE_STOP:
+                    self._finish_close()
+                    return
+                if job.claim():
+                    job.result = self._run_direct(job.callback, job.fallback, job.write,
+                                                  job.dropped, job.on_commit)
+                else:
+                    job.result = job.fallback
+                if job.maintenance:
+                    followup_cleanup = (job.continue_cleanup and isinstance(job.result, dict)
+                                        and job.result.get("pending_cleanup"))
+                    self._finish_cleanup(job)
+            except BaseException as exc:
+                job.result = job.fallback
+                self._fault(exc, dropped=job.dropped)
+                if job.maintenance:
+                    self._finish_cleanup(job)
+            finally:
+                self._write_queue.task_done()
+                if job is not _WRITE_STOP:
+                    job.done.set()
+                if followup_cleanup:
+                    self._enqueue_cleanup_followup()
+                del job
+
+    def _finish_close(self):
+        try:
+            self._db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception as exc:
+            self._fault(exc)
+        try:
+            self._db.close()
+        except Exception as exc:
+            self._fault(exc)
+        finally:
+            self._closed = True
+
+    def _cleanup_needed(self):
+        return bool(self._read_run(lambda db: self._cleanup_pending(db=db), False))
+
+    def _cleanup_write(self, db):
+        if not self._cleanup_pending(db=db):
+            return {"ok": True, "pending_cleanup": False}
+        self._prune()
+        return {"ok": True, "pending_cleanup": self._cleanup_pending(db=db)}
+
+    def _finish_cleanup(self, job):
+        with self._cleanup_lock:
+            if self._cleanup_job is job:
+                self._cleanup_job = None
+
+    def _enqueue_cleanup_followup(self):
+        with self._cleanup_lock:
+            if self._cleanup_job is not None:
+                return
+            job = _WriteJob(self._cleanup_write, {"ok": False}, True, False, None,
+                            maintenance=True, continue_cleanup=True)
+            with self._write_state_lock:
+                if self._closing or self._closed:
+                    return
+                try:
+                    self._write_queue.put_nowait(job)
+                except queue.Full:
+                    return
+                self._cleanup_job = job
+
+    def _enqueue_cleanup(self, *, force=False, wait=False):
+        if not self._on_writer_thread() and not self._ensure_started():
+            return None
+        if self._on_writer_thread():
+            if wait:
+                return self._run_direct(self._cleanup_write, {"ok": False}, write=True)
+            self._enqueue_cleanup_followup()
+            return None
+        with self._cleanup_lock:
+            job = self._cleanup_job
+            if job is None:
+                if not force and not self._cleanup_needed():
+                    return None
+                job = _WriteJob(self._cleanup_write, {"ok": False}, True, False, None,
+                                maintenance=True, continue_cleanup=not wait)
+                with self._write_state_lock:
+                    if self._closing or self._closed:
+                        return None
+                    try:
+                        self._write_queue.put_nowait(job)
+                    except queue.Full:
+                        return None
+                    self._cleanup_job = job
+        if wait:
+            while not job.done.wait(0.5):
+                if not self._writer_alive():
+                    return {"ok": False}
+            return job.result
+        return None
+
+    def _maintenance_loop(self):
+        while not self._maintenance_stop.wait(self.CLEANUP_INTERVAL_SECONDS):
+            try:
+                if self._cleanup_needed():
+                    self._enqueue_cleanup(force=True)
+            except Exception as exc:
+                self._fault(exc)
+
+    def _run(self, callback, fallback=None, write=False, dropped=False, on_commit=None,
+             *, maintenance=False):
+        if self._on_writer_thread():
+            return self._run_direct(callback, fallback, write, dropped, on_commit)
+        job = _WriteJob(callback, fallback, write, dropped, on_commit, maintenance=maintenance)
+        return self._submit(job)
+
+    def drain(self):
+        """Wait for all accepted writer jobs without closing the store."""
+        if not self._on_writer_thread():
+            self._write_queue.join()
 
     def _read_run(self, callback, fallback=None):
         """Each read takes a fresh read-only WAL snapshot: dashboards and log
@@ -411,8 +685,16 @@ class AuditStore:
                 raise RuntimeError("closed")
             deadline = time.monotonic() + 5
             conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-            return callback(conn)
+            conn.execute("BEGIN")
+            result = callback(conn)
+            conn.execute("COMMIT")
+            return result
         except Exception as exc:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             self._fault(exc)
             return fallback
         finally:
@@ -428,9 +710,9 @@ class AuditStore:
     def ticket(self):
         def fetch(db):
             row = db.execute("SELECT epoch,detail_generation FROM state").fetchone()
-            self._epoch = row["epoch"]
-            return dict(row)
-        return self._read_run(fetch, {"epoch": self._epoch, "detail_generation": -1})
+            return self._publish_state(row["epoch"], row["detail_generation"])
+        epoch, detail_generation = self._state_value()
+        return self._read_run(fetch, {"epoch": epoch, "detail_generation": detail_generation})
 
     @staticmethod
     def _empty_stats():
@@ -490,7 +772,7 @@ class AuditStore:
         result["model"] = result["public_model"]
         result["id"] = safe_label(source.get("id", source.get("event_id"))) or uuid.uuid4().hex
         result["event_id"] = result["id"]
-        result["epoch"] = source.get("epoch", self._epoch)
+        result["epoch"] = source.get("epoch", self._state_value()[0])
         result["started_at"] = number(source.get("started_at"))
         if result["started_at"] is None:
             result["started_at"] = time.time()
@@ -519,6 +801,9 @@ class AuditStore:
         return result
 
     def record_request(self, record):
+        if isinstance(record, dict):
+            record = record.copy()
+
         def commit(db):
             data = self._sanitize_record(record)
             state = db.execute("SELECT * FROM state").fetchone()
@@ -537,7 +822,6 @@ class AuditStore:
                     (data["id"], data["started_at"], data["model"], data["profile"], data["credential"],
                      data["outcome"], data["status_code"], payload,
                      len(payload.encode()) + 256, data["client_ip"], data["duration_ms"], data["api_key"]))
-            self._prune()
             return {"ok": True, "recorded": True, "details": bool(keep and db.execute("SELECT 1 FROM requests WHERE id=?", (data["id"],)).fetchone())}
         return self._run(commit, {"ok": False, "recorded": False, "reason": "storage_failure"}, write=True, dropped=True)
 
@@ -577,7 +861,7 @@ class AuditStore:
         accounting = db.execute("SELECT logical_bytes,cleanup_target FROM detail_accounting WHERE id=1").fetchone()
         ingest_expired = db.execute(
             "SELECT 1 FROM ingest WHERE created_at<? LIMIT 1", (cutoff,)).fetchone()
-        return (accounting[0] > budget or accounting[1] is not None or ingest_expired or any(
+        return bool(accounting[0] > budget or accounting[1] is not None or ingest_expired or any(
             db.execute(f"SELECT 1 FROM {table} WHERE started_at<? LIMIT 1", (cutoff,)).fetchone()
             for table in ("requests", "events")))
 
@@ -610,6 +894,9 @@ class AuditStore:
         if kind not in ("runtime", "admin", "credit"):
             raise ValueError("invalid event kind")
         started_at = time.time()
+        if isinstance(details, dict):
+            details = details.copy()
+
         def commit(db):
             source = details if isinstance(details, dict) else {}
             state = db.execute("SELECT * FROM state").fetchone()
@@ -631,7 +918,6 @@ class AuditStore:
                     "details": clean}
             payload = json.dumps(data)
             db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (event_id, data["started_at"], kind, data["action"], payload, len(payload.encode()) + 128))
-            self._prune()
             return {"ok": True, "recorded": True, "id": event_id}
         return self._run(commit, {"ok": False, "recorded": False}, write=True, dropped=True)
 
@@ -848,20 +1134,23 @@ class AuditStore:
         return self._read_run(fetch, [])
 
     def storage(self):
-        # Opening the storage/dashboard page keeps incremental cleanup moving
-        # with the same bounded write slice; heavy scans stay read-only.
-        self._run(lambda db: self._prune(), write=True)
-
         def fetch(db):
-            self._epoch = db.execute("SELECT epoch FROM state").fetchone()[0]
+            state = db.execute("SELECT epoch,detail_generation FROM state").fetchone()
+            self._publish_state(state["epoch"], state["detail_generation"])
             page_size = db.execute("PRAGMA page_size").fetchone()[0]
             freelist = db.execute("PRAGMA freelist_count").fetchone()[0]
             return {**dict(db.execute("SELECT logical_bytes,request_count,event_count,ingest_count FROM detail_accounting WHERE id=1").fetchone()),
                     "pending_cleanup": self._cleanup_pending(db=db),
                     "page_count": db.execute("PRAGMA page_count").fetchone()[0],
-                    "freelist_pages": freelist, "reclaimable_bytes": freelist * page_size}
+                    "freelist_pages": freelist, "reclaimable_bytes": freelist * page_size,
+                    "epoch": state["epoch"], "detail_generation": state["detail_generation"]}
         result = self._read_run(fetch, {"logical_bytes": None, "pending_cleanup": None,
-                                        "reclaimable_bytes": None})
+                                        "reclaimable_bytes": None, "epoch": self._state_value()[0],
+                                        "detail_generation": self._state_value()[1]})
+        if not isinstance(result, dict):
+            result = {"logical_bytes": None, "pending_cleanup": None,
+                      "reclaimable_bytes": None, "epoch": self._state_value()[0],
+                      "detail_generation": self._state_value()[1]}
         sizes = {}
         for key, suffix in (("db_bytes", ""), ("wal_bytes", "-wal"), ("shm_bytes", "-shm")):
             try:
@@ -872,15 +1161,31 @@ class AuditStore:
                 self._fault(exc)
                 sizes[key] = None
         recent = self._recent_failures()
+        transient = self._recent_transients()
+        with self._health_lock:
+            failure_count = self.failure_count
+            dropped_records = self.dropped_records
+            transient_count = self.transient_count
+            queue_full_count = self.queue_full_count
+            queue_closed_count = self.queue_closed_count
+            queue_timeout_count = self.queue_timeout_count
+            last_error = self.last_error
+            last_failure_at = self.last_failure_at
         return {**result, **sizes, "max_bytes": self.max_bytes, "retention_days": self.retention_days,
-                "preview_limit": self.preview_limit, "schema_version": SCHEMA_VERSION, "epoch": self._epoch,
-                "degraded": bool(recent), "recent_failures": recent, "failure_count": self.failure_count,
-                "transient_contention": self._recent_transients(), "transient_count": self.transient_count,
-                "dropped_records": self.dropped_records, "last_error": self.last_error,
-                "last_failure_at": self.last_failure_at,
-                "closed": self._closed, "budget_scope": "details_logical_bytes",
-                "fault_counter_scope": "process_lifetime", "automatic_vacuum": False,
-                "lock_timeout_ms": 250, "sql_deadline_ms": 1000}
+                "preview_limit": self.preview_limit, "schema_version": SCHEMA_VERSION,
+                "epoch": result.get("epoch", self._state_value()[0]), "degraded": bool(recent),
+                "recent_failures": recent, "failure_count": failure_count,
+                "transient_contention": transient, "transient_count": transient_count,
+                "dropped_records": dropped_records, "last_error": last_error,
+                "last_failure_at": last_failure_at, "closed": self._closed,
+                "budget_scope": "details_logical_bytes", "fault_counter_scope": "process_lifetime",
+                "automatic_vacuum": False, "lock_timeout_ms": 250, "sql_deadline_ms": 1000,
+                "write_queue_size": self._write_queue.qsize(),
+                "write_queue_capacity": self.WRITE_QUEUE_SIZE,
+                "write_queue_closed": self._closing or self._closed,
+                "queue_full_count": queue_full_count, "queue_closed_count": queue_closed_count,
+                "queue_timeout_count": queue_timeout_count,
+                "cleanup_interval_seconds": self.CLEANUP_INTERVAL_SECONDS}
 
     def clear(self, scope="details"):
         if scope not in ("details", "all"):
@@ -894,10 +1199,12 @@ class AuditStore:
                 for table in ("stats_hourly", "stats_daily", "stats_totals", "ingest"):
                     db.execute(f"DELETE FROM {table}")
                 db.execute("UPDATE state SET epoch=epoch+1 WHERE id=1")
-            epoch = db.execute("SELECT epoch FROM state").fetchone()[0]
-            return {"ok": True, "scope": scope, "epoch": epoch, "aggregates_preserved": scope == "details"}
+            state = db.execute("SELECT epoch,detail_generation FROM state").fetchone()
+            return {"ok": True, "scope": scope, "epoch": state["epoch"],
+                    "detail_generation": state["detail_generation"],
+                    "aggregates_preserved": scope == "details"}
         return self._run(commit, {"ok": False, "scope": scope}, write=True,
-                         on_commit=lambda result: setattr(self, "_epoch", result["epoch"]))
+                         on_commit=lambda result: self._publish_state(result["epoch"], result["detail_generation"]))
 
     def archive(self, days):
         if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 3650:
@@ -907,33 +1214,13 @@ class AuditStore:
             self._fault(TimeoutError())
             return {"ok": False}
         def step(callback, write=False):
-            if not self._lock.acquire(timeout=0.25):
-                raise TimeoutError()
-            try:
-                if self._closed:
-                    raise RuntimeError("closed")
-                deadline = time.monotonic() + 1
-                self._sql_deadline = deadline
-                self._db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-                if write:
-                    self._db.execute("BEGIN IMMEDIATE")
-                result = callback()
-                if write:
-                    self._db.execute("COMMIT")
-                return result
-            except Exception:
-                if not self._closed:
-                    try:
-                        if self._db.in_transaction:
-                            self._db.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                raise
-            finally:
-                if not self._closed:
-                    self._db.set_progress_handler(None, 0)
-                self._lock.release()
+            marker = object()
+            result = self._run(lambda db: callback(), marker, write=write)
+            if result is marker:
+                raise _ArchiveStepFailed()
+            return result
         target = None
+        archive_committed = False
         try:
             has_old = step(lambda: (
                 self._db.execute("SELECT 1 FROM requests WHERE started_at<? LIMIT 1", (cutoff,)).fetchone()
@@ -945,12 +1232,11 @@ class AuditStore:
             name = f"audit-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(cutoff))}-{uuid.uuid4().hex[:8]}.jsonl"
             target = directory / name
             tmp = target.with_suffix(".tmp")
-            request_ids: list[str] = []
-            event_ids: list[str] = []
+            request_rows: list[tuple[str, float]] = []
+            event_rows: list[tuple[str, float]] = []
             try:
                 with open(tmp, "x", encoding="utf-8") as handle:
-                    # Short per-batch lock holds let live record_request/event calls
-                    # interleave within their 250ms lock budget while file I/O runs unlocked.
+                    # Each batch is a separate writer job, so file I/O does not hold a database transaction.
                     last = (0.0, "")
                     while True:
                         rows = step(lambda last=last: self._db.execute(
@@ -967,7 +1253,7 @@ class AuditStore:
                                  "status_code": row[6], "payload": json.loads(row[7]), "client_ip": row[8],
                                  "api_key": row[9]},
                                 ensure_ascii=False) + "\n")
-                            request_ids.append(row[0])
+                            request_rows.append((row[0], row[1]))
                         last = (rows[-1][1], rows[-1][0])
                     last = (0.0, "")
                     while True:
@@ -982,12 +1268,13 @@ class AuditStore:
                                 {"kind": "event", "id": row[0], "started_at": row[1], "event_kind": row[2],
                                  "action": row[3], "payload": json.loads(row[4])},
                                 ensure_ascii=False) + "\n")
-                            event_ids.append(row[0])
+                            event_rows.append((row[0], row[1]))
                         last = (rows[-1][1], rows[-1][0])
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.chmod(tmp, 0o600)
                 os.replace(tmp, target)
+                archive_committed = True
                 dir_fd = os.open(directory, os.O_RDONLY)
                 try:
                     os.fsync(dir_fd)
@@ -1001,20 +1288,21 @@ class AuditStore:
                 raise
             # Delete only the exact exported detail rows in short slices; ingest dedup
             # keys stay until _expire() prunes them at retention_days.
-            for sql, ids in (("DELETE FROM requests WHERE id=?", request_ids),
-                             ("DELETE FROM events WHERE id=?", event_ids)):
-                for i in range(0, len(ids), 500):
-                    params = [(item,) for item in ids[i:i + 500]]
+            for sql, rows in (("DELETE FROM requests WHERE id=? AND started_at=?", request_rows),
+                              ("DELETE FROM events WHERE id=? AND started_at=?", event_rows)):
+                for i in range(0, len(rows), 500):
+                    params = rows[i:i + 500]
                     step(lambda sql=sql, params=params: self._db.executemany(sql, params), write=True)
-            return {"ok": True, "archived_requests": len(request_ids),
-                    "archived_events": len(event_ids), "file": name}
+            return {"ok": True, "archived_requests": len(request_rows),
+                    "archived_events": len(event_rows), "file": name}
         except Exception as exc:
-            if target is not None:
+            if target is not None and not archive_committed:
                 try:
                     target.unlink()
                 except OSError:
                     pass
-            self._fault(exc)
+            if not isinstance(exc, _ArchiveStepFailed):
+                self._fault(exc)
             return {"ok": False}
         finally:
             self._archive_lock.release()
@@ -1039,10 +1327,27 @@ class AuditStore:
         return self._run(commit, {"ok": False}, write=True, on_commit=publish)
 
     def close(self):
-        if self._closed:
+        with self._write_state_lock:
+            if self._closed:
+                return
+            first = not self._closing
+            if first:
+                self._closing = True
+                self._maintenance_stop.set()
+            writer_started = self._writer_started
+            maintenance_started = self._maintenance_started
+        if not first:
+            if writer_started and not self._on_writer_thread():
+                self._join_writer()
             return
-        def finish(db):
-            db.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            db.close()
-            self._closed = True
-        self._run(finish)
+        if maintenance_started:
+            self._join_maintenance()
+        if not writer_started:
+            self._finish_close()
+            return
+        with self._write_state_lock:
+            if not self._stop_enqueued:
+                self._stop_enqueued = True
+                self._write_queue.put(_WRITE_STOP)
+        if not self._on_writer_thread():
+            self._join_writer()
