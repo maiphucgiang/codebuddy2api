@@ -2,11 +2,14 @@
 import concurrent.futures
 from contextlib import closing
 import json
+import os
 from pathlib import Path
+import queue
 import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -56,6 +59,231 @@ class ArchiveAndStorageStatsTests(unittest.TestCase):
         summary = self.store.dashboard(30)["summary"]
         self.assertEqual(summary["requests"], 2)
         self.assertIsNone(summary["p95_duration_ms"])
+
+    def test_archive_keeps_export_after_delete_batch_failure(self):
+        old = time.time() - 10 * 86400
+        payload = json.dumps({"id": "seed", "duration_ms": 100}, separators=(",", ":"))
+        with closing(sqlite3.connect(self.path)) as fixture:
+            fixture.executemany(
+                "INSERT INTO requests(id,started_at,model,profile,credential,outcome,status_code,payload,logical_bytes,client_ip,duration_ms,api_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                [(f"old-{index:04d}", old, "m", "p", "c", "success", 200, payload,
+                  len(payload.encode()) + 256, None, 100.0, None) for index in range(501)],
+            )
+            fixture.commit()
+
+        original = self.store._run_direct
+        writes = 0
+
+        def fail_second(callback, fallback=None, write=False, dropped=False, on_commit=None):
+            nonlocal writes
+            if write:
+                writes += 1
+                if writes == 4:
+                    raise sqlite3.OperationalError("synthetic archive delete failure")
+            return original(callback, fallback, write, dropped, on_commit)
+
+        with patch.object(self.store, "_run_direct", side_effect=fail_second):
+            result = self.store.archive(7)
+
+        self.assertFalse(result["ok"])
+        archives = sorted((self.path.parent / "archives").glob("audit-*.jsonl"))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(len(archives[0].read_text(encoding="utf-8").splitlines()), 501)
+        self.assertEqual(self.store.storage()["request_count"], 1)
+        self.assertEqual(self.store.storage()["last_error"], "OperationalError")
+
+        retry = self.store.archive(7)
+        self.assertTrue(retry["ok"])
+        self.assertEqual(retry["file"], archives[0].name)
+        self.assertEqual(len(list((self.path.parent / "archives").glob("audit-*.jsonl"))), 1)
+        self.assertEqual(self.store.storage()["request_count"], 0)
+
+
+    def test_archive_job_survives_restart_and_blocks_clear(self):
+        old = time.time() - 10 * 86400
+        self.store.record_request(self.record("restart", old))
+        original = self.store._run_direct
+        writes = 0
+
+        def fail_first_delete(callback, fallback=None, write=False, dropped=False, on_commit=None):
+            nonlocal writes
+            if write:
+                writes += 1
+                if writes == 3:
+                    raise sqlite3.OperationalError("synthetic archive delete failure")
+            return original(callback, fallback, write, dropped, on_commit)
+
+        with patch.object(self.store, "_run_direct", side_effect=fail_first_delete):
+            failed = self.store.archive(7)
+        self.assertFalse(failed["ok"])
+        filename = next((self.path.parent / "archives").glob("audit-*.jsonl")).name
+        self.store.close()
+        self.store = AuditStore(self.path)
+        self.assertFalse(self.store.clear("details")["ok"])
+        self.assertIsNotNone(self.store.get_request("restart"))
+        resumed = self.store.archive(7)
+        self.assertTrue(resumed["ok"])
+        self.assertEqual(resumed["file"], filename)
+        self.assertIsNone(self.store.get_request("restart"))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM audit_archive_jobs").fetchone())
+
+
+    def test_pending_archive_survives_vacuum_and_defers_configure(self):
+        old = time.time() - 10 * 86400
+        self.store.record_request(self.record("vacuum", old))
+        with closing(sqlite3.connect(self.path)) as db:
+            identity = db.execute(
+                "SELECT audit_identity FROM requests WHERE id=?", ("vacuum",)).fetchone()[0]
+
+        original = self.store._run_direct
+        writes = 0
+
+        def fail_delete(callback, fallback=None, write=False, dropped=False, on_commit=None):
+            nonlocal writes
+            if write:
+                writes += 1
+                if writes == 3:
+                    raise sqlite3.OperationalError("synthetic archive delete failure")
+            return original(callback, fallback, write, dropped, on_commit)
+
+        with patch.object(self.store, "_run_direct", side_effect=fail_delete):
+            failed = self.store.archive(7)
+        self.assertFalse(failed["ok"])
+        pending = self.store.storage()["pending_archive"]
+        self.assertTrue(pending["pending"])
+        self.assertTrue(pending["file_exists"])
+        self.assertTrue(self.store.configure(max_bytes=0)["pending_cleanup"])
+        self.assertIsNotNone(self.store.get_request("vacuum"))
+
+        self.store.close()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("VACUUM")
+
+        self.store = AuditStore(self.path)
+        resumed_status = self.store.storage()["pending_archive"]
+        self.assertTrue(resumed_status["pending"])
+        self.assertTrue(self.store.configure(max_bytes=0)["pending_cleanup"])
+        self.assertIsNotNone(self.store.get_request("vacuum"))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT audit_identity FROM requests WHERE id=?", ("vacuum",)).fetchone()[0], identity)
+        resumed = self.store.archive(7)
+        self.assertTrue(resumed["ok"])
+        self.assertIsNone(self.store.get_request("vacuum"))
+        self.assertFalse(self.store.storage()["pending_archive"]["pending"])
+    def test_missing_archive_file_releases_claim_before_regenerating(self):
+        old = time.time() - 10 * 86400
+        self.store.record_request(self.record("missing-file", old))
+        original = self.store._run_direct
+        writes = 0
+
+        def fail_first_delete(callback, fallback=None, write=False, dropped=False, on_commit=None):
+            nonlocal writes
+            if write:
+                writes += 1
+                if writes == 3:
+                    raise sqlite3.OperationalError("synthetic archive delete failure")
+            return original(callback, fallback, write, dropped, on_commit)
+
+        with patch.object(self.store, "_run_direct", side_effect=fail_first_delete):
+            failed = self.store.archive(7)
+        self.assertFalse(failed["ok"])
+        pending = self.store.storage()["pending_archive"]
+        self.assertTrue(pending["pending"])
+        self.assertTrue(pending["file_exists"])
+        old_file = next((self.path.parent / "archives").glob("audit-*.jsonl"))
+        old_name = old_file.name
+        old_file.unlink()
+        resumed = self.store.archive(7)
+        self.assertTrue(resumed["ok"])
+        self.assertNotEqual(resumed["file"], old_name)
+        self.assertTrue((self.path.parent / "archives" / resumed["file"]).is_file())
+        self.assertIsNone(self.store.get_request("missing-file"))
+    def test_archive_delete_matches_exported_timestamp(self):
+        old = time.time() - 10 * 86400
+        self.store.record_request(self.record("reused", old))
+        with closing(sqlite3.connect(self.path)) as db:
+            old_identity = db.execute(
+                "SELECT audit_identity FROM requests WHERE id=?", ("reused",)).fetchone()[0]
+        new_started = old
+        real_replace = os.replace
+
+        def rotate_after_export(source, target):
+            real_replace(source, target)
+            with closing(sqlite3.connect(self.path)) as db:
+                row = db.execute(
+                    "SELECT model,profile,credential,outcome,status_code,payload,logical_bytes,client_ip,duration_ms,api_key "
+                    "FROM requests WHERE id=?", ("reused",)).fetchone()
+                db.execute("DELETE FROM requests WHERE id=?", ("reused",))
+                db.execute("DELETE FROM ingest WHERE id=?", ("reused",))
+                db.execute(
+                    "INSERT INTO requests(id,started_at,model,profile,credential,outcome,status_code,payload,logical_bytes,client_ip,duration_ms,api_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("reused", new_started, *row),
+                )
+                db.commit()
+
+        with patch("app.audit_store.os.replace", side_effect=rotate_after_export):
+            result = self.store.archive(7)
+
+        self.assertTrue(result["ok"])
+        archive = self.path.parent / "archives" / result["file"]
+        self.assertEqual(json.loads(archive.read_text(encoding="utf-8"))["started_at"], old)
+        with closing(sqlite3.connect(self.path)) as db:
+            replacement_started, replacement_identity = db.execute(
+                "SELECT started_at,audit_identity FROM requests WHERE id=?", ("reused",)).fetchone()
+            self.assertEqual(replacement_started, new_started)
+            self.assertNotEqual(replacement_identity, old_identity)
+            self.assertEqual(json.loads(db.execute("SELECT payload FROM requests WHERE id=?", ("reused",)).fetchone()[0]),
+                             json.loads(archive.read_text(encoding="utf-8"))["payload"])
+
+
+    def test_cleanup_is_deferred_while_archive_holds_rows(self):
+        old = time.time() - 10 * 86400
+        self.store.record_request(self.record("archive-lock", old))
+        cleanup_results = []
+        real_replace = os.replace
+
+        def replace_and_cleanup(source, target):
+            real_replace(source, target)
+            cleanup_results.append(self.store._enqueue_cleanup(force=True, wait=True))
+
+        with patch.object(self.store, "_prune", side_effect=AssertionError("cleanup interleaved")), \
+                patch("app.audit_store.os.replace", side_effect=replace_and_cleanup):
+            result = self.store.archive(7)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(cleanup_results), 1)
+        self.assertTrue(cleanup_results[0]["cleanup_deferred"])
+        self.assertIsNone(self.store.get_request("archive-lock"))
+
+    def test_failed_maintenance_thread_start_closes_writer(self):
+        existing = {thread.ident for thread in threading.enumerate() if thread.name == "audit-writer"}
+        path = self.path.parent / "maintenance-start-failure.sqlite3"
+        real_start = threading.Thread.start
+        calls = 0
+
+        def start(thread):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("synthetic thread limit")
+            return real_start(thread)
+
+        store = AuditStore(path)
+        with patch.object(threading.Thread, "start", autospec=True, side_effect=start):
+            with self.assertRaisesRegex(RuntimeError, "synthetic thread limit"):
+                store._ensure_started()
+        self.assertEqual({thread.ident for thread in threading.enumerate() if thread.name == "audit-writer"}, existing)
+
+    def test_read_fallback_before_writer_start_does_not_create_threads(self):
+        with patch.object(self.store, "_open_read", return_value=None), \
+                patch("app.audit_store.threading.Thread") as thread:
+            status = self.store.storage()
+        self.assertIsInstance(status["logical_bytes"], int)
+        thread.assert_not_called()
+        self.store.close()
+        self.assertTrue(self.store._closed)
 
     def test_archive_empty_window_is_a_noop_without_a_file(self):
         self.store.record_request(self.record("fresh", time.time()))
@@ -211,20 +439,84 @@ class AuditStoreTests(unittest.TestCase):
         self.assertEqual(self.store.storage()["ingest_count"], 0)
         self.assertTrue(self.store.storage()["degraded"])
 
-    def test_thread_lock_timeout_is_transient_not_degraded(self):
-        # Contention is expected under load; it must never latch the 24h banner.
-        record = self.record()
-        with self.store._lock:
-            start = time.monotonic()
-            result = self.store.record_request(record)
-        self.assertLess(time.monotonic() - start, 1)
-        self.assertFalse(result["ok"])
+    def test_pending_writer_job_times_out_and_is_cancelled(self):
+        path = Path(self.temp.name) / "private" / "timeout.sqlite3"
+        with patch.object(AuditStore, "WRITE_QUEUE_SIZE", 2), \
+                patch.object(AuditStore, "WRITE_WAIT_TIMEOUT_SECONDS", 0.05):
+            store = AuditStore(path)
+        entered, release = threading.Event(), threading.Event()
+        store.WRITE_WAIT_TIMEOUT_SECONDS = 0.05
+        original = store._run_direct
+        first_result, second_result = [], []
+
+        def delayed(callback, *args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return original(callback, *args, **kwargs)
+
+        try:
+            with patch.object(store, "_run_direct", side_effect=delayed):
+                first = threading.Thread(target=lambda: first_result.append(
+                    store.record_request(self.record("first"))))
+                second = threading.Thread(target=lambda: second_result.append(
+                    store.record_request(self.record("second"))))
+                first.start()
+                self.assertTrue(entered.wait(1))
+                second.start()
+                second.join(1)
+                self.assertFalse(second.is_alive())
+                self.assertFalse(second_result[0]["ok"])
+                release.set()
+                first.join(2)
+            store.drain()
+            self.assertTrue(first_result[0]["recorded"])
+            self.assertIsNone(store.get_request("second"))
+            health = store.storage()
+            self.assertGreaterEqual(health["queue_timeout_count"], 1)
+            self.assertEqual(health["dropped_records"], 1)
+        finally:
+            release.set()
+            store.close()
+
+    def test_writer_queue_serializes_without_dropping_normal_contention(self):
+        entered, release = threading.Event(), threading.Event()
+        original = self.store._run_direct
+        calls = 0
+
+        def delayed(callback, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                self.assertTrue(release.wait(2))
+            return original(callback, *args, **kwargs)
+
+        first_result, second_result = [], []
+        first = threading.Thread(target=lambda: first_result.append(
+            self.store.record_request(self.record("first"))))
+        second = None
+        try:
+            with patch.object(self.store, "_run_direct", side_effect=delayed):
+                first.start()
+                self.assertTrue(entered.wait(1))
+                second = threading.Thread(target=lambda: second_result.append(
+                    self.store.record_request(self.record("second"))))
+                second.start()
+                self.assertTrue(second.is_alive())
+        finally:
+            release.set()
+            first.join(2)
+            if second is not None:
+                second.join(2)
+
+        self.assertFalse(first.is_alive())
+        self.assertIsNotNone(second)
+        self.assertFalse(second.is_alive())
+        self.assertTrue(first_result[0]["recorded"])
+        self.assertTrue(second_result[0]["recorded"])
         health = self.store.storage()
         self.assertFalse(health["degraded"])
-        self.assertEqual(health["transient_contention"], 1)
-        self.assertEqual(health["dropped_records"], 1)
-        self.assertIsNone(health["last_error"])
-
+        self.assertEqual(health["dropped_records"], 0)
     def test_transient_fault_degrades_only_within_window(self):
         with patch.object(self.store, "_aggregate", side_effect=sqlite3.OperationalError("boom")):
             self.assertFalse(self.store.record_request(self.record())["ok"])
@@ -248,37 +540,73 @@ class AuditStoreTests(unittest.TestCase):
         for i in range(3):
             self.assertTrue(self.store.record_request(
                 self.record(f"r{i}", started_at=time.time() - i, duration_ms=100 + i))["recorded"])
-        with self.store._lock:  # a write transaction in flight
-            self.assertEqual(self.store.ticket()["epoch"], 0)
-            self.assertEqual(self.store.dashboard(30)["summary"]["requests"], 3)
-            self.assertEqual(self.store.get_request("r0")["id"], "r0")
-            self.assertEqual(len(self.store.list_records("request", 10)["items"]), 3)
-            self.assertFalse(self.store.storage()["degraded"])
+        entered, release = threading.Event(), threading.Event()
+        original = self.store._run_direct
+        writer_result = []
+
+        def delayed(callback, *args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return original(callback, *args, **kwargs)
+
+        writer = threading.Thread(target=lambda: writer_result.append(
+            self.store.record_request(self.record("pending"))))
+        try:
+            with patch.object(self.store, "_run_direct", side_effect=delayed):
+                writer.start()
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(self.store.ticket()["epoch"], 0)
+                self.assertEqual(self.store.dashboard(30)["summary"]["requests"], 3)
+                self.assertEqual(self.store.get_request("r0")["id"], "r0")
+                self.assertEqual(len(self.store.list_records("request", 10)["items"]), 3)
+                self.assertFalse(self.store.storage()["degraded"])
+        finally:
+            release.set()
+            writer.join(2)
+
+        self.assertFalse(writer.is_alive())
+        self.assertTrue(writer_result[0]["recorded"])
         # Writers and readers share no lock; a fresh record commits immediately.
         self.assertTrue(self.store.record_request(
             self.record("w0", started_at=time.time()))["recorded"])
         self.assertFalse(self.store.storage()["degraded"])
+    def test_stale_read_cannot_rewind_epoch_cache(self):
+        record = self.record("fresh")
+        record.pop("epoch")
+        stale = self.store._open_read()
+        self.assertIsNotNone(stale)
+        stale.execute("BEGIN")
+        self.assertEqual(stale.execute("SELECT epoch FROM state").fetchone()[0], 0)
+        try:
+            self.assertTrue(self.store.clear("all")["ok"])
+            self.assertEqual(self.store._epoch, 1)
+            with patch.object(self.store, "_open_read", return_value=stale):
+                self.assertEqual(self.store.ticket()["epoch"], 1)
+            self.assertEqual(self.store._epoch, 1)
+            self.assertTrue(self.store.record_request(record)["recorded"])
+        finally:
+            stale.close()
 
     def test_dashboard_view_storm_does_not_drop_traffic_records(self):
         # Regression: parallel dashboard queries used to steal the 250ms write
         # lock budget of live traffic and latch a day of false storage alarms.
         now = time.time()
         payload = json.dumps({"id": "seed", "duration_ms": 5})
-        with self.store._lock:
-            self.store._db.execute("PRAGMA synchronous=OFF")  # bulk seed only
-            self.store._db.execute("BEGIN IMMEDIATE")
-            self.store._db.executemany(
-                "INSERT INTO requests(id,started_at,model,profile,credential,outcome,status_code,payload,logical_bytes,client_ip,duration_ms,api_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                [(f"s{i}", now - i, "m", "p", "c", "success", 200, payload, 64, None, 5.0, None)
-                 for i in range(20000)])
-            self.store._db.execute("COMMIT")
-            self.store._db.execute("PRAGMA synchronous=FULL")
+        # Fixture setup must not compete with the writer's one-second SQL deadline.
+        with closing(sqlite3.connect(self.path)) as fixture:
+            fixture.executemany(
+                "INSERT INTO requests(id,started_at,model,profile,credential,outcome,status_code,"
+                "payload,logical_bytes,client_ip,duration_ms,api_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ((f"s{i}", now - i, "m", "p", "c", "success", 200, payload, 64, None, 5.0, None)
+                 for i in range(20_000)))
+            fixture.commit()
+        self.assertEqual(self.store.storage()["request_count"], 20_000)
 
         def traffic(tag):
             dropped = 0
             for i in range(20):
-                if not self.store.record_request(
-                        self.record(f"{tag}{i}", started_at=time.time()))["ok"]:
+                result = self.store.record_request(self.record(f"{tag}{i}", started_at=time.time()))
+                if not result["ok"] or not result["recorded"]:
                     dropped += 1
             return dropped
 
@@ -288,13 +616,16 @@ class AuditStoreTests(unittest.TestCase):
                        pool.submit(self.store.storage), pool.submit(traffic, "a"),
                        pool.submit(traffic, "b")]
             dashboards = [futures[0].result(), futures[1].result()]
+            snapshot = futures[2].result()
             dropped = futures[3].result() + futures[4].result()
         self.assertIsNone(dashboards[0].get("degraded"))
         self.assertIsNone(dashboards[1].get("degraded"))
+        self.assertFalse(snapshot["degraded"], snapshot)
         self.assertEqual(dropped, 0)
         health = self.store.storage()
-        self.assertFalse(health["degraded"])
+        self.assertFalse(health["degraded"], health)
         self.assertEqual(health["dropped_records"], 0)
+        self.assertEqual(self.assert_accounting()[1], 20_040)
 
     def test_v3_duration_column_backfills_and_p95_uses_covered_index(self):
         with tempfile.TemporaryDirectory() as td:
@@ -356,15 +687,246 @@ class AuditStoreTests(unittest.TestCase):
         self.assertEqual(sum(result["recorded"] for result in results), 1)
         self.assertEqual(self.store.dashboard()["summary"]["requests"], 1)
 
+    def test_concurrent_request_and_event_writes_are_serialized(self):
+        def submit(index):
+            request = self.record(f"parallel-{index}")
+            request_result = self.store.record_request(request)
+            event_result = self.store.event("runtime", "parallel", {"event_id": f"event-{index}"})
+            return request_result, event_result
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            results = list(executor.map(submit, range(64)))
+        self.assertTrue(all(request["recorded"] and event["recorded"] for request, event in results))
+        self.store.drain()
+        self.assertEqual(self.store.dashboard()["summary"]["requests"], 64)
+        self.assertEqual(len(self.store.list_records("runtime", limit=100)["items"]), 64)
+        self.assertEqual(self.store.storage()["dropped_records"], 0)
+
+    def test_queue_full_is_visible_and_close_drains_accepted_jobs(self):
+        path = Path(self.temp.name) / "private" / "queued.sqlite3"
+        with patch.object(AuditStore, "WRITE_QUEUE_SIZE", 1):
+            store = AuditStore(path)
+        first_started = threading.Event()
+        release = threading.Event()
+        original = store._run_direct
+
+        def delayed(callback, *args, **kwargs):
+            if not first_started.is_set():
+                first_started.set()
+                release.wait(timeout=2)
+            return original(callback, *args, **kwargs)
+
+        first_result = []
+        second_result = []
+        with patch.object(store, "_run_direct", side_effect=delayed):
+            first = threading.Thread(target=lambda: first_result.append(
+                store.record_request(self.record("first"))))
+            first.start()
+            self.assertTrue(first_started.wait(1))
+            second = threading.Thread(target=lambda: second_result.append(
+                store.record_request(self.record("second"))))
+            second.start()
+            deadline = time.monotonic() + 1
+            while store._write_queue.qsize() < 1 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            self.assertEqual(store._write_queue.qsize(), 1)
+            full = store.record_request(self.record("full"))
+            self.assertFalse(full["ok"])
+            closer = threading.Thread(target=store.close)
+            second_closer = threading.Thread(target=store.close)
+            closer.start()
+            second_closer.start()
+            release.set()
+            first.join(2)
+            second.join(2)
+            closer.join(2)
+            second_closer.join(2)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertFalse(closer.is_alive())
+        self.assertFalse(second_closer.is_alive())
+        self.assertTrue(first_result[0]["recorded"])
+        self.assertTrue(second_result[0]["recorded"])
+        health = store.storage()
+        self.assertTrue(health["write_queue_closed"])
+        self.assertGreaterEqual(health["queue_full_count"], 1)
+        after_close = store.record_request(self.record("closed"))
+        self.assertFalse(after_close["ok"])
+        self.assertGreaterEqual(store.storage()["queue_closed_count"], 1)
+
+        reopened = AuditStore(path)
+        try:
+            self.assertEqual(reopened.dashboard()["summary"]["requests"], 2)
+        finally:
+            reopened.close()
+
+
+    def test_writer_close_does_not_block_on_full_queue(self):
+        path = Path(self.temp.name) / "private" / "writer-close.sqlite3"
+        with patch.object(AuditStore, "WRITE_QUEUE_SIZE", 1):
+            store = AuditStore(path)
+        entered = threading.Event()
+        queue_full = threading.Event()
+        release = threading.Event()
+        close_returned = threading.Event()
+        original = store._run_direct
+        close_threads = []
+
+        def delayed(callback, *args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(queue_full.wait(2))
+                close_threads.append(threading.current_thread().name)
+                store.close()
+                close_returned.set()
+                self.assertTrue(release.wait(2))
+            return original(callback, *args, **kwargs)
+
+        first_result, second_result = [], []
+        first = threading.Thread(target=lambda: first_result.append(
+            store.record_request(self.record("writer-first"))))
+        second = threading.Thread(target=lambda: second_result.append(
+            store.record_request(self.record("writer-second"))))
+        try:
+            with patch.object(store, "_run_direct", side_effect=delayed):
+                first.start()
+                self.assertTrue(entered.wait(1))
+                second.start()
+                deadline = time.monotonic() + 1
+                while store._write_queue.qsize() < 1 and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                self.assertEqual(store._write_queue.qsize(), 1)
+                queue_full.set()
+                self.assertTrue(close_returned.wait(1))
+                release.set()
+            first.join(2)
+            second.join(2)
+        finally:
+            release.set()
+            first.join(2)
+            second.join(2)
+            store.close()
+
+        self.assertEqual(close_threads, ["audit-writer"])
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertTrue(first_result[0]["recorded"])
+        self.assertTrue(second_result[0]["recorded"])
+        reopened = AuditStore(path)
+        try:
+            self.assertEqual(reopened.dashboard()["summary"]["requests"], 2)
+        finally:
+            reopened.close()
+
+
+    def test_writer_close_races_empty_queue_stop_decision(self):
+        entered = threading.Event()
+        release_work = threading.Event()
+        join_entered = threading.Event()
+        release_join = threading.Event()
+        finish_done = threading.Event()
+        original_run_direct = self.store._run_direct
+        original_join_maintenance = self.store._join_maintenance
+        original_finish_close = self.store._finish_close
+        result = []
+
+        def delayed_run(callback, *args, **kwargs):
+            entered.set()
+            self.assertTrue(release_work.wait(2))
+            return original_run_direct(callback, *args, **kwargs)
+
+        def delayed_join():
+            join_entered.set()
+            self.assertTrue(release_join.wait(2))
+            original_join_maintenance()
+
+        def observed_finish():
+            original_finish_close()
+            finish_done.set()
+
+        writer = threading.Thread(target=lambda: result.append(
+            self.store.record_request(self.record("close-race"))))
+        closer = threading.Thread(target=self.store.close)
+        try:
+            with patch.object(self.store, "_run_direct", side_effect=delayed_run), \
+                    patch.object(self.store, "_join_maintenance", side_effect=delayed_join), \
+                    patch.object(self.store, "_finish_close", side_effect=observed_finish):
+                writer.start()
+                self.assertTrue(entered.wait(1))
+                closer.start()
+                self.assertTrue(join_entered.wait(1))
+                release_work.set()
+                self.assertTrue(finish_done.wait(2))
+                release_join.set()
+            writer.join(2)
+            closer.join(2)
+        finally:
+            release_work.set()
+            release_join.set()
+            writer.join(2)
+            closer.join(2)
+
+        self.assertFalse(writer.is_alive())
+        self.assertFalse(closer.is_alive())
+        self.assertTrue(result[0]["recorded"])
+        drainer = threading.Thread(target=self.store.drain, daemon=True)
+        drainer.start()
+        drainer.join(1)
+        drained = not drainer.is_alive()
+        empty = self.store._write_queue.empty()
+        if not drained:
+            while True:
+                try:
+                    self.store._write_queue.get_nowait()
+                except queue.Empty:
+                    break
+                else:
+                    self.store._write_queue.task_done()
+            drainer.join(1)
+        self.assertTrue(drained)
+        self.assertTrue(empty)
+    def test_cleanup_scheduler_runs_without_storage_write(self):
+        self.assertTrue(self.store.configure(max_bytes=0)["ok"])
+        cleaned = threading.Event()
+        threads = []
+        original = self.store._prune
+
+        def observed_prune(*args, **kwargs):
+            threads.append(threading.current_thread().name)
+            result = original(*args, **kwargs)
+            cleaned.set()
+            return result
+
+        with patch.object(self.store, "_prune", side_effect=observed_prune):
+            self.assertTrue(self.store.record_request(self.record())["recorded"])
+            self.assertTrue(cleaned.wait(2))
+            self.assertEqual(threads, ["audit-writer"])
+        self.store.drain()
+        self.assertEqual(self.store.storage()["logical_bytes"], 0)
+
+    def test_storage_is_read_only_and_preserves_diagnostics(self):
+        self.assertTrue(self.store.record_request(self.record())["recorded"])
+        with patch.object(self.store, "_run", side_effect=AssertionError("storage queued a write")), \
+                patch.object(self.store, "_prune", side_effect=AssertionError("storage pruned")):
+            status = self.store.storage()
+        self.assertGreater(status["logical_bytes"], 0)
+        self.assertFalse(status["pending_cleanup"])
+        self.assertIn("failure_count", status)
+        self.assertIn("write_queue_capacity", status)
+        self.assertEqual(status["write_queue_wait_timeout_seconds"], self.store.WRITE_WAIT_TIMEOUT_SECONDS)
+
     def test_logical_budget_and_retention_never_delete_aggregate(self):
         self.store.configure(max_bytes=0)
         self.store.record_request(self.record())
+        self.store._enqueue_cleanup(force=True, wait=True)
         self.assertIsNone(self.store.get_request("r1"))
         self.assertEqual(self.store.dashboard()["summary"]["requests"], 1)
         self.assertEqual(self.store.storage()["logical_bytes"], 0)
         self.store.configure(max_bytes=100000)
         self.store.record_request(self.record("old", started_at=time.time() - 31 * 86400))
         self.assertIsNone(self.store.get_request("old"))
+        self.store._enqueue_cleanup(force=True, wait=True)
         self.assertEqual(self.store.dashboard(90)["summary"]["requests"], 2)
         # Deduplication expires with request details rather than blocking IDs permanently.
         self.assertTrue(self.store.record_request(self.record("old"))["recorded"])
@@ -471,6 +1033,7 @@ class AuditStoreTests(unittest.TestCase):
         self.store.record_request(self.record(started_at=now, attempts=[{"stage": "send"}]))
         self.store.event("runtime", "test_event")
         with patch("app.audit_store.time.time", return_value=now + 31 * 86400):
+            self.store._enqueue_cleanup(force=True, wait=True)
             self.assertEqual(self.store.list_records()["items"], [])
             self.assertEqual(self.store.list_records("runtime")["items"], [])
             self.assertEqual(self.store.storage()["logical_bytes"], 0)
@@ -479,12 +1042,20 @@ class AuditStoreTests(unittest.TestCase):
             total = db.execute("SELECT payload FROM stats_totals WHERE dimension='global'").fetchone()[0]
             self.assertEqual(json.loads(total)["requests"], 1)
 
-    def test_failure_after_aggregate_rolls_back_entire_request(self):
+    def test_cleanup_failure_is_separate_from_record_transaction(self):
+        self.store._ensure_started()
+        self.store._maintenance_stop.set()
+        self.store._maintenance_thread.join()
+        self.assertTrue(self.store.configure(max_bytes=0)["ok"])
+        self.assertTrue(self.store.record_request(self.record())["recorded"])
         with patch.object(self.store, "_prune", side_effect=sqlite3.OperationalError("synthetic")):
-            self.assertFalse(self.store.record_request(self.record())["ok"])
-        self.assertEqual(self.store.dashboard()["summary"]["requests"], 0)
-        self.assertEqual(self.store.storage()["ingest_count"], 0)
-        self.assertIsNone(self.store.get_request("r1"))
+            cleanup = self.store._enqueue_cleanup(force=True, wait=True)
+        self.assertFalse(cleanup["ok"])
+        self.assertEqual(self.store.dashboard()["summary"]["requests"], 1)
+        self.assertEqual(self.store.storage()["ingest_count"], 1)
+        health = self.store.storage()
+        self.assertTrue(health["degraded"])
+        self.assertEqual(health["last_error"], "OperationalError")
 
     def test_configure_failure_does_not_publish_settings(self):
         original = self.store.max_bytes
@@ -524,12 +1095,13 @@ class AuditStoreTests(unittest.TestCase):
         self.store.record_request(self.record(attempts=[{"stage": "send"}] * 32))
         self.store.event("admin", "test", {"id": "evt"})
         before = self.assert_accounting()
+        self.store.max_bytes = 0
         prune = self.store._prune
         def fail_after_cleanup():
             prune(max_bytes=0)
             raise sqlite3.OperationalError("synthetic")
         with patch.object(self.store, "_prune", side_effect=fail_after_cleanup):
-            self.assertFalse(self.store.record_request(self.record("rollback"))["ok"])
+            self.assertFalse(self.store._enqueue_cleanup(force=True, wait=True)["ok"])
         self.assertEqual(self.assert_accounting(), before)
         self.store.close()
         self.store = AuditStore(self.path)
@@ -590,6 +1162,7 @@ class AuditStoreTests(unittest.TestCase):
         self.store = AuditStore(self.path, max_bytes=0)
         remaining = after[1] + after[2]
         for _ in range(count):
+            self.store._enqueue_cleanup(force=True, wait=True)
             health = self.store.storage()
             current = health["request_count"] + health["event_count"]
             self.assertLess(current, remaining)
@@ -627,6 +1200,7 @@ class AuditStoreTests(unittest.TestCase):
         self.assertEqual(self.store.list_records()["items"], [])
         self.assertIsNone(self.store.get_request(f"r{count - 1}"))
         for _ in range(count):
+            self.store._enqueue_cleanup(force=True, wait=True)
             health = self.store.storage()
             if not health["pending_cleanup"]:
                 break
@@ -642,6 +1216,7 @@ class AuditStoreTests(unittest.TestCase):
         budget = self.store.storage()["logical_bytes"]
         self.assertTrue(self.store.configure(max_bytes=budget)["ok"])
         self.assertTrue(self.store.record_request(self.record("r0100"))["ok"])
+        self.store._enqueue_cleanup(force=True, wait=True)
         first = self.store.storage()
         self.assertLess(first["request_count"], 99)
         self.assertLessEqual(first["logical_bytes"], budget)
@@ -684,6 +1259,7 @@ class AuditStoreTests(unittest.TestCase):
         self.assertLess(remaining, 20)
         self.assertLessEqual(20 - remaining, 3)
         self.assertEqual(self.store.max_bytes, 0)
+        self.store._enqueue_cleanup(force=True, wait=True)
         health = self.store.storage()
         self.assertFalse(health["pending_cleanup"])
         self.assertFalse(health["degraded"])
@@ -691,16 +1267,19 @@ class AuditStoreTests(unittest.TestCase):
         self.assertEqual(self.aggregate_snapshot(), aggregates)
 
     def test_sql_deadline_still_interrupts_and_rolls_back(self):
-        def expensive_cleanup():
+        def expensive_cleanup(*args, **kwargs):
             self.store._db.execute("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT SUM(x) FROM n").fetchone()
+        self.store._ensure_started()
+        self.store._maintenance_stop.set()
+        self.store._maintenance_thread.join()
         start = time.monotonic()
         with patch.object(self.store, "_prune", side_effect=expensive_cleanup):
-            self.assertFalse(self.store.record_request(self.record())["ok"])
+            self.assertFalse(self.store.configure(max_bytes=0)["ok"])
         self.assertLess(time.monotonic() - start, 1.5)
         self.assertEqual(self.assert_accounting(), (0, 0, 0, 0))
         self.assertEqual(self.store.dashboard()["summary"]["requests"], 0)
         health = self.store.storage()
-        self.assertEqual(health["dropped_records"], 1)
+        self.assertEqual(health["dropped_records"], 0)
         self.assertEqual(health["last_error"], "OperationalError")
         self.assertEqual(health["sql_deadline_ms"], 1000)
 
@@ -708,6 +1287,9 @@ class AuditStoreTests(unittest.TestCase):
         # Count VM progress callbacks as a deterministic small benchmark, while
         # preserving the real deadline callback. Wall times are diagnostic only.
         samples = []
+        self.store._ensure_started()
+        self.store._maintenance_stop.set()
+        self.store._join_maintenance()
         statements = []
         db = self.store._db
         class CountingConnection:
@@ -732,7 +1314,7 @@ class AuditStoreTests(unittest.TestCase):
                     fixture.execute(
                         "INSERT INTO requests(id,started_at,model,profile,credential,outcome,status_code,payload,logical_bytes) VALUES(?,?,?,?,?,?,?,?,?)",
                         (f"seed{index}", stamp, None, None, None, "success", 200, "{}", 256))
-                    fixture.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (
+                    fixture.execute("INSERT INTO events(id,started_at,kind,action,payload,logical_bytes) VALUES(?,?,?,?,?,?)", (
                         f"event{index}", stamp, "runtime", "test", "{}", 128))
                 fixture.commit()
             proxy.steps = 0
@@ -774,6 +1356,7 @@ class AuditStoreTests(unittest.TestCase):
         self.assertTrue(result["pending_cleanup"])
         for _ in range(remaining):
             start = time.monotonic()
+            self.store._enqueue_cleanup(force=True, wait=True)
             health = self.store.storage()
             durations.append(time.monotonic() - start)
             current = health["request_count"] + health["event_count"]
@@ -844,6 +1427,106 @@ class AuditStoreTests(unittest.TestCase):
         raw_count = reopened._db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
         self.assertEqual(accounting, raw_count)
 
+
+    def test_v5_database_backfills_persistent_archive_identity(self):
+        path = Path(self.temp.name) / "private" / "schema5.sqlite3"
+        old = time.time() - 10 * 86400
+        payload = json.dumps({"id": "legacy-request", "duration_ms": 10})
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL, detail_generation INTEGER NOT NULL, cleared_at REAL NOT NULL)")
+            db.execute("INSERT INTO state VALUES(1,0,0,0)")
+            db.execute("CREATE TABLE ingest (id TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at REAL NOT NULL)")
+            db.execute("CREATE TABLE requests (id TEXT PRIMARY KEY, started_at REAL NOT NULL, model TEXT, profile TEXT, credential TEXT, outcome TEXT, status_code INTEGER, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL)")
+            db.execute("CREATE TABLE events (id TEXT PRIMARY KEY, started_at REAL NOT NULL, kind TEXT NOT NULL, action TEXT, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL)")
+            db.execute("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?)",
+                       ("legacy-request", old, "m", "p", "c", "success", 200, payload, 256))
+            db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)",
+                       ("legacy-event", old, "runtime", "old", "{}", 128))
+            db.execute("PRAGMA user_version=5")
+            db.commit()
+        store = AuditStore(path)
+        try:
+            request_identity, event_identity = store._db.execute(
+                "SELECT audit_identity FROM requests UNION ALL SELECT audit_identity FROM events"
+            ).fetchall()
+            self.assertIsNotNone(request_identity[0])
+            self.assertIsNotNone(event_identity[0])
+            self.assertNotEqual(request_identity[0], event_identity[0])
+            self.assertEqual(store._db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            result = store.archive(7)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["archived_requests"], 1)
+            self.assertEqual(result["archived_events"], 1)
+            self.assertIsNone(store.get_request("legacy-request"))
+            self.assertEqual(store.list_records("runtime")["items"], [])
+        finally:
+            store.close()
+
+    def test_schema6_rowid_archive_claim_is_reset_without_deleting_details(self):
+        path = Path(self.temp.name) / "private" / "schema6.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL, detail_generation INTEGER NOT NULL, cleared_at REAL NOT NULL)")
+            db.execute("INSERT INTO state VALUES(1,0,0,0)")
+            db.execute("CREATE TABLE ingest (id TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at REAL NOT NULL)")
+            db.execute("CREATE TABLE requests (id TEXT PRIMARY KEY, started_at REAL NOT NULL, model TEXT, profile TEXT, credential TEXT, outcome TEXT, status_code INTEGER, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL, client_ip TEXT, duration_ms REAL, api_key TEXT)")
+            db.execute("CREATE TABLE events (id TEXT PRIMARY KEY, started_at REAL NOT NULL, kind TEXT NOT NULL, action TEXT, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL)")
+            db.execute("CREATE TABLE audit_row_identity (identity INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, source_rowid INTEGER NOT NULL, UNIQUE(kind,source_rowid))")
+            db.execute("CREATE TABLE audit_archive_jobs (id INTEGER PRIMARY KEY CHECK(id=1), claim TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, cutoff REAL NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL)")
+            db.execute("CREATE TABLE audit_archive_items (claim TEXT NOT NULL, kind TEXT NOT NULL, identity INTEGER NOT NULL, source_rowid INTEGER NOT NULL, PRIMARY KEY(claim,kind,identity))")
+            db.execute("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("schema6-request", time.time() - 10 * 86400, "m", "p", "c", "success", 200, "{}", 256, None, 10.0, None))
+            rowid = db.execute("SELECT rowid FROM requests WHERE id='schema6-request'").fetchone()[0]
+            db.execute("INSERT INTO audit_row_identity(kind,source_rowid) VALUES('request',?)", (rowid,))
+            identity = db.execute("SELECT identity FROM audit_row_identity").fetchone()[0]
+            db.execute("INSERT INTO audit_archive_jobs VALUES(1,'legacy-claim','audit-legacy.jsonl',0,'exported',?)", (time.time(),))
+            db.execute("INSERT INTO audit_archive_items VALUES('legacy-claim','request',?,?)", (identity, rowid))
+            db.execute("PRAGMA user_version=6")
+            db.commit()
+        store = AuditStore(path)
+        try:
+            self.assertIsNotNone(store.get_request("schema6-request"))
+            self.assertFalse(store.storage()["pending_archive"]["pending"])
+            self.assertIsNone(store._db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='audit_row_identity'").fetchone())
+            columns = {row[1] for row in store._db.execute("PRAGMA table_info(audit_archive_items)")}
+            self.assertNotIn("source_rowid", columns)
+            self.assertIsNotNone(store._db.execute(
+                "SELECT audit_identity FROM requests WHERE id='schema6-request'").fetchone()[0])
+        finally:
+            store.close()
+
+    def test_archive_identity_backfill_runs_only_for_missing_identity(self):
+        path = Path(self.temp.name) / "private" / "identity-migration.sqlite3"
+        store = AuditStore(path)
+        store.record_request(self.record("identity-seed"))
+        store.close()
+
+        original = AuditStore._backfill_archive_identity
+        calls = []
+
+        def counted(instance):
+            calls.append(1)
+            return original(instance)
+
+        with patch.object(AuditStore, "_backfill_archive_identity", counted):
+            reopened = AuditStore(path)
+            reopened.close()
+        self.assertEqual(calls, [])
+
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE requests SET audit_identity=NULL WHERE id='identity-seed'")
+            db.commit()
+        calls.clear()
+        with patch.object(AuditStore, "_backfill_archive_identity", counted):
+            repaired = AuditStore(path)
+            repaired.close()
+        self.assertEqual(calls, [1])
+
+        calls.clear()
+        with patch.object(AuditStore, "_backfill_archive_identity", counted):
+            reopened = AuditStore(path)
+            reopened.close()
+        self.assertEqual(calls, [])
     def test_attempts_are_stored_once_in_the_request_payload(self):
         attempts = [{"stage": "upstream_attempt", "profile": "p"}, {"stage": "upstream_http", "status_code": 200}]
         self.assertTrue(self.store.record_request(self.record(attempts=attempts))["recorded"])

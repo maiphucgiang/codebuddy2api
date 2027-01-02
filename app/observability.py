@@ -447,9 +447,12 @@ class AuditMiddleware:
                 pass  # Local counter still exposes stores without health support.
 
     async def drain(self):
-        """Await shielded submissions before the owner's normal store.close()."""
+        """Await shielded submissions and the store queue before shutdown."""
         while self._pending:
             await asyncio.gather(*tuple(self._pending), return_exceptions=True)
+        drain = getattr(self.store, "drain", None)
+        if drain is not None:
+            await asyncio.to_thread(drain)
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "lifespan":
@@ -549,7 +552,7 @@ class AuditMiddleware:
         if observation.parser_dropped:
             observation.record["attempts"] = observation.attempts + [{"stage": "observer", "code": "bounded_parse_skipped"}]
         # Shield one bounded store operation from client cancellation.
-        # No upstream replay and no promise of delivery after process exit.
+        # Accepted audit jobs are drained by AuditStore during shutdown.
         task = asyncio.create_task(asyncio.to_thread(self.store.record_request, observation.record))
         self._pending.add(task)
         task.add_done_callback(self._pending.discard)

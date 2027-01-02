@@ -885,7 +885,8 @@ class AdminApiTests(AdminApiBase):
 class StorageAdminTests(AdminApiBase):
     def test_storage_reports_sizes_and_archive_listing(self):
         self.audit.storage.return_value = {"db_bytes": 10, "wal_bytes": 0, "reclaimable_bytes": 4096,
-                                           "degraded": False}
+                                           "degraded": False,
+                                           "pending_archive": {"pending": True, "file": "audit-pending.jsonl", "state": "exported", "file_exists": True}}
         self.audit.path = self.root / "logs.sqlite3"
         (self.root / "archives").mkdir()
         (self.root / "archives" / "audit-20260101-000000-deadbeef.jsonl").write_text("{}\n")
@@ -894,6 +895,23 @@ class StorageAdminTests(AdminApiBase):
         data = response.json()
         self.assertEqual(data["reclaimable_bytes"], 4096)
         self.assertEqual(data["archives"], ["audit-20260101-000000-deadbeef.jsonl"])
+        self.assertEqual(data["pending_archive"]["file"], "audit-pending.jsonl")
+        self.assertEqual(data["pending_archive"]["state"], "exported")
+
+    def test_settings_and_storage_status_reads_do_not_mutate_audit(self):
+        self.audit.path = None
+        self.audit.configure.reset_mock()
+        self.audit.archive.reset_mock()
+        self.audit.clear.reset_mock()
+        self.audit.event.reset_mock()
+        self.assertEqual(self.client.get("/admin/settings", headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.get("/admin/storage", headers=self.headers).status_code, 200)
+        self.assertEqual(self.audit.storage.call_count, 2)
+        self.audit.configure.assert_not_called()
+        self.audit.archive.assert_not_called()
+
+        self.audit.clear.assert_not_called()
+        self.audit.event.assert_not_called()
 
     def test_storage_archive_validates_window_and_reports_result(self):
         self.audit.archive.return_value = {"ok": True, "archived_requests": 2,

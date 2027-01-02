@@ -418,6 +418,10 @@ export function Storage() {
   const d = resource.data;
   const reclaimable = number(d?.reclaimable_bytes);
   const archives = Array.isArray(d?.archives) ? d.archives : [];
+  const pendingArchive =
+    d && typeof d.pending_archive === "object" && d.pending_archive !== null
+      ? object(d.pending_archive)
+      : null;
   const backups = Array.isArray(d?.backups)
     ? d.backups.filter((item): item is RecordValue => typeof item === "object" && item !== null)
     : [];
@@ -484,7 +488,19 @@ export function Storage() {
                 </span>
               </div>
               <strong>{bytes(d.logical_bytes)}</strong>
-              <small>{d.pending_cleanup === true ? t("storage.pendingCleanup") : stateLabel}</small>
+              <small>
+                {d.pending_cleanup === true ? t("storage.pendingCleanup") : stateLabel}
+                {pendingArchive?.pending === true && (
+                  <>
+                    {" · "}
+                    {t("storage.pendingArchive", {
+                      file: text(pendingArchive.file),
+                      state: text(pendingArchive.state),
+                    })}
+                    {pendingArchive.file_exists !== true && ` · ${t("storage.archiveFileMissing")}`}
+                  </>
+                )}
+              </small>
             </article>
             <article className={s.kpiCard}>
               <div>

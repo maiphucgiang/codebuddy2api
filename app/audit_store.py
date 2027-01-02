@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
 from pathlib import Path
 import re
 import sqlite3
@@ -13,10 +14,10 @@ import stat
 import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 _CLEANUP_BATCH = 128
 _CLEANUP_SECONDS = 0.05
 METRICS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens",
@@ -201,25 +202,97 @@ def _secure_path(path: str | os.PathLike) -> Path:
     return path
 
 
+class _WriteQueueFull(RuntimeError):
+    """The bounded audit writer queue could not accept a job."""
+
+
+class _WriteQueueClosed(RuntimeError):
+    """The audit writer is closing or has already closed."""
+
+
+class _WriteJobTimeout(RuntimeError):
+    """The writer did not finish a job within the caller's wait budget."""
+
+
+class _ArchiveStepFailed(RuntimeError):
+    """The archive could not complete a queued database step."""
+
+
+class _WriteJob:
+    def __init__(self, callback, fallback, write, dropped, on_commit, *, maintenance=False,
+                 continue_cleanup=False):
+        self.callback = callback
+        self.fallback = fallback
+        self.write = write
+        self.dropped = dropped
+        self.on_commit = on_commit
+        self.maintenance = maintenance
+        self.continue_cleanup = continue_cleanup
+        self.done = threading.Event()
+        self.result = fallback
+        self._state_lock = threading.Lock()
+        self._started_at = None
+        self._cancelled = False
+
+    def claim(self):
+        with self._state_lock:
+            if self._cancelled:
+                return False
+            self._started_at = time.monotonic()
+            return True
+
+    def cancel_if_pending(self):
+        with self._state_lock:
+            if self._started_at is not None:
+                return False
+            self._cancelled = True
+            return True
+
+    @property
+    def started_at(self):
+        with self._state_lock:
+            return self._started_at
+
+
+_WRITE_STOP = object()
+
 class AuditStore:
-    # 一次瞬时写失败只让降级标记保持一天；终身计数仍如实上报，不随时间消失。
+    # A single writer owns the writable SQLite connection; reads use WAL snapshots.
     DEGRADED_WINDOW_SECONDS = 24 * 3600
     TRANSIENT_WINDOW_SECONDS = 3600
+    WRITE_QUEUE_SIZE = 256
+    WRITE_WAIT_TIMEOUT_SECONDS = 1.0
+    CLEANUP_INTERVAL_SECONDS = 1.0
 
     def __init__(self, path, max_bytes=256 * 1024 * 1024, retention_days=30,
                  preview_limit=1536 * 1024):
         self._validate(max_bytes, retention_days, preview_limit)
         self.max_bytes, self.retention_days, self.preview_limit = max_bytes, retention_days, preview_limit
-        self._lock = threading.Lock()
         self._archive_lock = threading.Lock()
         self._health_lock = threading.Lock()
+        self._epoch_lock = threading.Lock()
+        self._write_state_lock = threading.Lock()
+        self._close_finish_lock = threading.Lock()
+        self._close_done = threading.Event()
+        self._write_queue = queue.Queue(maxsize=self.WRITE_QUEUE_SIZE)
+        self._writer_thread = None
+        self._maintenance_thread = None
+        self._writer_started = False
+        self._closing = False
+        self._closed = False
+        self._stop_enqueued = False
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_job = None
+        self._maintenance_stop = threading.Event()
         self.failure_count = self.dropped_records = self.transient_count = 0
+        self.queue_full_count = self.queue_closed_count = 0
+        self.queue_timeout_count = 0
         self.failure_events: list[float] = []
         self.transient_events: list[float] = []
         self.last_failure_at: float | None = None
         self.last_error = None
-        self._closed = False
         self._epoch = 0
+        self._detail_generation = 0
         self.path = _secure_path(path)
         self._db = sqlite3.connect(str(self.path), timeout=0.25, check_same_thread=False,
                                    isolation_level=None)
@@ -231,15 +304,37 @@ class AuditStore:
             self._db.execute("BEGIN IMMEDIATE")
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             tables = self._db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION) or (version == 0 and tables):
+            if version not in (0, 1, 2, 3, 4, 5, 6, SCHEMA_VERSION) or (version == 0 and tables):
                 raise ValueError("unsupported audit schema")
             self._db.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL, detail_generation INTEGER NOT NULL, cleared_at REAL NOT NULL)")
             self._db.execute("INSERT OR IGNORE INTO state VALUES(1,0,0,0)")
             self._db.execute("CREATE TABLE IF NOT EXISTS ingest (id TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at REAL NOT NULL)")
-            self._db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, started_at REAL NOT NULL, model TEXT, profile TEXT, credential TEXT, outcome TEXT, status_code INTEGER, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL)")
+            self._db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, started_at REAL NOT NULL, model TEXT, profile TEXT, credential TEXT, outcome TEXT, status_code INTEGER, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL, audit_identity INTEGER)")
             self._db.execute("CREATE INDEX IF NOT EXISTS requests_time ON requests(started_at,id)")
-            self._db.execute("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, started_at REAL NOT NULL, kind TEXT NOT NULL, action TEXT, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL)")
+            self._db.execute("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, started_at REAL NOT NULL, kind TEXT NOT NULL, action TEXT, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL, audit_identity INTEGER)")
             self._db.execute("CREATE INDEX IF NOT EXISTS events_time ON events(started_at,id)")
+            self._db.execute("""CREATE TABLE IF NOT EXISTS audit_detail_identity (
+                identity INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                detail_id TEXT NOT NULL,
+                UNIQUE(kind, detail_id)
+            )""")
+            self._db.execute("""CREATE TABLE IF NOT EXISTS audit_archive_jobs (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                claim TEXT NOT NULL UNIQUE,
+                filename TEXT NOT NULL,
+                cutoff REAL NOT NULL,
+                state TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )""")
+            self._db.execute("""CREATE TABLE IF NOT EXISTS audit_archive_items (
+                claim TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                identity INTEGER NOT NULL,
+                PRIMARY KEY(claim, kind, identity)
+            )""")
+            self._db.execute("CREATE INDEX IF NOT EXISTS audit_archive_items_lookup ON audit_archive_items(kind, identity)")
+            self._migrate_archive_identity(version)
             self._init_accounting()
             self._migrate_attempts()
             for table in ("stats_hourly", "stats_daily", "stats_totals"):
@@ -249,12 +344,132 @@ class AuditStore:
             self._migrate_duration()
             self._migrate_api_key()
             self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            self._epoch = self._db.execute("SELECT epoch FROM state").fetchone()[0]
+            state = self._db.execute("SELECT epoch,detail_generation FROM state").fetchone()
+            self._publish_state(state["epoch"], state["detail_generation"])
             self._db.execute("COMMIT")
         except Exception:
             self._db.close()
             raise
+        self._maintenance_started = False
 
+    def _backfill_archive_identity(self):
+        for table, kind in (("requests", "request"), ("events", "event")):
+            for row in self._db.execute(f"SELECT id FROM {table} WHERE audit_identity IS NULL").fetchall():
+                self._db.execute(
+                    "INSERT OR IGNORE INTO audit_detail_identity(kind,detail_id) VALUES(?,?)",
+                    (kind, row[0]))
+                identity = self._db.execute(
+                    "SELECT identity FROM audit_detail_identity WHERE kind=? AND detail_id=?",
+                    (kind, row[0])).fetchone()[0]
+                self._db.execute(
+                    f"UPDATE {table} SET audit_identity=? WHERE id=? AND audit_identity IS NULL",
+                    (identity, row[0]))
+
+    def _migrate_archive_identity(self, version):
+        for table in ("requests", "events"):
+            columns = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "audit_identity" not in columns:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN audit_identity INTEGER")
+
+        old_mapping = self._db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_row_identity'"
+        ).fetchone() is not None
+        item_columns = {row[1] for row in self._db.execute(
+            "PRAGMA table_info(audit_archive_items)"
+        ).fetchall()}
+        legacy_items = "source_rowid" in item_columns
+        legacy_identity_max = 0
+        if old_mapping:
+            legacy_identity_max = self._db.execute(
+                "SELECT COALESCE(MAX(identity),0) FROM audit_row_identity"
+            ).fetchone()[0]
+        if legacy_items:
+            legacy_identity_max = max(legacy_identity_max, self._db.execute(
+                "SELECT COALESCE(MAX(identity),0) FROM audit_archive_items"
+            ).fetchone()[0])
+        if old_mapping or legacy_items:
+            # Schema 6 claims were tied to rowids and cannot be trusted after VACUUM.
+            self._db.execute("DROP TRIGGER IF EXISTS audit_requests_identity_insert")
+            self._db.execute("DROP TRIGGER IF EXISTS audit_requests_identity_delete")
+            self._db.execute("DROP TRIGGER IF EXISTS audit_events_identity_insert")
+            self._db.execute("DROP TRIGGER IF EXISTS audit_events_identity_delete")
+            self._db.execute("DELETE FROM audit_archive_items")
+            self._db.execute("DELETE FROM audit_archive_jobs")
+            if legacy_items:
+                self._db.execute("DROP TABLE audit_archive_items")
+                self._db.execute("""CREATE TABLE audit_archive_items (
+                    claim TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    identity INTEGER NOT NULL,
+                    PRIMARY KEY(claim, kind, identity)
+                )""")
+            if old_mapping:
+                self._db.execute("DROP TABLE audit_row_identity")
+            if legacy_identity_max:
+                self._db.execute(
+                    "INSERT INTO audit_detail_identity(identity,kind,detail_id) VALUES(?,?,?)",
+                    (legacy_identity_max, "migration", uuid.uuid4().hex))
+                self._db.execute(
+                    "DELETE FROM audit_detail_identity WHERE identity=?", (legacy_identity_max,))
+
+        self._db.execute("""CREATE TABLE IF NOT EXISTS audit_identity_migration (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            completed_at REAL NOT NULL
+        )""")
+        marker = self._db.execute(
+            "SELECT 1 FROM audit_identity_migration WHERE id=1"
+        ).fetchone()
+        missing_identity = any(
+            self._db.execute(f"SELECT 1 FROM {table} WHERE audit_identity IS NULL LIMIT 1").fetchone()
+            for table in ("requests", "events")
+        )
+        if version < SCHEMA_VERSION or marker is None or missing_identity or old_mapping or legacy_items:
+            self._backfill_archive_identity()
+            self._db.execute(
+                "INSERT OR REPLACE INTO audit_identity_migration(id,completed_at) VALUES(1,?)",
+                (time.time(),))
+
+        self._db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS requests_audit_identity "
+            "ON requests(audit_identity)")
+        self._db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS events_audit_identity "
+            "ON events(audit_identity)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS audit_archive_items_lookup ON audit_archive_items(kind, identity)")
+        self._db.execute("""CREATE TRIGGER IF NOT EXISTS audit_requests_archive_identity_insert
+            AFTER INSERT ON requests
+            WHEN NEW.audit_identity IS NULL
+            BEGIN
+                INSERT INTO audit_detail_identity(kind,detail_id) VALUES('request', NEW.id);
+                UPDATE requests SET audit_identity=(
+                    SELECT identity FROM audit_detail_identity
+                    WHERE kind='request' AND detail_id=NEW.id
+                ) WHERE id=NEW.id AND audit_identity IS NULL;
+            END""")
+        self._db.execute("""CREATE TRIGGER IF NOT EXISTS audit_requests_archive_identity_delete
+            AFTER DELETE ON requests
+            WHEN OLD.audit_identity IS NOT NULL
+            BEGIN
+                DELETE FROM audit_detail_identity
+                WHERE identity=OLD.audit_identity AND kind='request' AND detail_id=OLD.id;
+            END""")
+        self._db.execute("""CREATE TRIGGER IF NOT EXISTS audit_events_archive_identity_insert
+            AFTER INSERT ON events
+            WHEN NEW.audit_identity IS NULL
+            BEGIN
+                INSERT INTO audit_detail_identity(kind,detail_id) VALUES('event', NEW.id);
+                UPDATE events SET audit_identity=(
+                    SELECT identity FROM audit_detail_identity
+                    WHERE kind='event' AND detail_id=NEW.id
+                ) WHERE id=NEW.id AND audit_identity IS NULL;
+            END""")
+        self._db.execute("""CREATE TRIGGER IF NOT EXISTS audit_events_archive_identity_delete
+            AFTER DELETE ON events
+            WHEN OLD.audit_identity IS NOT NULL
+            BEGIN
+                DELETE FROM audit_detail_identity
+                WHERE identity=OLD.audit_identity AND kind='event' AND detail_id=OLD.id;
+            END""")
     def _migrate_ingest_time(self):
         # Backfill dedup timestamps so retention can expire them alongside request details.
         columns = [row[1] for row in self._db.execute("PRAGMA table_info(ingest)").fetchall()]
@@ -333,9 +548,88 @@ class AuditStore:
         if isinstance(preview_limit, bool) or not isinstance(preview_limit, int) or not 0 <= preview_limit <= 4 * 1024 * 1024:
             raise ValueError("invalid preview_limit")
 
+
+    def _on_writer_thread(self):
+        return self._writer_thread is not None and threading.current_thread() is self._writer_thread
+
+    @staticmethod
+    def _thread_started(thread):
+        return thread is not None and isinstance(getattr(thread, "ident", None), int)
+
+    def _writer_alive(self):
+        thread = self._writer_thread
+        if not self._writer_started or thread is None:
+            return False
+        return thread.is_alive()
+
+    def _join_maintenance(self):
+        thread = self._maintenance_thread
+        if not self._maintenance_started or thread is None:
+            return
+        if threading.current_thread() is thread:
+            return
+        thread.join()
+
+    def _join_writer(self):
+        thread = self._writer_thread
+        if not self._writer_started or thread is None:
+            return
+        if threading.current_thread() is thread:
+            return
+        thread.join()
+
+    def _request_writer_stop(self):
+        with self._write_state_lock:
+            if self._closed or self._stop_enqueued:
+                return
+            self._stop_enqueued = True
+            try:
+                self._write_queue.put_nowait(_WRITE_STOP)
+            except queue.Full:
+                pass
+
+    def _ensure_started(self):
+        error = None
+        stop_writer = False
+        with self._write_state_lock:
+            if self._closed or self._closing:
+                return False
+            if self._writer_started:
+                return True
+            try:
+                self._writer_thread = threading.Thread(target=self._writer_loop, name="audit-writer", daemon=True)
+                self._maintenance_thread = threading.Thread(target=self._maintenance_loop,
+                                                            name="audit-maintenance", daemon=True)
+                assert self._writer_thread is not None
+                assert self._maintenance_thread is not None
+                self._writer_thread.start()
+                self._writer_started = self._thread_started(self._writer_thread)
+                self._maintenance_thread.start()
+                self._maintenance_started = self._thread_started(self._maintenance_thread)
+            except BaseException as exc:
+                self._closing = True
+                self._maintenance_stop.set()
+                stop_writer = self._writer_started and self._thread_started(self._writer_thread)
+                error = exc
+        if error is not None:
+            if stop_writer:
+                self._request_writer_stop()
+                self._join_writer()
+            else:
+                self._finish_close()
+            raise error
+        return True
+
+    def _state_value(self):
+        with self._epoch_lock:
+            return self._epoch, self._detail_generation
+
+    def _publish_state(self, epoch, detail_generation):
+        with self._epoch_lock:
+            self._epoch = max(self._epoch, epoch)
+            self._detail_generation = max(self._detail_generation, detail_generation)
+            return {"epoch": self._epoch, "detail_generation": self._detail_generation}
     def _fault(self, exc, dropped=False):
-        # Lock contention is expected under load and never latches the degraded
-        # banner; only real storage errors do. Lifetime counters stay honest.
         with self._health_lock:
             self.failure_count += 1
             self.dropped_records += int(dropped)
@@ -344,12 +638,16 @@ class AuditStore:
                 self.transient_count += 1
                 self.transient_events.append(time.monotonic())
                 return
-            # Exception messages may include SQL or user data; retain only type.
             self.failure_events.append(time.monotonic())
+            if isinstance(exc, _WriteQueueFull):
+                self.queue_full_count += 1
+            elif isinstance(exc, _WriteQueueClosed):
+                self.queue_closed_count += 1
+            elif isinstance(exc, _WriteJobTimeout):
+                self.queue_timeout_count += 1
             self.last_error = type(exc).__name__
 
     def _recent_failures(self):
-        # 只统计降级窗口内的失败，瞬时抖动过后横幅自动消失；计数不丢历史。
         with self._health_lock:
             deadline = time.monotonic() - self.DEGRADED_WINDOW_SECONDS
             while self.failure_events and self.failure_events[0] <= deadline:
@@ -357,7 +655,6 @@ class AuditStore:
             return len(self.failure_events)
 
     def _recent_transients(self):
-        # Contention is reported for a shorter window; it is visibility, not alarm.
         with self._health_lock:
             deadline = time.monotonic() - self.TRANSIENT_WINDOW_SECONDS
             while self.transient_events and self.transient_events[0] <= deadline:
@@ -367,10 +664,7 @@ class AuditStore:
     def note_failure(self, code="ObservationError"):
         self._fault(RuntimeError(), dropped=True)
 
-    def _run(self, callback, fallback=None, write=False, dropped=False, on_commit=None):
-        if not self._lock.acquire(timeout=0.25):
-            self._fault(TimeoutError(), dropped=dropped)
-            return fallback
+    def _run_direct(self, callback, fallback=None, write=False, dropped=False, on_commit=None):
         try:
             if self._closed:
                 raise RuntimeError("closed")
@@ -387,7 +681,10 @@ class AuditStore:
             return result
         except Exception as exc:
             if not self._closed:
-                self._db.set_progress_handler(None, 0)
+                try:
+                    self._db.set_progress_handler(None, 0)
+                except sqlite3.Error:
+                    pass
                 try:
                     if self._db.in_transaction:
                         self._db.execute("ROLLBACK")
@@ -397,22 +694,209 @@ class AuditStore:
             return fallback
         finally:
             if not self._closed:
-                self._db.set_progress_handler(None, 0)
-            self._lock.release()
+                try:
+                    self._db.set_progress_handler(None, 0)
+                except sqlite3.Error:
+                    pass
+
+    def _submit(self, job):
+        if not self._ensure_started():
+            self._fault(_WriteQueueClosed(), dropped=job.dropped)
+            return job.fallback
+        with self._write_state_lock:
+            if self._closing or self._closed:
+                self._fault(_WriteQueueClosed(), dropped=job.dropped)
+                return job.fallback
+            try:
+                self._write_queue.put_nowait(job)
+            except queue.Full:
+                self._fault(_WriteQueueFull(), dropped=job.dropped)
+                return job.fallback
+        if job.done.wait(self.WRITE_WAIT_TIMEOUT_SECONDS):
+            return job.result
+        if job.cancel_if_pending():
+            self._fault(_WriteJobTimeout(), dropped=job.dropped)
+            return job.fallback
+        while not job.done.wait(0.5):
+            if not self._writer_alive():
+                self._fault(RuntimeError("writer stopped"), dropped=job.dropped)
+                return job.fallback
+        return job.result
+
+    def _writer_loop(self):
+        while True:
+            job = self._write_queue.get()
+            followup_cleanup = False
+            stop = job is _WRITE_STOP
+            try:
+                if stop:
+                    self._finish_close()
+                    return
+                if job.claim():
+                    job.result = self._run_direct(job.callback, job.fallback, job.write,
+                                                  job.dropped, job.on_commit)
+                else:
+                    job.result = job.fallback
+                if job.maintenance:
+                    followup_cleanup = (job.continue_cleanup and isinstance(job.result, dict)
+                                        and job.result.get("pending_cleanup")
+                                        and not job.result.get("cleanup_deferred"))
+                    self._finish_cleanup(job)
+            except BaseException as exc:
+                job.result = job.fallback
+                self._fault(exc, dropped=job.dropped)
+                if job.maintenance:
+                    self._finish_cleanup(job)
+            finally:
+                self._write_queue.task_done()
+                if not stop:
+                    job.done.set()
+                if followup_cleanup:
+                    self._enqueue_cleanup_followup()
+                with self._write_state_lock:
+                    should_finish = not stop and self._closing and self._write_queue.empty()
+                    if should_finish:
+                        self._stop_enqueued = True
+                if should_finish:
+                    self._finish_close()
+                del job
+            if should_finish:
+                return
+
+    def _finish_close(self):
+        with self._close_finish_lock:
+            with self._write_state_lock:
+                if self._closed:
+                    self._close_done.set()
+                    return
+            try:
+                try:
+                    self._db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except Exception as exc:
+                    self._fault(exc)
+                try:
+                    self._db.close()
+                except Exception as exc:
+                    self._fault(exc)
+            finally:
+                with self._write_state_lock:
+                    self._closed = True
+                self._close_done.set()
+
+    def _cleanup_needed(self):
+        def pending(db):
+            if db.execute("SELECT 1 FROM audit_archive_jobs WHERE id=1").fetchone():
+                return False
+            return self._cleanup_pending(db=db)
+        return bool(self._read_run(pending, False))
+
+    def _cleanup_write(self, db):
+        if db.execute("SELECT 1 FROM audit_archive_jobs WHERE id=1").fetchone():
+            return {"ok": True, "pending_cleanup": True, "cleanup_deferred": True}
+        if not self._archive_lock.acquire(blocking=False):
+            return {"ok": True, "pending_cleanup": True, "cleanup_deferred": True}
+        try:
+            if not self._cleanup_pending(db=db):
+                return {"ok": True, "pending_cleanup": False}
+            self._prune()
+            return {"ok": True, "pending_cleanup": self._cleanup_pending(db=db)}
+        finally:
+            self._archive_lock.release()
+
+    def _finish_cleanup(self, job):
+        with self._cleanup_lock:
+            if self._cleanup_job is job:
+                self._cleanup_job = None
+
+    def _enqueue_cleanup_followup(self):
+        with self._cleanup_lock:
+            if self._cleanup_job is not None:
+                return
+            job = _WriteJob(self._cleanup_write, {"ok": False}, True, False, None,
+                            maintenance=True, continue_cleanup=True)
+            with self._write_state_lock:
+                if self._closing or self._closed:
+                    return
+                try:
+                    self._write_queue.put_nowait(job)
+                except queue.Full:
+                    return
+                self._cleanup_job = job
+
+    def _enqueue_cleanup(self, *, force=False, wait=False):
+        if not self._on_writer_thread() and not self._ensure_started():
+            return None
+        if self._on_writer_thread():
+            if wait:
+                return self._run_direct(self._cleanup_write, {"ok": False}, write=True)
+            self._enqueue_cleanup_followup()
+            return None
+        with self._cleanup_lock:
+            job = self._cleanup_job
+            if job is None:
+                if not force and not self._cleanup_needed():
+                    return None
+                job = _WriteJob(self._cleanup_write, {"ok": False}, True, False, None,
+                                maintenance=True, continue_cleanup=not wait)
+                with self._write_state_lock:
+                    if self._closing or self._closed:
+                        return None
+                    try:
+                        self._write_queue.put_nowait(job)
+                    except queue.Full:
+                        return None
+                    self._cleanup_job = job
+        if wait:
+            while not job.done.wait(0.5):
+                if not self._writer_alive():
+                    return {"ok": False}
+            return job.result
+        return None
+
+    def _maintenance_loop(self):
+        while not self._maintenance_stop.wait(self.CLEANUP_INTERVAL_SECONDS):
+            try:
+                if self._cleanup_needed():
+                    self._enqueue_cleanup(force=True)
+            except Exception as exc:
+                self._fault(exc)
+
+    def _run(self, callback, fallback=None, write=False, dropped=False, on_commit=None,
+             *, maintenance=False):
+        if self._on_writer_thread():
+            return self._run_direct(callback, fallback, write, dropped, on_commit)
+        job = _WriteJob(callback, fallback, write, dropped, on_commit, maintenance=maintenance)
+        return self._submit(job)
+
+    def drain(self):
+        """Wait for all accepted writer jobs without closing the store."""
+        if not self._on_writer_thread():
+            self._write_queue.join()
 
     def _read_run(self, callback, fallback=None):
         """Each read takes a fresh read-only WAL snapshot: dashboards and log
         listings never queue behind write transactions or each other."""
         conn = self._open_read()
         if conn is None:
+            with self._write_state_lock:
+                if not self._writer_started and not self._closing:
+                    return self._run_direct(callback, fallback)
             return self._run(callback, fallback)
         try:
             if self._closed:
                 raise RuntimeError("closed")
             deadline = time.monotonic() + 5
             conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-            return callback(conn)
+            conn.execute("BEGIN")
+            result = callback(conn)
+            conn.execute("COMMIT")
+            return result
         except Exception as exc:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             self._fault(exc)
             return fallback
         finally:
@@ -428,9 +912,9 @@ class AuditStore:
     def ticket(self):
         def fetch(db):
             row = db.execute("SELECT epoch,detail_generation FROM state").fetchone()
-            self._epoch = row["epoch"]
-            return dict(row)
-        return self._read_run(fetch, {"epoch": self._epoch, "detail_generation": -1})
+            return self._publish_state(row["epoch"], row["detail_generation"])
+        epoch, detail_generation = self._state_value()
+        return self._read_run(fetch, {"epoch": epoch, "detail_generation": detail_generation})
 
     @staticmethod
     def _empty_stats():
@@ -490,7 +974,7 @@ class AuditStore:
         result["model"] = result["public_model"]
         result["id"] = safe_label(source.get("id", source.get("event_id"))) or uuid.uuid4().hex
         result["event_id"] = result["id"]
-        result["epoch"] = source.get("epoch", self._epoch)
+        result["epoch"] = source.get("epoch", self._state_value()[0])
         result["started_at"] = number(source.get("started_at"))
         if result["started_at"] is None:
             result["started_at"] = time.time()
@@ -519,6 +1003,9 @@ class AuditStore:
         return result
 
     def record_request(self, record):
+        if isinstance(record, dict):
+            record = record.copy()
+
         def commit(db):
             data = self._sanitize_record(record)
             state = db.execute("SELECT * FROM state").fetchone()
@@ -537,20 +1024,26 @@ class AuditStore:
                     (data["id"], data["started_at"], data["model"], data["profile"], data["credential"],
                      data["outcome"], data["status_code"], payload,
                      len(payload.encode()) + 256, data["client_ip"], data["duration_ms"], data["api_key"]))
-            self._prune()
             return {"ok": True, "recorded": True, "details": bool(keep and db.execute("SELECT 1 FROM requests WHERE id=?", (data["id"],)).fetchone())}
         return self._run(commit, {"ok": False, "recorded": False, "reason": "storage_failure"}, write=True, dropped=True)
 
     def _oldest(self, cutoff=None):
         # Each branch walks its time index, never sorts/scans the full union.
         rows = []
-        for table in ("requests", "events"):
-            where, params = (" WHERE started_at<?", (cutoff,)) if cutoff is not None else ("", ())
+        for table, kind in (("requests", "request"), ("events", "event")):
+            clauses, params = ["1=1"], []
+            if cutoff is not None:
+                clauses.append("detail.started_at<?")
+                params.append(cutoff)
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM audit_archive_items item "
+                "WHERE item.kind=? AND item.identity=detail.audit_identity)")
+            params.append(kind)
             rows.extend((row[0], row[1], table, row[2]) for row in self._db.execute(
-                f"SELECT started_at,id,logical_bytes FROM {table}{where} ORDER BY started_at,id LIMIT ?",
+                f"SELECT detail.started_at,detail.id,detail.logical_bytes FROM {table} detail "
+                f"WHERE {' AND '.join(clauses)} ORDER BY detail.started_at,detail.id LIMIT ?",
                 (*params, _CLEANUP_BATCH)))
         return sorted(rows)[:_CLEANUP_BATCH]
-
     def _cleanup_deadline(self):
         # Reserve time for the rest of the transaction/commit. The SQL progress
         # handler remains the final 1s guard, including a single slow statement.
@@ -577,7 +1070,7 @@ class AuditStore:
         accounting = db.execute("SELECT logical_bytes,cleanup_target FROM detail_accounting WHERE id=1").fetchone()
         ingest_expired = db.execute(
             "SELECT 1 FROM ingest WHERE created_at<? LIMIT 1", (cutoff,)).fetchone()
-        return (accounting[0] > budget or accounting[1] is not None or ingest_expired or any(
+        return bool(accounting[0] > budget or accounting[1] is not None or ingest_expired or any(
             db.execute(f"SELECT 1 FROM {table} WHERE started_at<? LIMIT 1", (cutoff,)).fetchone()
             for table in ("requests", "events")))
 
@@ -610,6 +1103,9 @@ class AuditStore:
         if kind not in ("runtime", "admin", "credit"):
             raise ValueError("invalid event kind")
         started_at = time.time()
+        if isinstance(details, dict):
+            details = details.copy()
+
         def commit(db):
             source = details if isinstance(details, dict) else {}
             state = db.execute("SELECT * FROM state").fetchone()
@@ -630,8 +1126,7 @@ class AuditStore:
                     "started_at": started_at,
                     "details": clean}
             payload = json.dumps(data)
-            db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (event_id, data["started_at"], kind, data["action"], payload, len(payload.encode()) + 128))
-            self._prune()
+            db.execute("INSERT INTO events(id,started_at,kind,action,payload,logical_bytes) VALUES(?,?,?,?,?,?)", (event_id, data["started_at"], kind, data["action"], payload, len(payload.encode()) + 128))
             return {"ok": True, "recorded": True, "id": event_id}
         return self._run(commit, {"ok": False, "recorded": False}, write=True, dropped=True)
 
@@ -848,20 +1343,31 @@ class AuditStore:
         return self._read_run(fetch, [])
 
     def storage(self):
-        # Opening the storage/dashboard page keeps incremental cleanup moving
-        # with the same bounded write slice; heavy scans stay read-only.
-        self._run(lambda db: self._prune(), write=True)
-
         def fetch(db):
-            self._epoch = db.execute("SELECT epoch FROM state").fetchone()[0]
+            state = db.execute("SELECT epoch,detail_generation FROM state").fetchone()
+            self._publish_state(state["epoch"], state["detail_generation"])
             page_size = db.execute("PRAGMA page_size").fetchone()[0]
             freelist = db.execute("PRAGMA freelist_count").fetchone()[0]
+            archive_job = db.execute(
+                "SELECT filename,state,created_at FROM audit_archive_jobs WHERE id=1"
+            ).fetchone()
             return {**dict(db.execute("SELECT logical_bytes,request_count,event_count,ingest_count FROM detail_accounting WHERE id=1").fetchone()),
                     "pending_cleanup": self._cleanup_pending(db=db),
+                    "pending_archive": self._archive_status(archive_job),
                     "page_count": db.execute("PRAGMA page_count").fetchone()[0],
-                    "freelist_pages": freelist, "reclaimable_bytes": freelist * page_size}
+                    "freelist_pages": freelist, "reclaimable_bytes": freelist * page_size,
+                    "epoch": state["epoch"], "detail_generation": state["detail_generation"]}
         result = self._read_run(fetch, {"logical_bytes": None, "pending_cleanup": None,
-                                        "reclaimable_bytes": None})
+                                        "pending_archive": {"pending": False, "file": None, "state": None,
+                                                            "created_at": None, "file_exists": False},
+                                        "reclaimable_bytes": None, "epoch": self._state_value()[0],
+                                        "detail_generation": self._state_value()[1]})
+        if not isinstance(result, dict):
+            result = {"logical_bytes": None, "pending_cleanup": None,
+                      "pending_archive": {"pending": False, "file": None, "state": None,
+                                          "created_at": None, "file_exists": False},
+                      "reclaimable_bytes": None, "epoch": self._state_value()[0],
+                      "detail_generation": self._state_value()[1]}
         sizes = {}
         for key, suffix in (("db_bytes", ""), ("wal_bytes", "-wal"), ("shm_bytes", "-shm")):
             try:
@@ -872,33 +1378,113 @@ class AuditStore:
                 self._fault(exc)
                 sizes[key] = None
         recent = self._recent_failures()
+        transient = self._recent_transients()
+        with self._health_lock:
+            failure_count = self.failure_count
+            dropped_records = self.dropped_records
+            transient_count = self.transient_count
+            queue_full_count = self.queue_full_count
+            queue_closed_count = self.queue_closed_count
+            queue_timeout_count = self.queue_timeout_count
+            last_error = self.last_error
+            last_failure_at = self.last_failure_at
         return {**result, **sizes, "max_bytes": self.max_bytes, "retention_days": self.retention_days,
-                "preview_limit": self.preview_limit, "schema_version": SCHEMA_VERSION, "epoch": self._epoch,
-                "degraded": bool(recent), "recent_failures": recent, "failure_count": self.failure_count,
-                "transient_contention": self._recent_transients(), "transient_count": self.transient_count,
-                "dropped_records": self.dropped_records, "last_error": self.last_error,
-                "last_failure_at": self.last_failure_at,
-                "closed": self._closed, "budget_scope": "details_logical_bytes",
-                "fault_counter_scope": "process_lifetime", "automatic_vacuum": False,
-                "lock_timeout_ms": 250, "sql_deadline_ms": 1000}
+                "preview_limit": self.preview_limit, "schema_version": SCHEMA_VERSION,
+                "epoch": result.get("epoch", self._state_value()[0]), "degraded": bool(recent),
+                "recent_failures": recent, "failure_count": failure_count,
+                "transient_contention": transient, "transient_count": transient_count,
+                "dropped_records": dropped_records, "last_error": last_error,
+                "last_failure_at": last_failure_at, "closed": self._closed,
+                "budget_scope": "details_logical_bytes", "fault_counter_scope": "process_lifetime",
+                "automatic_vacuum": False, "lock_timeout_ms": 250, "sql_deadline_ms": 1000,
+                "write_queue_wait_timeout_seconds": self.WRITE_WAIT_TIMEOUT_SECONDS,
+                "write_queue_size": self._write_queue.qsize(),
+                "write_queue_capacity": self.WRITE_QUEUE_SIZE,
+                "write_queue_closed": self._closing or self._closed,
+                "queue_full_count": queue_full_count, "queue_closed_count": queue_closed_count,
+                "queue_timeout_count": queue_timeout_count,
+                "cleanup_interval_seconds": self.CLEANUP_INTERVAL_SECONDS}
 
     def clear(self, scope="details"):
         if scope not in ("details", "all"):
             raise ValueError("invalid clear scope")
-        def commit(db):
-            for table in ("requests", "events"):
-                db.execute(f"DELETE FROM {table}")
-            db.execute("UPDATE detail_accounting SET cleanup_target=NULL WHERE id=1")
-            db.execute("UPDATE state SET detail_generation=detail_generation+1,cleared_at=? WHERE id=1", (time.time(),))
-            if scope == "all":
-                for table in ("stats_hourly", "stats_daily", "stats_totals", "ingest"):
+        if not self._archive_lock.acquire(timeout=0.25):
+            self._fault(TimeoutError())
+            return {"ok": False, "scope": scope}
+        try:
+            def commit(db):
+                if db.execute("SELECT 1 FROM audit_archive_jobs WHERE id=1").fetchone():
+                    return {"ok": False, "scope": scope}
+                for table in ("requests", "events"):
                     db.execute(f"DELETE FROM {table}")
-                db.execute("UPDATE state SET epoch=epoch+1 WHERE id=1")
-            epoch = db.execute("SELECT epoch FROM state").fetchone()[0]
-            return {"ok": True, "scope": scope, "epoch": epoch, "aggregates_preserved": scope == "details"}
-        return self._run(commit, {"ok": False, "scope": scope}, write=True,
-                         on_commit=lambda result: setattr(self, "_epoch", result["epoch"]))
+                db.execute("UPDATE detail_accounting SET cleanup_target=NULL WHERE id=1")
+                db.execute("UPDATE state SET detail_generation=detail_generation+1,cleared_at=? WHERE id=1", (time.time(),))
+                if scope == "all":
+                    for table in ("stats_hourly", "stats_daily", "stats_totals", "ingest"):
+                        db.execute(f"DELETE FROM {table}")
+                    db.execute("UPDATE state SET epoch=epoch+1 WHERE id=1")
+                state = db.execute("SELECT epoch,detail_generation FROM state").fetchone()
+                return {"ok": True, "scope": scope, "epoch": state["epoch"],
+                        "detail_generation": state["detail_generation"],
+                        "aggregates_preserved": scope == "details"}
+            def publish(result):
+                if result.get("ok"):
+                    self._publish_state(result["epoch"], result["detail_generation"])
+            return self._run(commit, {"ok": False, "scope": scope}, write=True, on_commit=publish)
+        finally:
+            self._archive_lock.release()
 
+    @staticmethod
+    def _archive_file_exists(path):
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+    def _archive_status(self, row):
+        if row is None:
+            return {"pending": False, "file": None, "state": None,
+                    "created_at": None, "file_exists": False}
+        filename = row["filename"]
+        if not isinstance(filename, str) or not filename or Path(filename).name != filename:
+            filename = None
+        target = Path(str(self.path)).parent / "archives" / filename if filename else None
+        return {"pending": True, "file": filename, "state": row["state"],
+                "created_at": row["created_at"],
+                "file_exists": bool(target and self._archive_file_exists(target))}
+
+    @staticmethod
+    def _archive_release(db, claim):
+        db.execute("DELETE FROM audit_archive_items WHERE claim=?", (claim,))
+        db.execute("DELETE FROM audit_archive_jobs WHERE id=1 AND claim=?", (claim,))
+
+    def _archive_create_job(self, db, cutoff):
+        existing = db.execute("SELECT * FROM audit_archive_jobs WHERE id=1").fetchone()
+        if existing:
+            return existing
+        claim = uuid.uuid4().hex
+        filename = f"audit-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(cutoff))}-{uuid.uuid4().hex[:8]}.jsonl"
+        db.execute(
+            "INSERT INTO audit_archive_jobs(id,claim,filename,cutoff,state,created_at) VALUES(1,?,?,?,?,?)",
+            (claim, filename, cutoff, "claimed", time.time()))
+        for table, kind in (("requests", "request"), ("events", "event")):
+            db.execute(
+                "INSERT INTO audit_archive_items(claim,kind,identity) "
+                f"SELECT ?, ?, audit_identity FROM {table} "
+                "WHERE started_at<? AND audit_identity IS NOT NULL",
+                (claim, kind, cutoff))
+        job = db.execute("SELECT * FROM audit_archive_jobs WHERE id=1").fetchone()
+        if not db.execute("SELECT 1 FROM audit_archive_items WHERE claim=? LIMIT 1", (claim,)).fetchone():
+            self._archive_release(db, claim)
+            return None
+        return job
+
+    def _archive_items(self, db, claim, kind, after_identity=0):
+        return db.execute(
+            "SELECT identity FROM audit_archive_items "
+            "WHERE claim=? AND kind=? AND identity>? ORDER BY identity LIMIT ?",
+            (claim, kind, after_identity, 500)).fetchall()
     def archive(self, days):
         if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 3650:
             raise ValueError("invalid archive window")
@@ -906,115 +1492,156 @@ class AuditStore:
         if not self._archive_lock.acquire(timeout=0.25):
             self._fault(TimeoutError())
             return {"ok": False}
+
         def step(callback, write=False):
-            if not self._lock.acquire(timeout=0.25):
-                raise TimeoutError()
-            try:
-                if self._closed:
-                    raise RuntimeError("closed")
-                deadline = time.monotonic() + 1
-                self._sql_deadline = deadline
-                self._db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-                if write:
-                    self._db.execute("BEGIN IMMEDIATE")
-                result = callback()
-                if write:
-                    self._db.execute("COMMIT")
-                return result
-            except Exception:
-                if not self._closed:
-                    try:
-                        if self._db.in_transaction:
-                            self._db.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                raise
-            finally:
-                if not self._closed:
-                    self._db.set_progress_handler(None, 0)
-                self._lock.release()
-        target = None
+            marker = object()
+            result = self._run(lambda db: callback(db), marker, write=write)
+            if result is marker:
+                raise _ArchiveStepFailed()
+            return result
+
+        directory = Path(str(self.path)).parent / "archives"
         try:
-            has_old = step(lambda: (
-                self._db.execute("SELECT 1 FROM requests WHERE started_at<? LIMIT 1", (cutoff,)).fetchone()
-                or self._db.execute("SELECT 1 FROM events WHERE started_at<? LIMIT 1", (cutoff,)).fetchone()))
-            if not has_old:
-                return {"ok": True, "archived_requests": 0, "archived_events": 0, "file": None}
-            directory = Path(str(self.path)).parent / "archives"
-            directory.mkdir(mode=0o700, exist_ok=True)
-            name = f"audit-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(cutoff))}-{uuid.uuid4().hex[:8]}.jsonl"
-            target = directory / name
-            tmp = target.with_suffix(".tmp")
-            request_ids: list[str] = []
-            event_ids: list[str] = []
-            try:
-                with open(tmp, "x", encoding="utf-8") as handle:
-                    # Short per-batch lock holds let live record_request/event calls
-                    # interleave within their 250ms lock budget while file I/O runs unlocked.
-                    last = (0.0, "")
-                    while True:
-                        rows = step(lambda last=last: self._db.execute(
-                            "SELECT id,started_at,model,profile,credential,outcome,status_code,payload,client_ip,api_key "
-                            "FROM requests WHERE started_at<? AND (started_at,id)>(?,?) "
-                            "ORDER BY started_at,id LIMIT 2000",
-                            (cutoff, *last)).fetchall())
-                        if not rows:
-                            break
-                        for row in rows:
-                            handle.write(json.dumps(
-                                {"kind": "request", "id": row[0], "started_at": row[1], "model": row[2],
-                                 "profile": row[3], "credential": row[4], "outcome": row[5],
-                                 "status_code": row[6], "payload": json.loads(row[7]), "client_ip": row[8],
-                                 "api_key": row[9]},
-                                ensure_ascii=False) + "\n")
-                            request_ids.append(row[0])
-                        last = (rows[-1][1], rows[-1][0])
-                    last = (0.0, "")
-                    while True:
-                        rows = step(lambda last=last: self._db.execute(
-                            "SELECT id,started_at,kind,action,payload FROM events "
-                            "WHERE started_at<? AND (started_at,id)>(?,?) ORDER BY started_at,id LIMIT 2000",
-                            (cutoff, *last)).fetchall())
-                        if not rows:
-                            break
-                        for row in rows:
-                            handle.write(json.dumps(
-                                {"kind": "event", "id": row[0], "started_at": row[1], "event_kind": row[2],
-                                 "action": row[3], "payload": json.loads(row[4])},
-                                ensure_ascii=False) + "\n")
-                            event_ids.append(row[0])
-                        last = (rows[-1][1], rows[-1][0])
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, target)
-                dir_fd = os.open(directory, os.O_RDONLY)
+            job = step(lambda db: db.execute(
+                "SELECT * FROM audit_archive_jobs WHERE id=1").fetchone())
+            target = None
+            if job is not None:
+                filename = job["filename"]
+                if isinstance(filename, str) and Path(filename).name == filename:
+                    target = directory / filename
+                if target is None or not self._archive_file_exists(target):
+                    step(lambda db, claim=job["claim"]: self._archive_release(db, claim), write=True)
+                    if target is not None:
+                        try:
+                            target.with_suffix(".tmp").unlink()
+                        except OSError:
+                            pass
+                    job = None
+
+            if job is None:
+                has_old = step(lambda db: (
+                    db.execute("SELECT 1 FROM requests WHERE started_at<? LIMIT 1", (cutoff,)).fetchone()
+                    or db.execute("SELECT 1 FROM events WHERE started_at<? LIMIT 1", (cutoff,)).fetchone()))
+                if not has_old:
+                    return {"ok": True, "archived_requests": 0, "archived_events": 0, "file": None}
+                directory.mkdir(mode=0o700, exist_ok=True)
+                job = step(lambda db: self._archive_create_job(db, cutoff), write=True)
+                if job is None:
+                    return {"ok": True, "archived_requests": 0, "archived_events": 0, "file": None}
+                filename = job["filename"]
+                target = directory / filename
+
+            if target is None:
+                raise _ArchiveStepFailed()
+            archive_target = target
+            claim = job["claim"]
+            name = job["filename"]
+            if not self._archive_file_exists(archive_target):
+                tmp = archive_target.with_suffix(".tmp")
                 try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except Exception:
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-                raise
-            # Delete only the exact exported detail rows in short slices; ingest dedup
-            # keys stay until _expire() prunes them at retention_days.
-            for sql, ids in (("DELETE FROM requests WHERE id=?", request_ids),
-                             ("DELETE FROM events WHERE id=?", event_ids)):
-                for i in range(0, len(ids), 500):
-                    params = [(item,) for item in ids[i:i + 500]]
-                    step(lambda sql=sql, params=params: self._db.executemany(sql, params), write=True)
-            return {"ok": True, "archived_requests": len(request_ids),
-                    "archived_events": len(event_ids), "file": name}
+                    with open(tmp, "x", encoding="utf-8") as handle:
+                        last = None
+                        while True:
+                            params = [claim]
+                            after = ""
+                            if last is not None:
+                                after = " AND (detail.started_at>? OR (detail.started_at=? AND detail.id>?))"
+                                params.extend((last[0], last[0], last[1]))
+                            rows = step(lambda db, params=tuple(params), after=after: db.execute(
+                                "SELECT item.identity,detail.id,detail.started_at,detail.model,"
+                                "detail.profile,detail.credential,detail.outcome,detail.status_code,detail.payload,"
+                                "detail.client_ip,detail.api_key FROM audit_archive_items item "
+                                "JOIN requests detail ON detail.audit_identity=item.identity "
+                                "WHERE item.claim=? AND item.kind='request'" + after +
+                                " ORDER BY detail.started_at,detail.id LIMIT 2000", params).fetchall())
+                            if not rows:
+                                break
+                            for row in rows:
+                                handle.write(json.dumps(
+                                    {"kind": "request", "id": row[1], "started_at": row[2], "model": row[3],
+                                     "profile": row[4], "credential": row[5], "outcome": row[6],
+                                     "status_code": row[7], "payload": json.loads(row[8]), "client_ip": row[9],
+                                     "api_key": row[10]}, ensure_ascii=False) + "\n")
+                            last = (rows[-1][2], rows[-1][1])
+
+                        last = None
+                        while True:
+                            params = [claim]
+                            after = ""
+                            if last is not None:
+                                after = " AND (detail.started_at>? OR (detail.started_at=? AND detail.id>?))"
+                                params.extend((last[0], last[0], last[1]))
+                            rows = step(lambda db, params=tuple(params), after=after: db.execute(
+                                "SELECT item.identity,detail.id,detail.started_at,detail.kind,"
+                                "detail.action,detail.payload FROM audit_archive_items item "
+                                "JOIN events detail ON detail.audit_identity=item.identity "
+                                "WHERE item.claim=? AND item.kind='event'" + after +
+                                " ORDER BY detail.started_at,detail.id LIMIT 2000", params).fetchall())
+                            if not rows:
+                                break
+                            for row in rows:
+                                handle.write(json.dumps(
+                                    {"kind": "event", "id": row[1], "started_at": row[2],
+                                     "event_kind": row[3], "action": row[4], "payload": json.loads(row[5])},
+                                    ensure_ascii=False) + "\n")
+                            last = (rows[-1][2], rows[-1][1])
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, archive_target)
+                    dir_fd = os.open(directory, os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except Exception:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+                step(lambda db: db.execute(
+                    "UPDATE audit_archive_jobs SET state='exported' WHERE id=1 AND claim=?", (claim,)),
+                    write=True)
+            elif job["state"] != "exported":
+                step(lambda db: db.execute(
+                    "UPDATE audit_archive_jobs SET state='exported' WHERE id=1 AND claim=?", (claim,)),
+                    write=True)
+
+            counts = step(lambda db: db.execute(
+                "SELECT kind,COUNT(*) AS count FROM audit_archive_items WHERE claim=? GROUP BY kind",
+                (claim,)).fetchall())
+            if counts is None:
+                raise _ArchiveStepFailed()
+            count_rows = cast(list[Any], counts)
+            count_by_kind = {row["kind"]: row["count"] for row in count_rows}
+            for kind in ("request", "event"):
+                last_identity = 0
+                while True:
+                    items = step(lambda db, last_identity=last_identity: self._archive_items(
+                        db, claim, kind, last_identity))
+                    if items is None:
+                        raise _ArchiveStepFailed()
+                    archive_items = cast(list[Any], items)
+                    if not archive_items:
+                        break
+                    params = [(row["identity"],) for row in archive_items]
+                    if kind == "request":
+                        step(lambda db, params=params: db.executemany(
+                            "DELETE FROM requests WHERE audit_identity=?", params), write=True)
+                    else:
+                        step(lambda db, params=params: db.executemany(
+                            "DELETE FROM events WHERE audit_identity=?", params), write=True)
+                    last_identity = archive_items[-1]["identity"]
+
+            step(lambda db: self._archive_release(db, claim), write=True)
+            if not self._archive_file_exists(archive_target):
+                raise _ArchiveStepFailed()
+            return {"ok": True, "archived_requests": count_by_kind.get("request", 0),
+                    "archived_events": count_by_kind.get("event", 0), "file": name}
         except Exception as exc:
-            if target is not None:
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
-            self._fault(exc)
+            if not isinstance(exc, _ArchiveStepFailed):
+                self._fault(exc)
             return {"ok": False}
         finally:
             self._archive_lock.release()
@@ -1030,19 +1657,51 @@ class AuditStore:
             current = (self.max_bytes if max_bytes is None else max_bytes,
                        self.retention_days if retention_days is None else retention_days,
                        self.preview_limit if preview_limit is None else preview_limit)
-            self._prune(max_bytes=current[0], retention_days=current[1])
+            archive_pending = db.execute("SELECT 1 FROM audit_archive_jobs WHERE id=1").fetchone() is not None
+            if archive_pending:
+                pending = True
+            elif self._archive_lock.acquire(blocking=False):
+                try:
+                    self._prune(max_bytes=current[0], retention_days=current[1])
+                finally:
+                    self._archive_lock.release()
+                pending = self._cleanup_pending(current[0], current[1], db=db)
+            else:
+                pending = True
             return {"ok": True, "max_bytes": current[0], "retention_days": current[1], "preview_limit": current[2],
-                    "pending_cleanup": self._cleanup_pending(current[0], current[1], db=db)}
+                    "pending_cleanup": pending}
         def publish(result):
             self.max_bytes, self.retention_days, self.preview_limit = (
                 result["max_bytes"], result["retention_days"], result["preview_limit"])
         return self._run(commit, {"ok": False}, write=True, on_commit=publish)
 
     def close(self):
-        if self._closed:
+        with self._write_state_lock:
+            if self._closed:
+                return
+            if self._closing:
+                owner = False
+                writer_started = False
+                maintenance_started = False
+            else:
+                owner = True
+                self._closing = True
+                self._maintenance_stop.set()
+                writer_started = (self._writer_started
+                                  and self._thread_started(self._writer_thread))
+                maintenance_started = (self._maintenance_started
+                                       and self._thread_started(self._maintenance_thread))
+        if not owner:
+            if not self._on_writer_thread():
+                self._close_done.wait()
             return
-        def finish(db):
-            db.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            db.close()
-            self._closed = True
-        self._run(finish)
+        if maintenance_started:
+            self._join_maintenance()
+        if not writer_started:
+            self._finish_close()
+            return
+        self._request_writer_stop()
+        if not self._on_writer_thread():
+            self._join_writer()
+            if not self._closed:
+                self._finish_close()
